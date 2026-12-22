@@ -1,0 +1,252 @@
+//! A minimal RFB 3.8 client for the agent desktop's private WayVNC Unix socket.
+//! Security type None only (WayVNC runs with enable_auth=false on a 0700 dir),
+//! Raw encoding plus the DesktopSize pseudo-encoding: over a local socket Raw
+//! costs nothing worth compressing, and WayVNC only sends damaged regions.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use eframe::egui::{self, Color32};
+
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<Color32>,
+    /// Union of regions changed since the UI last uploaded: x0, y0, x1, y1.
+    pub dirty: Option<[usize; 4]>,
+    /// The size changed (or a new connection began): upload the whole image.
+    pub resized: bool,
+    pub connected: bool,
+    pub error: Option<String>,
+}
+
+pub struct Shared {
+    pub frame: Mutex<Frame>,
+    writer: Mutex<Option<UnixStream>>,
+}
+
+impl Shared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            frame: Mutex::new(Frame {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+                dirty: None,
+                resized: false,
+                connected: false,
+                error: None,
+            }),
+            writer: Mutex::new(None),
+        })
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        // A failed write means the server went away; the reader thread notices
+        // the closed socket and reconnects, so there is nothing to report here.
+        if let Some(stream) = self.writer.lock().unwrap().as_mut() {
+            let _ = stream.write_all(bytes);
+        }
+    }
+
+    pub fn pointer(&self, mask: u8, x: u16, y: u16) {
+        let [xh, xl] = x.to_be_bytes();
+        let [yh, yl] = y.to_be_bytes();
+        self.send(&[5, mask, xh, xl, yh, yl]);
+    }
+
+    pub fn key(&self, down: bool, keysym: u32) {
+        let mut msg = [4, down as u8, 0, 0, 0, 0, 0, 0];
+        msg[4..].copy_from_slice(&keysym.to_be_bytes());
+        self.send(&msg);
+    }
+}
+
+/// Keep a connection to `socket` for the life of the process: wait for it to
+/// appear, reconnect whenever it drops (desktop stopped or restarted).
+pub fn spawn(socket: PathBuf, shared: Arc<Shared>, ctx: egui::Context) {
+    thread::spawn(move || loop {
+        if socket.exists() {
+            let result = session(&socket, &shared, &ctx);
+            *shared.writer.lock().unwrap() = None;
+            let mut frame = shared.frame.lock().unwrap();
+            frame.connected = false;
+            frame.error = result.err().map(|e| e.to_string());
+            drop(frame);
+            ctx.request_repaint();
+        }
+        thread::sleep(Duration::from_millis(500));
+    });
+}
+
+fn read_exact<const N: usize>(s: &mut UnixStream) -> io::Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    s.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_u16(s: &mut UnixStream) -> io::Result<u16> {
+    Ok(u16::from_be_bytes(read_exact::<2>(s)?))
+}
+
+fn read_u32(s: &mut UnixStream) -> io::Result<u32> {
+    Ok(u32::from_be_bytes(read_exact::<4>(s)?))
+}
+
+fn skip(s: &mut UnixStream, len: u64) -> io::Result<()> {
+    let copied = io::copy(&mut Read::by_ref(s).take(len), &mut io::sink())?;
+    if copied != len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short message"));
+    }
+    Ok(())
+}
+
+fn fail(msg: impl Into<String>) -> io::Error {
+    io::Error::other(msg.into())
+}
+
+fn reason(s: &mut UnixStream) -> io::Error {
+    match read_u32(s) {
+        Ok(len) if len <= 4096 => {
+            let mut text = vec![0; len as usize];
+            match s.read_exact(&mut text) {
+                Ok(()) => fail(String::from_utf8_lossy(&text).into_owned()),
+                Err(e) => e,
+            }
+        }
+        Ok(_) => fail("server refused the connection"),
+        Err(e) => e,
+    }
+}
+
+fn request_update(shared: &Shared, incremental: bool, w: usize, h: usize) {
+    let mut msg = [3, incremental as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+    msg[6..8].copy_from_slice(&(w as u16).to_be_bytes());
+    msg[8..10].copy_from_slice(&(h as u16).to_be_bytes());
+    shared.send(&msg);
+}
+
+fn session(path: &Path, shared: &Shared, ctx: &egui::Context) -> io::Result<()> {
+    let mut s = UnixStream::connect(path)?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let version = read_exact::<12>(&mut s)?;
+    if &version[..10] != b"RFB 003.00" {
+        return Err(fail(format!("unsupported server {:?}", String::from_utf8_lossy(&version))));
+    }
+    s.write_all(b"RFB 003.008\n")?;
+    let count = read_exact::<1>(&mut s)?[0];
+    if count == 0 {
+        return Err(reason(&mut s));
+    }
+    let mut types = vec![0; count as usize];
+    s.read_exact(&mut types)?;
+    if !types.contains(&1) {
+        return Err(fail("server requires authentication"));
+    }
+    s.write_all(&[1])?;
+    if read_u32(&mut s)? != 0 {
+        return Err(reason(&mut s));
+    }
+    s.write_all(&[1])?; // shared: the supervisor's input client stays connected
+    let init = read_exact::<24>(&mut s)?;
+    let mut width = u16::from_be_bytes([init[0], init[1]]) as usize;
+    let mut height = u16::from_be_bytes([init[2], init[3]]) as usize;
+    let name_len = u32::from_be_bytes([init[20], init[21], init[22], init[23]]);
+    skip(&mut s, name_len as u64)?;
+    // An idle desktop sends nothing for as long as it stays idle.
+    s.set_read_timeout(None)?;
+
+    // 32 bpp true colour, little endian, red at byte 0: bytes arrive as R G B X.
+    s.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0])?;
+    let mut encodings = vec![2, 0, 0, 2];
+    encodings.extend_from_slice(&0i32.to_be_bytes()); // Raw
+    encodings.extend_from_slice(&(-223i32).to_be_bytes()); // DesktopSize
+    s.write_all(&encodings)?;
+    let writer = s.try_clone()?;
+    // Input is written from the UI thread under the writer lock: a wedged server
+    // must not freeze the pane.
+    writer.set_write_timeout(Some(Duration::from_secs(1)))?;
+    *shared.writer.lock().unwrap() = Some(writer);
+    reset(shared, width, height);
+    request_update(shared, false, width, height);
+    ctx.request_repaint();
+
+    let mut buf = Vec::new();
+    loop {
+        match read_exact::<1>(&mut s)?[0] {
+            0 => {
+                read_exact::<1>(&mut s)?;
+                let rects = read_u16(&mut s)?;
+                for _ in 0..rects {
+                    let r = read_exact::<12>(&mut s)?;
+                    let x = u16::from_be_bytes([r[0], r[1]]) as usize;
+                    let y = u16::from_be_bytes([r[2], r[3]]) as usize;
+                    let w = u16::from_be_bytes([r[4], r[5]]) as usize;
+                    let h = u16::from_be_bytes([r[6], r[7]]) as usize;
+                    match i32::from_be_bytes([r[8], r[9], r[10], r[11]]) {
+                        0 => {
+                            if x + w > width || y + h > height {
+                                return Err(fail("rectangle outside the framebuffer"));
+                            }
+                            buf.resize(w * h * 4, 0);
+                            s.read_exact(&mut buf)?;
+                            blit(shared, &buf, x, y, w, h);
+                        }
+                        -223 => {
+                            width = w;
+                            height = h;
+                            reset(shared, width, height);
+                        }
+                        other => return Err(fail(format!("unrequested encoding {other}"))),
+                    }
+                }
+                request_update(shared, true, width, height);
+                ctx.request_repaint();
+            }
+            1 => {
+                read_exact::<3>(&mut s)?;
+                let n = read_u16(&mut s)?;
+                skip(&mut s, n as u64 * 6)?;
+            }
+            2 => {} // bell
+            3 => {
+                read_exact::<3>(&mut s)?;
+                let len = read_u32(&mut s)?;
+                skip(&mut s, len as u64)?;
+            }
+            other => return Err(fail(format!("unknown server message {other}"))),
+        }
+    }
+}
+
+fn reset(shared: &Shared, width: usize, height: usize) {
+    let mut f = shared.frame.lock().unwrap();
+    f.width = width;
+    f.height = height;
+    f.pixels = vec![Color32::BLACK; width * height];
+    f.dirty = None;
+    f.resized = true;
+    f.connected = true;
+    f.error = None;
+}
+
+fn blit(shared: &Shared, data: &[u8], x: usize, y: usize, w: usize, h: usize) {
+    let mut f = shared.frame.lock().unwrap();
+    let stride = f.width;
+    for row in 0..h {
+        let src = &data[row * w * 4..(row + 1) * w * 4];
+        let dst = &mut f.pixels[(y + row) * stride + x..(y + row) * stride + x + w];
+        for (px, c) in dst.iter_mut().zip(src.chunks_exact(4)) {
+            *px = Color32::from_rgb(c[0], c[1], c[2]);
+        }
+    }
+    let (x1, y1) = (x + w, y + h);
+    f.dirty = Some(match f.dirty {
+        Some([a, b, c, d]) => [a.min(x), b.min(y), c.max(x1), d.max(y1)],
+        None => [x, y, x1, y1],
+    });
+}
