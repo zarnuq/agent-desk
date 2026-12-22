@@ -1,6 +1,6 @@
-# agent-desk-pane
+# agent-desk
 
-A persistent window onto an [agent-desk](https://github.com/zarnuq/dotfiles/blob/main/de/.local/share/agent-desk/README.md)
+`agent-desk-pane` is a persistent window onto an [agent-desk](https://github.com/zarnuq/dotfiles/blob/main/de/.local/share/agent-desk/README.md)
 desktop: the private headless river/Reach session an AI agent drives for GUI work.
 
 - Live view of the desktop through its own RFB client on the private WayVNC Unix
@@ -26,7 +26,7 @@ With grabbit:
 
 ```yaml
 github:
-  agent-desk-pane: { src: zarnuq/agent-desk-pane, ref: main, build: "cargo build --release --locked && cp target/release/agent-desk-pane $OUT/" }
+  agent-desk: { src: zarnuq/agent-desk, ref: main, bin: [agent-desk-pane], build: "cargo build --release --locked && cp target/release/agent-desk-pane $OUT/" }
 ```
 
 ## Environment
