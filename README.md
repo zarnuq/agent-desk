@@ -184,6 +184,12 @@ that cost time:
   deleted from that page (the delete is blocked and dropped with it): clear it
   from another page of the same site. Cookies of other domains and service
   workers are untouched.
+- `browser links` lists the page's links, images, styles, scripts and frames
+  (shadow roots too); `links --check` reports the dead ones and exits 1:
+  4xx/5xx, unreachable, a missing in-page `#fragment`, an image that didn't
+  load, a missing `file://` target. Same-site URLs are checked with `fetch`
+  inside the page (its cookies apply), HEAD then GET; 401/403/429 count as
+  refused, not dead. Other hosts are contacted only with `--external`.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it

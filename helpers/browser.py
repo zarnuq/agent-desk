@@ -15,6 +15,7 @@ Exit status: 0 done, 1 failed, 2 bad arguments, 3 not found / stale / ambiguous,
 --confirmed).
 """
 import base64
+import concurrent.futures
 import json
 import os
 import re
@@ -22,6 +23,9 @@ import socket
 import struct
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ELEM = 'element-6066-11e4-a52e-4f735466cecf'
@@ -242,6 +246,53 @@ if (t.trim().length < 200 && [...document.querySelectorAll('*')].some(e => e.sha
   t = txt(document.body);
 }
 return t.replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+"""
+
+# Every link-like reference in the page (shadow roots too), absolute, with a
+# missing in-page #fragment found here rather than over the network.
+LINKS_JS = DEEP + r"""
+const out = [], seen = new Set();
+const add = (kind, url, text, e) => {
+  if (!url) return;
+  let u; try { u = new URL(url, document.baseURI); } catch (err) { out.push({kind, url, text, bad: 'malformed'}); return; }
+  if (seen.has(kind + u.href)) return;
+  seen.add(kind + u.href);
+  let bad = null;
+  const here = new URL(location.href); here.hash = ''; const there = new URL(u.href); there.hash = '';
+  if (kind === 'link' && u.hash.length > 1 && there.href === here.href) {
+    const id = decodeURIComponent(u.hash.slice(1));
+    if (!document.getElementById(id) && !document.getElementsByName(id).length) bad = 'missing #' + id;
+  }
+  out.push({kind, url: u.href, text: (text || '').replace(/\s+/g, ' ').trim().slice(0, 60), bad});
+};
+for (const e of deepAll('a[href], area[href]')) add('link', e.getAttribute('href'), e.innerText || e.title || e.getAttribute('aria-label'), e);
+for (const e of deepAll('img[src], source[src], video[src], audio[src]')) add('media', e.getAttribute('src'), e.alt, e);
+for (const e of deepAll('img')) if (e.complete && e.naturalWidth === 0 && e.getAttribute('src')) {
+  const hit = out.find(o => o.kind === 'media' && o.url === e.src); if (hit && !hit.bad) hit.bad = 'image did not load';
+}
+for (const e of deepAll('link[href]')) add((e.rel || 'link').split(' ')[0] === 'stylesheet' ? 'style' : 'head', e.getAttribute('href'), e.rel, e);
+for (const e of deepAll('script[src]')) add('script', e.getAttribute('src'), '', e);
+for (const e of deepAll('iframe[src]')) add('frame', e.getAttribute('src'), e.title, e);
+return out;
+"""
+
+# Same-origin status checks from inside the page, so its cookies and sign-in
+# apply. HEAD first, GET when a server refuses HEAD; eight at a time.
+CHECK_JS = r"""
+const [urls, ms] = arguments;
+const one = async (u) => {
+  for (const method of ['HEAD', 'GET']) {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
+    try {
+      const r = await fetch(u, {method, signal: ctl.signal, redirect: 'follow', cache: 'no-store'});
+      if (method === 'HEAD' && (r.status === 405 || r.status === 501)) continue;
+      return r.status;
+    } catch (err) { return ctl.signal.aborted ? 'timeout' : 'error'; } finally { clearTimeout(t); }
+  }
+};
+const res = {}; let i = 0;
+await Promise.all(Array.from({length: 8}, async () => { while (i < urls.length) { const u = urls[i++]; res[u] = await one(u); } }));
+return res;
 """
 
 READ_VALUE_JS = DEEP + r"""
@@ -825,6 +876,57 @@ class Browser:
             if 'error' in got:
                 raise Stale(f"{label}: {got['error']} {value!r}; options: " + ', '.join(got['options']))
 
+    def links(self, check, external, limit, timeout):
+        """The page's links, images, styles, scripts and frames; with check,
+        which are dead. Other hosts are only contacted with external."""
+        items = self.m.js(LINKS_JS)
+        if not items:
+            return 'no links'
+        here = self.url() or ''
+        origin = re.match(r'^[a-z]+://[^/]*', here)
+        origin = origin[0] if origin and here.startswith('http') else None
+        counts = {}
+        for i in items:
+            counts[i['kind']] = counts.get(i['kind'], 0) + 1
+        head = f'{len(items)} references (' + ', '.join(f'{k} {v}' for k, v in sorted(counts.items())) + ')'
+        if not check:
+            rows = [f'{i["kind"]:6} {i["url"][:110]}' + (f'  {i["text"]!r}' if i['text'] else '') +
+                    (f'  [{i["bad"]}]' if i.get('bad') else '') for i in items[:limit]]
+            more = [f'… {len(items) - limit} more (--limit N)'] if len(items) > limit else []
+            return '\n'.join([head] + rows + more)
+        status = {}
+        todo = [i['url'] for i in items if not i.get('bad')][:limit]
+        same = [u for u in todo if origin and u.startswith(origin + '/') or u == origin]
+        if same:
+            self.m.cmd('WebDriver:SetTimeouts', {'script': int((timeout + 2) * 1000 * (len(same) // 8 + 1) * 2)})
+            status.update(self.m.js('return (async () => {' + CHECK_JS + '})()', same, int(timeout * 1000)))
+        for u in todo:
+            if u.startswith('file:'):
+                status[u] = 200 if Path(urllib.parse.unquote(urllib.parse.urlsplit(u).path)).exists() else 404
+        others = [u for u in todo if u not in status and re.match(r'^https?:', u)]
+        if external and others:
+            with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                status.update(zip(others, pool.map(lambda u: http_status(u, timeout), others)))
+        dead, blocked, skipped = [], [], []
+        for i in items:
+            st = i.get('bad') or status.get(i['url'])
+            if i.get('bad') or st in ('error', 'timeout') or isinstance(st, int) and st >= 400 and st not in (401, 403, 429):
+                dead.append((st, i))
+            elif st in (401, 403, 429):
+                blocked.append((st, i))
+            elif st is None and not i['url'].startswith(('mailto:', 'tel:', 'javascript:', 'data:', 'blob:', 'about:')):
+                skipped.append(i)
+        out = [head, f'checked {len(status)}: {len(dead)} dead, {len(blocked)} refused (401/403/429: signed out or '
+                     'a bot wall, not dead)' + (f', {len(skipped)} on other hosts not checked (--external)'
+                                                if skipped and not external else '')]
+        out += [f'DEAD {str(st):8} {i["kind"]:6} {i["url"][:100]}' + (f'  {i["text"]!r}' if i['text'] else '')
+                for st, i in dead]
+        out += [f'refused {st} {i["kind"]:6} {i["url"][:100]}' for st, i in blocked[:10]]
+        if dead:
+            print('\n'.join(out), flush=True)
+            raise RuntimeError(f'{len(dead)} dead references')
+        return '\n'.join(out)
+
     def fill(self, pairs, confirmed=False):
         """Several fields in one call. Every field is resolved and checked
         before anything is typed, so a refusal leaves the form untouched; a
@@ -844,7 +946,7 @@ class Browser:
                         ('' if ok else f' (sent {want!r}: autocomplete or a mask rewrote it)'))
         out = '\n'.join(rows) + '\n' + self.changes(before, url_before, lines)
         if bad:
-            print(out)
+            print(out, flush=True)  # before main's error line on stderr
             raise RuntimeError(f'{bad} of {len(items)} fields did not take their value')
         return out
 
@@ -1171,6 +1273,22 @@ def parse_storage(args):
     return {STORAGE_KINDS[a] for a in args[1:]} or set(STORAGE_KINDS.values()), confirmed
 
 
+def http_status(url, timeout):
+    """Status of a URL on another host (only with `links --check --external`)."""
+    for method in ('HEAD', 'GET'):
+        req = urllib.request.Request(url, method=method, headers={'User-Agent': 'Mozilla/5.0 (link check)'})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            if method == 'HEAD' and e.code in (403, 405, 501):
+                continue
+            return e.code
+        except (OSError, ValueError) as e:
+            return 'timeout' if 'timed out' in str(e) else 'error'
+    return 'error'
+
+
 def upload_files(paths, cwd, home):
     """The files to send (symlinks resolved: what was checked is what is sent)
     and those that need --confirmed: outside /tmp, ~/Downloads/agent-desk and
@@ -1276,6 +1394,8 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   press N|NAME [--text T] [--enter] [--role R] [--confirmed]
   fill N|NAME=VALUE … | --json FILE|- [--confirmed]  several fields, all checked before any is typed; read back
                                        (check boxes: on/off; <select>: option text). Submit with press
+  links [--check [--external]] [--limit N]   the page's links/images/styles/scripts; --check: dead ones
+                                       (exit 1), same site only unless --external
   storage [list] | storage clear [--cookies --local --session --idb] --confirmed
                                        this origin's stored state, names only; clear for a clean test run
   hover N|NAME [--role R]              menus and tooltips that open on hover
@@ -1386,6 +1506,16 @@ def dispatch(b, verb, args):
             raise Usage('upload N|NAME PATH… | upload --sel CSS PATH…  [--confirmed]')
         ref, paths = (None, args) if sel is not None else (args[0], args[1:])
         return b.upload(ref, sel, paths, confirmed)
+    if verb == 'links':
+        check, external = take(args, '--check'), take(args, '--external')
+        try:
+            limit = int(take(args, '--limit', True) or 200)
+            timeout = float(take(args, '--timeout', True) or 8)
+        except ValueError:
+            raise Usage('--limit takes a count, --timeout seconds') from None
+        if args or limit < 1 or not 0 < timeout <= 60 or (external and not check):
+            raise Usage('links [--check [--external]] [--limit N] [--timeout S]')
+        return b.links(check, external, limit, timeout)
     if verb == 'storage':
         return b.storage(*parse_storage(args))
     if verb == 'hover':
