@@ -43,7 +43,9 @@ gdbus, wl-clipboard; optional: tesseract (OCR), wf-recorder, Firefox, Obsidian,
 A persistent window (app id `agent-desk-pane`, one per runtime through
 `pane.lock`; a second launch exits at once): the live desktop over its own RFB
 client on `view.vnc`, a status line (idle / working / stopped / you have
-control), Take over / Hand back, Stop / Resume agent, an on/off switch
+control), Take over / Hand back (also **Ctrl+Alt+Space**, caught before the
+view forwards keys, so it works while you type into the desktop and never
+reaches it), Stop / Resume agent, an on/off switch
 (`start`/`stop`), a **History** panel and a **Logs** panel (tail of any `*.log`
 in the runtime dir). `view` starts it with `setsid -f`, so `stop` doesn't close
 it: it shows "off" and reconnects when the desktop comes back.

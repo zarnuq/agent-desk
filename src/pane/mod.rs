@@ -289,6 +289,18 @@ impl App {
         });
     }
 
+    /// Take over, or Hand back when the person already has control.
+    fn toggle_control(&mut self, ctx: &egui::Context) {
+        if self.manual {
+            self.release_input(); // also lets go of the Ctrl+Alt the chord held
+            self.manual = false; // stop forwarding now, not at the next status poll
+            self.handed_back = Some(Instant::now());
+            self.run_action(ctx, &["resume"], false);
+        } else {
+            self.run_action(ctx, &["view", "--control", "--no-open"], false);
+        }
+    }
+
     fn note(&mut self, text: &str, every: Duration) {
         if let Some((last, at)) = &self.last_note {
             if last == text && at.elapsed() < every {
@@ -677,6 +689,10 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(500));
         let busy = self.busy.load(Ordering::SeqCst);
         let paused = self.status["paused"].as_bool() == Some(true);
+        // Consumed before the view forwards input, so the chord never reaches the desktop.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, Key::Space)) && self.desk_running && !busy {
+            self.toggle_control(&ctx);
+        }
 
         egui::Panel::top("title").frame(egui::Frame::new().fill(MANTLE).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -745,16 +761,13 @@ impl eframe::App for App {
                     let live = self.desk_running && !busy;
                     if self.manual {
                         let hand_back = egui::Button::new(RichText::new("Hand back").color(BASE).strong()).fill(MAUVE);
-                        if ui.add_enabled(live, hand_back).on_hover_text("Stop sending your input and resume the agent").clicked() {
-                            self.release_input();
-                            self.manual = false; // stop forwarding now, not at the next status poll
-                            self.handed_back = Some(Instant::now());
-                            self.run_action(&ctx, &["resume"], false);
+                        if ui.add_enabled(live, hand_back).on_hover_text("Stop sending your input and resume the agent (Ctrl+Alt+Space)").clicked() {
+                            self.toggle_control(&ctx);
                         }
                     } else {
                         let take = egui::Button::new(RichText::new("Take over").color(BASE).strong()).fill(MAUVE);
-                        if ui.add_enabled(live, take).on_hover_text("Pause the agent and use the desktop yourself").clicked() {
-                            self.run_action(&ctx, &["view", "--control", "--no-open"], false);
+                        if ui.add_enabled(live, take).on_hover_text("Pause the agent and use the desktop yourself (Ctrl+Alt+Space)").clicked() {
+                            self.toggle_control(&ctx);
                         }
                     }
                     if paused && !self.manual {
