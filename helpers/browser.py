@@ -628,7 +628,10 @@ class Browser:
             else:
                 raise
 
-    def press(self, ref, text=None, enter=False, role=None, confirmed=False):
+    def target(self, ref, role=None, text=None):
+        """The control a press or fill acts on, after every check that needs no
+        input: a number still naming what was listed, enabled, and for text
+        no key codes and no secret field."""
         if text and PRIVATE_USE.search(text):
             raise Refused('text holds WebDriver key codes (U+E000-U+F8FF); send keys with `key`')
         item = self.resolve(ref, role)
@@ -639,12 +642,65 @@ class Browser:
                         'run controls again')
         if 'disabled' in item['states']:
             raise Stale(f'control {n} is disabled')
-        if text is None and not confirmed and DESTRUCTIVE_RE.search(item['name']):
-            raise Refused(f'{item["role"]} {item["name"]!r} can delete data or spend money. Tell the person what it '
-                          'does and what would be lost; press again with --confirmed only after they confirm.')
         if text is not None and 'secret' in item['states'] and os.environ.get('AGENT_DESK_SECRET_FIELDS') != 'allow':
             raise Refused(f'{item["role"]} {item["name"]!r} takes a secret; never fill one. '
                           'Ask the person (`agent-desk ask`) to type it under Take control.')
+        return item
+
+    def set_value(self, item, text):
+        """Put text in a field (a <select> by option text, a check box or radio
+        by on/off) and return (what it holds now, what was meant)."""
+        n = str(item['n'])
+        if item['role'] in ('check box', 'radio button'):
+            on = ON_OFF.get(text.strip().lower())
+            if on is None:
+                raise Usage(f'{item["role"]} {n} takes on or off, not {text!r}')
+            if self.m.js(DEEP + 'return !!byRef(arguments[0]).checked', n) != on:
+                self.click(self.element(n))
+            return ('on' if self.m.js(DEEP + 'return !!byRef(arguments[0]).checked', n) else 'off'), \
+                ('on' if on else 'off')
+        if item['role'] in ('combo box', 'list box') and self.m.js(DEEP + 'return byRef(arguments[0]).tagName', n) == 'SELECT':
+            got = self.m.js(CHOOSE_JS, n, text)
+            if 'error' in got:
+                raise Stale(f"{got['error']} {text!r}; options: " + ', '.join(got['options']))
+            want = got['chose']
+        else:
+            eid = self.element(n)
+            self.m.js('arguments[0].scrollIntoView({block: "center"})', {ELEM: eid})
+            self.m.cmd('WebDriver:ElementClear', {'id': eid})
+            if text:
+                self.m.cmd('WebDriver:ElementSendKeys', {'id': eid, 'text': text})
+            want = text
+        return self.m.js(READ_VALUE_JS, n), want
+
+    def fill(self, pairs):
+        """Several fields in one call. Every field is resolved and checked
+        before anything is typed, so a refusal leaves the form untouched; a
+        field that doesn't take its value is reported and the rest still filled."""
+        items = [(self.target(ref, text=value), value) for ref, value in pairs]
+        for item, value in items:
+            if item['role'] in ('check box', 'radio button') and value.strip().lower() not in ON_OFF:
+                raise Usage(f'{item["role"]} {item["n"]} {item["name"]!r} takes on or off, not {value!r}')
+        before, url_before, lines = self.snapshot(), self.url() or '', self.page_lines()
+        rows, bad = [], 0
+        for item, value in items:
+            got, want = self.set_value(item, value)
+            ok = squeeze(got) == squeeze(want)
+            bad += not ok
+            rows.append(f'{"ok      " if ok else "MISMATCH"} {item["n"]} {item["role"]} {item["name"][:40]!r} = {got!r}' +
+                        ('' if ok else f' (sent {want!r}: autocomplete or a mask rewrote it)'))
+        out = '\n'.join(rows) + '\n' + self.changes(before, url_before, lines)
+        if bad:
+            print(out)
+            raise RuntimeError(f'{bad} of {len(items)} fields did not take their value')
+        return out
+
+    def press(self, ref, text=None, enter=False, role=None, confirmed=False):
+        item = self.target(ref, role, text)
+        n = str(item['n'])
+        if text is None and not confirmed and DESTRUCTIVE_RE.search(item['name']):
+            raise Refused(f'{item["role"]} {item["name"]!r} can delete data or spend money. Tell the person what it '
+                          'does and what would be lost; press again with --confirmed only after they confirm.')
         if enter and not confirmed:
             submits = self.m.js(DEEP + NAMES + r"""const e = byRef(arguments[0]);
               return e && e.form ? [...e.form.querySelectorAll('button,input[type=submit]')]
@@ -657,18 +713,7 @@ class Browser:
         eid = self.element(n)
         note = ''
         if text is not None:
-            if item['role'] in ('combo box', 'list box') and self.m.js(DEEP + 'return byRef(arguments[0]).tagName', n) == 'SELECT':
-                got = self.m.js(CHOOSE_JS, n, text)
-                if 'error' in got:
-                    raise Stale(f"{got['error']} {text!r}; options: " + ', '.join(got['options']))
-                want = got['chose']
-            else:
-                self.m.js('arguments[0].scrollIntoView({block: "center"})', {ELEM: eid})
-                self.m.cmd('WebDriver:ElementClear', {'id': eid})
-                if text:
-                    self.m.cmd('WebDriver:ElementSendKeys', {'id': eid, 'text': text})
-                want = text
-            got = self.m.js(READ_VALUE_JS, n)
+            got, want = self.set_value(item, text)
             if squeeze(got) != squeeze(want):
                 raise RuntimeError(f'field {n} now holds {got!r}, not {want!r} (autocomplete or a mask rewrote it)')
             note = f'{item["role"]} {n} {item["name"]!r} = {got!r} (read back)\n'
@@ -935,6 +980,34 @@ def normalize_url(raw):
     return ('http://' if local else 'https://') + raw
 
 
+ON_OFF = {'on': True, 'true': True, 'yes': True, 'checked': True, '1': True,
+          'off': False, 'false': False, 'no': False, 'unchecked': False, '0': False}
+
+
+def parse_fill(args):
+    """`NAME=VALUE …` (split at the first =) or `--json FILE|-` holding an
+    object, into [(ref, value)] in order."""
+    src = take(args, '--json', True)
+    if src is not None:
+        if args:
+            raise Usage('fill takes either NAME=VALUE pairs or --json, not both')
+        try:
+            data = json.loads(sys.stdin.read() if src == '-' else Path(src).read_text())
+        except (OSError, ValueError) as error:
+            raise Usage(f'--json: {error}') from None
+        if not isinstance(data, dict):
+            raise Usage('--json needs an object of {"field": "value"}')
+        pairs = [(str(k), ('on' if v else 'off') if isinstance(v, bool) else str(v)) for k, v in data.items()]
+    else:
+        if not args or any('=' not in a for a in args):
+            raise Usage('fill N|NAME=VALUE … | fill --json FILE|-')
+        pairs = [tuple(a.split('=', 1)) for a in args]
+    names = [k.strip() for k, _ in pairs]
+    if not all(names) or len(set(n.casefold() for n in names)) != len(names):
+        raise Usage('fill: every field needs a name, and each only once')
+    return [(k, v) for k, (_, v) in zip(names, pairs)]
+
+
 def strip(url):
     return url.split('#')[0]
 
@@ -981,6 +1054,8 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   open URL [--new-tab]                 go there (localhost:3000, /path, example.com); lists controls
   controls [--all] [--find T] [--role R] [--limit N]
   press N|NAME [--text T] [--enter] [--role R] [--confirmed]
+  fill N|NAME=VALUE … | --json FILE|-  several fields, all checked before any is typed; read back
+                                       (check boxes: on/off; <select>: option text). Submit with press
   type TEXT [--clear] [--editor]       into the focused field (--editor: Monaco/Ace/CodeMirror)
   key COMBO… [--confirmed]             Enter Tab Escape ctrl+a shift+Tab …
   read [--limit CHARS]                 the page's text
@@ -1080,6 +1155,8 @@ def dispatch(b, verb, args):
         if len(args) != 1:
             raise Usage('press N|NAME [--text T] [--enter] [--role R] [--confirmed]')
         return b.press(args[0], text, enter, role, confirmed)
+    if verb == 'fill':
+        return b.fill(parse_fill(args))
     if verb == 'type':
         editor, clear = take(args, '--editor'), take(args, '--clear')
         if len(args) != 1:

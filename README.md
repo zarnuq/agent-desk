@@ -151,6 +151,12 @@ that cost time:
 - `browser shot --control N|NAME` or `--sel CSS` (shadow roots, current
   frame) writes a PNG of that one element, scrolled into view. Marionette
   crops an element to the viewport; the output says so when it did.
+- `browser fill Name=Ada Email=a@b.c Country=Norway Newsletter=on` (or
+  `--json FILE|-`) resolves and checks every field before typing any, so a
+  secret field or a bad value leaves the form untouched; each field is read
+  back and a value a mask rewrote is a `MISMATCH` row and exit 1, with the
+  rest still filled. It never submits: `press` the button, which keeps the
+  destructive-button guard in one place.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it

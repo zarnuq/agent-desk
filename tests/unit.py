@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
-from browser import Usage, normalize_url  # noqa: E402
+from browser import Usage, normalize_url, parse_fill  # noqa: E402
 
 CASES = {
     'localhost': 'http://localhost',
@@ -54,4 +54,25 @@ if not (rel.startswith('file:///') and rel.endswith('/a.html')):
     failed += 1
     print(f'FAIL ./a.html: {rel!r}')
 print(f'{len(CASES) + 2 - failed}/{len(CASES) + 2} url cases pass')
+
+fills = 0
+def fill_case(args, want):
+    global failed, fills
+    fills += 1
+    try:
+        got = parse_fill(list(args))
+    except Usage:
+        got = Usage
+    if got != want:
+        failed += 1
+        print(f'FAIL fill {args!r}: {got!r} != {want!r}')
+
+fill_case(['a=1', 'b=x=y'], [('a', '1'), ('b', 'x=y')])
+fill_case(['Email=', ' Name =Ada'], [('Email', ''), ('Name', 'Ada')])
+fill_case(['a'], Usage)
+fill_case([], Usage)
+fill_case(['=v'], Usage)
+fill_case(['Name=a', 'name=b'], Usage)
+fill_case(['a=1', '--json', '-'], Usage)
+print(f'{fills} fill parse cases run')
 sys.exit(1 if failed else 0)
