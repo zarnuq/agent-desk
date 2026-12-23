@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
-from browser import (Usage, drag_steps, format_console, normalize_url, parse_fill, parse_storage,  # noqa: E402
+from browser import (Usage, engine_of, unpacked_id, drag_steps, format_a11y, format_console, tab_stuck, format_net, format_responsive, parse_widths, normalize_url, parse_fill, parse_storage,  # noqa: E402
                      describe, render_report, upload_files)
 
 CASES = {
@@ -165,4 +165,80 @@ for verb, args, url, want in [
         failed += 1
         print(f'FAIL describe {verb} {args}: {got!r} != {want!r}')
 print('describe checked')
+
+net = [{'t': 2, 'method': 'GET', 'url': '/ok.json?…', 'status': 200, 'ms': 4, 'type': 'application/json', 'size': 12,
+        'page': 'http://h/a'},
+       {'t': 1, 'method': 'POST', 'url': '/api/login', 'status': 401, 'ms': 9, 'type': 'text/html', 'size': 23,
+        'body': '<html>\n  login</html>', 'page': 'http://h/b'},
+       {'t': 3, 'method': 'GET', 'url': 'http://127.0.0.1:1/nope', 'status': 0, 'ms': 1, 'error': 'TypeError: x',
+        'page': 'http://h/a'},
+       {'t': 4, 'method': 'GET', 'url': '/img', 'status': 'opaque', 'ms': 2, 'page': 'http://h/a'}]
+checks = {
+    'all': (format_net(net, 'http://h/a'), '[b] POST   401 9ms /api/login (text/html, 23 B)\n'
+            'GET    200 4ms /ok.json?… (application/json, 12 B)\n'
+            'GET    ERR 1ms http://127.0.0.1:1/nope — TypeError: x\nGET    opaque 2ms /img'),
+    'failed+body': (format_net(net, 'http://h/b', failed=True, body=True),
+                    'POST   401 9ms /api/login (text/html, 23 B)\n    <html> login</html>\n'
+                    '[a] GET    ERR 1ms http://127.0.0.1:1/nope — TypeError: x'),
+    'match': (format_net(net, '', match='ok.json'), 'GET    200 4ms /ok.json?… (application/json, 12 B)'),
+    'limit': (format_net(net, 'http://h/a', limit=1).split('\n')[-1], '… 3 earlier (--limit N)'),
+    'empty': (format_net([], failed=True) + '|' + format_net([]), 'no failed requests|no requests'),
+}
+bad = [k for k, (got, want) in checks.items() if got != want]
+for k in bad:
+    failed += 1
+    print(f'FAIL format_net {k}: {checks[k][0]!r}')
+print('net format checked')
+
+if parse_widths('360,390,360, 768') != [360, 390, 768]:
+    failed += 1
+    print('FAIL parse_widths dedupe')
+for bad in ('', '99', '360,abc', '8001', ','.join(str(100 + i) for i in range(9))):
+    try:
+        parse_widths(bad)
+        failed += 1
+        print(f'FAIL parse_widths accepted {bad!r}')
+    except Usage:
+        pass
+got = format_responsive([
+    {'w': 390, 'h': 900, 'over': 24, 'shot': 'D/390.png', 'items': [{'path': 'div.hero > img', 'width': 414}]},
+    {'w': 768, 'h': 900, 'over': 5, 'shot': 'D/768.png', 'items': []},
+    {'w': 1024, 'h': 900, 'over': 0, 'hidden': True, 'shot': 'D/1024.png'},
+    {'w': 1440, 'h': 900, 'over': 0, 'shot': 'D/1440.png'},
+    {'w': 4000, 'h': 900, 'error': 'asked for 4000x900, the page got 1920x900'}])
+want = ('390x900 overflow +24px: div.hero > img (414px)  D/390.png\n'
+        '768x900 overflow +5px: no single element found (margins or transforms?)  D/768.png\n'
+        '1024x900 ok (overflow hidden by html/body)  D/1024.png\n1440x900 ok  D/1440.png\n'
+        '4000x900 not set: asked for 4000x900, the page got 1920x900')
+if got != want:
+    failed += 1
+    print(f'FAIL format_responsive: {got!r}')
+print('responsive checked')
+
+fs = [{'rule': 'contrast', 'where': 'p.low', 'detail': '1.26:1, needs 4.5:1'},
+      {'rule': 'lang', 'where': 'page', 'detail': '<html> has no lang'},
+      {'rule': 'label', 'where': "input 'q'", 'detail': 'no\nlabel'}]
+order = [{'id': 'a', 'role': 'link', 'name': 'jump', 'ring': True, 'shown': True},
+         {'id': 'b', 'role': 'entry', 'name': 'Search', 'ring': False, 'shown': True},
+         {'id': 'b', 'role': 'entry', 'name': 'Search', 'ring': False, 'shown': True}, None]
+got = format_a11y(fs, order, limit=2, unknown=1)
+want = ("3 findings: lang 1, label 1, contrast 1\nlang             page  <html> has no lang\n"
+        "label            input 'q'  no label\n… 1 more (--limit N)\n"
+        "(contrast not judged for 1 text element(s) over an image, gradient or unparsed colour)\n\nTab order:\n"
+        "  1 link 'jump'\n  2 entry 'Search'  ⚠ no focus ring\n  3 entry 'Search'  ⚠ no focus ring, stuck\n"
+        "  4 (focus left the page)")
+if got != want or tab_stuck(order) != [2] or format_a11y([]) != 'no static findings':
+    failed += 1
+    print(f'FAIL format_a11y: {got!r}')
+print('a11y format checked')
+
+# Chromium's id for an unpacked extension at a path (checked against Chromium 159: /tmp/adw/ext)
+if unpacked_id('/tmp/adw/ext') != 'jjflicelcbkkphldclhlpfipambpedln':
+    failed += 1
+    print(f"FAIL unpacked_id: {unpacked_id('/tmp/adw/ext')}")
+if [engine_of(b) for b in ('chromium', '/usr/bin/google-chrome-stable', 'firefox', 'zen-browser', None)] != \
+        ['chromium', 'chromium', 'firefox', 'firefox', 'firefox']:
+    failed += 1
+    print('FAIL engine_of')
+print('chromium helpers checked')
 sys.exit(1 if failed else 0)

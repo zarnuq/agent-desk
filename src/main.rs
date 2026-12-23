@@ -24,7 +24,9 @@ const USAGE: &str = "usage: agent-desk COMMAND [ARGS]
 
 Lifecycle:  start [--real-config] [--reach PATH] [--wayvnc PATH] [--width N --height N]
             status [--json] | stop | pause | resume | view [--control] [--no-open] | pane
-Apps:       run -- CMD... | obsidian [--plugin-dir P] | obsidian-cli CMD... | obsidian-reveal PATH
+Apps:       run [--wait-window TEXT [--timeout S]] -- CMD... | logs PID [--tail N]
+            obsidian [--plugin-dir P] [--wait-window TEXT] | obsidian-reload [--plugin-dir P] | obsidian-cli CMD...
+            | obsidian-reveal PATH
             windows [--json] | focus ID | desktop N | geometry ID X Y W H | close ID | kill PID
             wait-window TEXT [--timeout S] [--exact] | opened
 Input:      move X Y | click [left|middle|right] | scroll DIR [N] | drag X1 Y1 X2 Y2
@@ -229,29 +231,51 @@ fn run(argv: Vec<String>) -> Result<i32> {
         "wait-window" => {
             let p = parse(args, &[("--timeout", 1), ("--exact", 0)], false)?;
             let [text] = p.rest.as_slice() else { bail!("wait-window requires TEXT") };
-            let deadline = monotonic() + p.f64("--timeout", 20.0)?;
-            loop {
-                let list = connected(request("windows", &[]))?;
-                let found = list["windows"].as_array().and_then(|ws| {
-                    ws.iter()
-                        .find(|w| {
-                            let (app, title) = (get_str(w, "appId"), get_str(w, "title"));
-                            if p.flag("--exact") { app == text } else { app.contains(text.as_str()) || title.contains(text.as_str()) }
-                        })
-                        .cloned()
-                });
-                if let Some(w) = found {
-                    println!("{}", w["id"]);
-                    return Ok(0);
-                }
-                if monotonic() > deadline {
-                    bail!("no window matching {text:?} within {} s", p.f64("--timeout", 20.0)?);
-                }
-                sleep(0.2);
+            let w = wait_window(text, p.flag("--exact"), p.f64("--timeout", 20.0)?, None, &[])?;
+            println!("{}", w["id"]);
+            return Ok(0);
+        }
+        "logs" => {
+            let p = parse(args, &[("--tail", 1)], false)?;
+            let [pid] = p.rest.as_slice() else { bail!("logs requires PID (the number `run` printed)") };
+            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("logs requires PID (the number `run` printed), not {pid:?}");
             }
+            let path = runtime().join(format!("app-{pid}.log"));
+            let text = fs::read(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+            let n = p.i64("--tail")?.unwrap_or(40).max(1) as usize;
+            print!("{}", tail_lines(&String::from_utf8_lossy(&text), n));
+            return Ok(0);
         }
         _ => {}
     }
+
+    // run/obsidian --wait-window TEXT [--timeout S]: wait for its window, and
+    // fail at once (exit code + log tail) if the app dies first.
+    let mut args = args.to_vec();
+    let mut wait = None;
+    if command == "run" || command == "obsidian" {
+        let text = take_leading(&mut args, "--wait-window")?;
+        let timeout = take_leading(&mut args, "--timeout")?;
+        match (text, timeout) {
+            (Some(t), timeout) => {
+                let secs: f64 = timeout.as_deref().unwrap_or("20").parse().map_err(|_| anyhow!("--timeout: invalid number"))?;
+                wait = Some((t, secs));
+            }
+            (None, Some(_)) => bail!("--timeout goes with --wait-window"),
+            _ => {}
+        }
+    }
+    let args = args.as_slice();
+    // `run` waits for a NEW window: one already open (another kitty) isn't the
+    // one it launched. obsidian matches any, since a running one takes the launch.
+    let before: Vec<i64> = match (&wait, command.as_str()) {
+        (Some(_), "run") => connected(request("windows", &[]))?["windows"]
+            .as_array()
+            .map(|ws| ws.iter().filter_map(|w| w["id"].as_i64()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
 
     // Everything else is one supervisor request.
     let (values, json_out) = request_values(&command, args)?;
@@ -293,15 +317,96 @@ fn run(argv: Vec<String>) -> Result<i32> {
                 );
             }
         }
-        "obsidian-cli" | "clip" if result.get("output").is_some() => print!("{}", get_str(&result, "output")),
+        "obsidian-cli" | "obsidian-reload" | "clip" if result.get("output").is_some() => print!("{}", get_str(&result, "output")),
         "claim" => println!("export AGENT_DESK_CLAIM={}", get_str(&result, "token")),
         "record" | "shot" => println!("{}", get_str(&result, "path")),
         "a11y" => println!("{}", result["accessibility"]),
         "view" if values.iter().any(|v| v == "--no-open") => println!("{}", get_str(&result, "socket")),
-        "run" | "obsidian" => println!("{}", result["pid"]),
+        "run" | "obsidian" => match &wait {
+            Some((text, secs)) => {
+                let pid = result["pid"].as_i64().ok_or_else(|| anyhow!("no pid in the reply"))?;
+                let w = wait_window(text, false, *secs, Some(pid), &before)?;
+                println!("{pid} {}", w["id"]);
+            }
+            None => println!("{}", result["pid"]),
+        },
         _ => {}
     }
     Ok(0)
+}
+
+/// Remove `NAME VALUE` from the options before the command (`run`'s argv
+/// starts at the first operand or after `--`, and is never searched).
+fn take_leading(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
+    let mut i = 0;
+    while i < args.len() && args[i] != "--" && args[i].starts_with("--") {
+        if args[i] == name {
+            if i + 1 >= args.len() {
+                bail!("argument {name}: expected 1 argument");
+            }
+            let v = args.remove(i + 1);
+            args.remove(i);
+            return Ok(Some(v));
+        }
+        i += 2; // every leading option of run/obsidian takes one value
+    }
+    Ok(None)
+}
+
+/// The last `n` lines of a log, ending in a newline.
+fn tail_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = lines[lines.len().saturating_sub(n)..].join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Poll until a window's app id or title contains `text` (equals the app id
+/// with `exact`), other than the ids in `skip`. With `pid`, an app that exits
+/// non-zero first fails at once with its log tail; exit 0 keeps waiting (a
+/// launcher that handed off).
+fn wait_window(text: &str, exact: bool, timeout: f64, pid: Option<i64>, skip: &[i64]) -> Result<Value> {
+    let start = monotonic();
+    loop {
+        // status carries the window list and every process's exit code in one reply
+        let list = connected(request(if pid.is_some() { "status" } else { "windows" }, &[]))?;
+        let found = list["windows"].as_array().and_then(|ws| {
+            ws.iter()
+                .filter(|w| !w["id"].as_i64().is_some_and(|id| skip.contains(&id)))
+                .find(|w| {
+                    let (app, title) = (get_str(w, "appId"), get_str(w, "title"));
+                    if exact { app == text } else { app.contains(text) || title.contains(text) }
+                })
+                .cloned()
+        });
+        if let Some(w) = found {
+            return Ok(w);
+        }
+        if let Some(pid) = pid {
+            let exit = list["processes"]
+                .as_array()
+                .and_then(|ps| ps.iter().find(|p| p["pid"].as_i64() == Some(pid)))
+                .and_then(|p| p["exit"].as_i64());
+            if let Some(code) = exit.filter(|c| *c != 0) {
+                let log = fs::read(runtime().join(format!("app-{pid}.log"))).unwrap_or_default();
+                let how = if code < 0 { format!("was killed by signal {}", -code) } else { format!("exited {code}") };
+                bail!(
+                    "{how} after {:.1} s, before a window matching {text:?}; app-{pid}.log ends:\n{}",
+                    monotonic() - start,
+                    match tail_lines(&String::from_utf8_lossy(&log), 20).trim_end() {
+                        "" => "(nothing written)".to_owned(),
+                        t => t.to_owned(),
+                    }
+                );
+            }
+        }
+        if monotonic() - start > timeout {
+            bail!("no window matching {text:?} within {timeout} s");
+        }
+        sleep(0.2);
+    }
 }
 
 fn connected(r: Result<Value>) -> Result<Value> {
@@ -390,7 +495,7 @@ fn request_values(command: &str, args: &[String]) -> Result<(Vec<String>, bool)>
             v.extend(p.rest);
             (v, false)
         }
-        "obsidian" => {
+        "obsidian" | "obsidian-reload" => {
             let p = parse(args, &[("--plugin-dir", 1)], true)?;
             let mut v = Vec::new();
             if let Some(d) = p.value("--plugin-dir") {
@@ -552,5 +657,35 @@ fn obsidian_reveal(path: &str) -> Result<(i64, i64)> {
     match win {
         Some(w) if w["visible"].as_bool() == Some(true) => Ok((x + w["x"].as_i64().unwrap_or(0), y + w["y"].as_i64().unwrap_or(0))),
         _ => bail!("the private Obsidian window is not visible; focus it first"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn take_leading_stops_at_the_command() {
+        let mut a = v(&["--wait-window", "kitty", "--timeout", "5", "--", "kitty", "--timeout", "9"]);
+        assert_eq!(take_leading(&mut a, "--wait-window").unwrap().as_deref(), Some("kitty"));
+        assert_eq!(take_leading(&mut a, "--timeout").unwrap().as_deref(), Some("5"));
+        assert_eq!(a, v(&["--", "kitty", "--timeout", "9"]));
+        let mut b = v(&["echo", "--wait-window", "x"]);
+        assert_eq!(take_leading(&mut b, "--wait-window").unwrap(), None);
+        let mut c = v(&["--plugin-dir", "--wait-window", "--wait-window", "obsidian"]);
+        assert_eq!(take_leading(&mut c, "--wait-window").unwrap().as_deref(), Some("obsidian"));
+        assert_eq!(c, v(&["--plugin-dir", "--wait-window"]));
+        assert!(take_leading(&mut v(&["--wait-window"]), "--wait-window").is_err());
+    }
+
+    #[test]
+    fn tail_lines_keeps_the_end() {
+        assert_eq!(tail_lines("a\nb\r\nc", 2), "b\nc\n");
+        assert_eq!(tail_lines("a\n", 5), "a\n");
+        assert_eq!(tail_lines("", 3), "");
     }
 }

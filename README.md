@@ -4,11 +4,11 @@ A real headless river/Reach desktop for GUI work by agents while the normal
 desktop stays usable, and `agent-desk pane`, the window that shows it. One Rust
 binary: the CLI, the supervisor daemon and the pane. Two Python helpers are
 embedded in it and written to the runtime dir on use: `helpers/browser.py`
-(Firefox over Marionette) and `helpers/a11y.py` (AT-SPI through gi).
+(Firefox over Marionette, or Chromium through chromedriver) and `helpers/a11y.py` (AT-SPI through gi).
 
 ```sh
 agent-desk start
-agent-desk obsidian --plugin-dir ~/Projects/doc-works
+agent-desk obsidian --plugin-dir ~/code/my-plugin
 agent-desk windows
 agent-desk shot /tmp/agent.png
 agent-desk pane            # or: agent-desk view
@@ -115,7 +115,7 @@ taken, so it never drives another browser). The client
 side (`helpers/browser.py`, run with `/usr/bin/python3`) talks to Firefox itself; the supervisor's
 `browser` command is only its gate, so claims and pause apply as to input.
 Each verb opens a Marionette session and deletes it. Adapted from the Marionette
-driver in `~/notes/certs/bin/web` and from Omarchy's `agent browser`. Facts
+driver in an earlier personal script and from Omarchy's `agent browser`. Facts
 that cost time:
 
 - Marionette takes **flat** session capabilities. The W3C form
@@ -192,20 +192,62 @@ that cost time:
   load, a missing `file://` target. Same-site URLs are checked with `fetch`
   inside the page (its cookies apply), HEAD then GET; 401/403/429 count as
   refused, not dead. Other hosts are contacted only with `--external`.
+- `browser start --binary chromium [--extension DIR]…` drives Chromium instead
+  of Firefox, with every verb unchanged. Chromium runs with its DevTools port
+  on 127.0.0.1 (as open to local processes as Marionette's port), and one
+  chromedriver is attached to it for the browser's lifetime, so a dialog that
+  opens between two commands is visible to the next one. `--extension` loads
+  an unpacked extension at startup (repeatable; a different set restarts the
+  browser). `browser extensions` lists the loaded ones with their ids (worked
+  out from the path, the way Chromium does it) and their popup, options and
+  service worker pages. chromedriver can't drive `chrome-extension://` tabs:
+  it hides them, and `open` refuses those URLs. Test an extension through what
+  it does on web pages (content scripts, injected UI). Chromium windows stop at
+  500 px wide, so `viewport` and `responsive` need Firefox below that.
+  chromedriver comes from `$AGENT_DESK_CHROMEDRIVER`, `PATH` or grabbit's bin.
 - `browser console [--keep]` prints page errors, unhandled rejections, failed
   loads and `console.error`/`warn` since the last read. Every browser verb
   installs a hook in the page (its scripts run in the page's global, so it
   outlives the Marionette session) that writes to `sessionStorage`, which also
   survives a reload of the same site. It can't see what happened before the
   first verb touched the document, such as load-time errors: reload, then act.
+- `browser net [--failed] [--match TEXT] [--body] [--keep] [--limit N]` lists
+  the page's `fetch` and `XMLHttpRequest` calls since the last read, one per
+  line: method, status (`ERR` for a network error), time, path, type and size.
+  The same hook records them. Query strings show as `?…` and request bodies are
+  never kept (a token in the path still shows). `--body` adds the first 300
+  characters of each failed response; that text sits in the site's
+  `sessionStorage` until read, where the page's own scripts can see it.
+  `aborted` (cancelled by the page) and `redirect` (`redirect: 'manual'`) don't
+  count as failed.
+  Page loads, images and `sendBeacon` are not listed (use `links --check`).
 - `browser report DIR [--no-links]` writes one folder of QA evidence for the
-  current page (0600 files): `page.png` (full page), `console.txt`,
+  current page (0600 files): `page.png` (full page), `console.txt`, `net.txt`,
   `links.txt` (`--check`), `controls.txt`, `page.txt` and `report.md` with a
   PASS/FAIL verdict on its third line; exit 1 when this page logged errors or
-  has dead references. It keeps the console buffer (`console` still shows it)
+  has dead references. Failed requests are listed in `report.md` but don't
+  change the verdict (an app can expect a 401). It keeps the console buffer (`console` still shows it)
   and refuses a non-empty DIR without `--force`. The console buffer spans the
   site, so entries carry their page: the verdict counts this page's only, and
   `console` labels other pages' entries.
+- `browser a11y [--tab N] [--no-contrast] [--sel CSS] [--limit N]` audits the
+  current frame (or one subtree) without fetching anything: `lang`, empty
+  `title`, controls with no accessible name, fields with no label (placeholder
+  only counts as none), images with no `alt`, text contrast under 4.5:1 (3:1
+  large), skipped heading levels, duplicated ids that a label or ARIA points
+  at, positive `tabindex` and focusables inside `aria-hidden`. Text over an
+  image or gradient is counted as not judged. `--tab N` presses Tab N times
+  from the start of the page (positive tabindex first, as the browser does)
+  and lists the stops, flagging no focus ring (no outline or box-shadow),
+  hidden stops and focus that doesn't move (a trap). Exit 1 on any finding.
+  The Tab presses reach the page's own key handlers.
+- `browser responsive DIR [--widths 360,390,768,1024,1440] [--height 900]
+  [--full] [--force]` sets each width with `viewport`, saves `DIR/<width>.png`
+  and prints what makes the page scroll sideways there: the overflow in px and
+  up to three outermost elements past the right edge (`div.hero > img
+  (414px)`). Content in its own scroller (`overflow-x` other than visible) and
+  `position: fixed` elements don't count. Exit 1 when any width overflows. The
+  viewport goes back to the one set before, or fills the screen.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it
@@ -261,15 +303,17 @@ host bus.
 owned process summaries and the loaded Reach PID/starttime/binary SHA-256.
 `status.json` is also published for the widget without subprocess polling.
 Logs (fresh on every `start`; they used to append across sessions) are `supervisor.log`, `river.log`, `input.log`, `view.log`, `viewer.log`, `activity.jsonl`
-and `app.log` in that runtime directory. `error.json` records startup failures.
+and one `app-PID.log` per launch (`logs PID`) in that runtime directory. `error.json` records startup failures.
 
 Commands:
 
 | Command | Purpose |
 | --- | --- |
 | `start [--real-config] [--reach PATH] [--wayvnc PATH] [--width N --height N]` | Idempotent startup; default 1920×1200, scale 1, agent Reach defaults |
-| `run -- COMMAND …` | Start an app using the private session environment |
-| `obsidian [--plugin-dir PATH]` | Real `~/notes`, private profile + `.obsidian-agent` config, plugin copy |
+| `run [--wait-window TEXT [--timeout S]] -- COMMAND …` | Start an app using the private session environment; prints its PID. With `--wait-window`, waits for a new window whose appId/title contains TEXT and prints `PID WINDOW_ID`; if the app exits non-zero first, fails at once with the exit code (or signal) and the end of its log, instead of timing out |
+| `logs PID [--tail N]` | The last N (40) lines of an app's stdout/stderr (`app-PID.log`) |
+| `obsidian [--plugin-dir PATH] [--wait-window TEXT]` | Real vault, private profile + `.obsidian-agent` config, plugin copy |
+| `obsidian-reload [--plugin-dir PATH]` | Copy the plugin build again and reload it in the running private Obsidian |
 | `obsidian-cli COMMAND …` | Direct checked private Obsidian Unix CLI connection |
 | `windows [--json]` / `focus ID` | Discover and select managed windows |
 | `desktop N` | Select desktop 1–9 |
@@ -306,23 +350,30 @@ not proof that an application rendered/saved; verify its state and saved files.
 
 ## Obsidian
 
-`obsidian` opens the real `~/notes` in a private Electron profile
+`obsidian` opens the real vault (`$AGENT_DESK_VAULT`, else the one your Obsidian has open, else `~/notes`) in a private Electron profile
 (`~/.local/state/agent-desk/obsidian`) whose per-device config folder override
-(localStorage `<vaultId>-config`) is `~/notes/.obsidian-agent`. Files are the real
+(localStorage `<vaultId>-config`) is `<vault>/.obsidian-agent`. Files are the real
 ones; the host app's `.obsidian` (workspace, installed plugin builds) is never
 written. Before each launch with no private Obsidian running, the real `.obsidian`
 is copied over `.obsidian-agent` without `workspace*.json` or sync conflicts
 (symlinked plugins are copied as files); the given plugin build is then installed
 there and enabled. `plugin-build.json` records source, version, vault and hashes.
-`/.obsidian-agent` is in `~/notes/.stignore`.
+Without `--plugin-dir` the plugin is the last one installed, else none; a `--plugin-dir` without `manifest.json` and `main.js`
+is an error, not a launch without the plugin. `styles.css` is optional.
 
-The override must exist before `~/notes` first opens in the profile, or Obsidian
+`obsidian-reload [--plugin-dir PATH]` is the edit-build-test loop without a
+restart: it copies the build again and, in the running private Obsidian,
+disables the plugin, re-reads manifests and enables it, then checks that it
+loaded (`reloaded my-plugin: loaded 1.7.1`).
+If the vault syncs (Syncthing, git), ignore `/.obsidian-agent` there.
+
+The override must exist before the vault first opens in the profile, or Obsidian
 uses and rewrites the real `.obsidian`. The first launch therefore opens the
 scratch vault `~/.local/state/agent-desk/vault`, sets the override and plugin
 trust (`enable-plugin-<vaultId>`), quits cleanly (a killed renderer loses
 unflushed localStorage), and reads both back in a second, fresh process. Every
 later launch first re-reads them from the scratch vault (~4 s) and only then
-opens `~/notes`; a mismatch rewrites and re-verifies them, or refuses.
+opens the vault; a mismatch rewrites and re-verifies them, or refuses.
 
 ```sh
 agent-desk obsidian-cli eval 'code=JSON.stringify({vault:app.vault.adapter.basePath,configDir:app.vault.configDir,file:app.workspace.getActiveFile()?.path})'

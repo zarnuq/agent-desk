@@ -5,7 +5,7 @@ The window is an ordinary GUI Firefox on the private desktop, so the user can
 watch it (View) or take it over (Take control) at any time. Every command opens
 a Marionette session and closes it again; nothing stays attached between calls.
 
-Adapted from ~/notes/certs/bin/web (the Marionette client, shadow-DOM walking,
+Adapted from an earlier personal Marionette script (the Marionette client, shadow-DOM walking,
 tabs and frames, settling SPAs) and from Omarchy's `agent browser` (stable
 control numbers, a report of what changed after every action, fields read back
 after filling, guards for secrets and destructive buttons).
@@ -16,9 +16,11 @@ Exit status: 0 done, 1 failed, 2 bad arguments, 3 not found / stale / ambiguous,
 """
 import base64
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import sys
@@ -32,6 +34,7 @@ ELEM = 'element-6066-11e4-a52e-4f735466cecf'
 DEFAULT_PORT = 2899  # certs workers use 2828+N on the same desktop
 STATE_HOME = Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'agent-desk'
 DEFAULT_PROFILE = STATE_HOME / 'firefox'
+CHROMIUM_PROFILE = STATE_HOME / 'chromium'
 DOWNLOADS = Path.home() / 'Downloads' / 'agent-desk'
 # Names and autocomplete tokens of fields that take secrets. Checked in the page too.
 SECRET_RE = (r'(^|[^a-z0-9])(pass(word|code|phrase)?|pwd|pin|otp|one ?time|2fa|totp|cvv|cvc|csc|card ?(number|no)|'
@@ -119,6 +122,134 @@ class Marionette:
         except (OSError, RuntimeError):
             pass
         self.sock.close()
+
+
+def engine_of(binary):
+    """'chromium' for Chromium-family binaries, else 'firefox' (Firefox, Zen, LibreWolf…)."""
+    name = Path(binary or 'firefox').name.lower()
+    return 'chromium' if any(k in name for k in ('chromium', 'chrome', 'brave', 'vivaldi', 'edge')) else 'firefox'
+
+
+def unpacked_id(path):
+    """The id Chromium gives an unpacked extension: SHA-256 of its absolute
+    path, first 32 hex digits spelled with a-p."""
+    digest = hashlib.sha256(str(Path(path).expanduser().absolute()).encode()).hexdigest()[:32]
+    return ''.join(chr(ord('a') + int(c, 16)) for c in digest)
+
+
+class ChromeDriver:
+    """The Marionette client's interface (`cmd`, `js`, `close`) over a
+    chromedriver attached to an already running Chromium (its DevTools port),
+    so every verb runs unchanged. chromedriver lives for one CLI call;
+    deleting an attached session leaves the browser running."""
+
+    # Marionette command -> (HTTP method, path under the session; {id} from params)
+    ROUTES = {
+        'WebDriver:Navigate': ('POST', '/url'), 'WebDriver:GetCurrentURL': ('GET', '/url'),
+        'WebDriver:GetTitle': ('GET', '/title'), 'WebDriver:ExecuteScript': ('POST', '/execute/sync'),
+        'WebDriver:GetWindowHandle': ('GET', '/window'), 'WebDriver:GetWindowHandles': ('GET', '/window/handles'),
+        'WebDriver:SwitchToWindow': ('POST', '/window'), 'WebDriver:NewWindow': ('POST', '/window/new'),
+        'WebDriver:CloseWindow': ('DELETE', '/window'), 'WebDriver:PerformActions': ('POST', '/actions'),
+        'WebDriver:ReleaseActions': ('DELETE', '/actions'), 'WebDriver:GetCookies': ('GET', '/cookie'),
+        'WebDriver:DeleteAllCookies': ('DELETE', '/cookie'), 'WebDriver:GetAlertText': ('GET', '/alert/text'),
+        'WebDriver:AcceptAlert': ('POST', '/alert/accept'), 'WebDriver:DismissAlert': ('POST', '/alert/dismiss'),
+        'WebDriver:SendAlertText': ('POST', '/alert/text'), 'WebDriver:SetTimeouts': ('POST', '/timeouts'),
+        'WebDriver:ElementClick': ('POST', '/element/{id}/click'),
+        'WebDriver:ElementClear': ('POST', '/element/{id}/clear'),
+        'WebDriver:ElementSendKeys': ('POST', '/element/{id}/value'),
+    }
+
+    def __init__(self, debug_port, driver_port, session=None):
+        """Attach to the chromedriver `browser start` launched. One session
+        lives as long as the browser, so a dialog a page opened between two
+        commands is known to the next (a fresh session would hang on it)."""
+        self.debug_port, self.port, self.session = debug_port, driver_port, session
+        try:
+            ready = self._http('GET', '/status', None).get('ready')
+        except (OSError, RuntimeError):
+            ready = False
+        if not ready:
+            raise RuntimeError('chromedriver is not answering; `browser stop` and `browser start --binary chromium`')
+
+    def _http(self, method, path, body):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(f'http://127.0.0.1:{self.port}{path}', data=data, method=method,
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                reply = json.loads(r.read() or b'{}')
+        except urllib.error.HTTPError as e:
+            try:
+                reply = json.loads(e.read() or b'{}')
+            except ValueError:
+                raise RuntimeError(f'chromedriver HTTP {e.code}') from None
+        value = reply.get('value')
+        if isinstance(value, dict) and value.get('error'):
+            raise RuntimeError(f"{value['error']}: {str(value.get('message', ''))[:300]}")
+        return value
+
+    def cdp(self, method, params=None):
+        """A DevTools command through chromedriver (full-page shots, downloads)."""
+        return self._http('POST', f'/session/{self.session}/goog/cdp/execute', {'cmd': method, 'params': params or {}})
+
+    def cmd(self, name, params=None):
+        params = dict(params or {})
+        if name == 'WebDriver:NewSession' and self.session:
+            try:
+                self._http('GET', f'/session/{self.session}/window/handles', None)
+                return {'sessionId': self.session}  # still attached: reuse it
+            except (OSError, RuntimeError):
+                self.session = None
+        if name == 'WebDriver:NewSession':
+            # chromedriver lists no chrome-extension:// tab and can't attach when
+            # those are all there is: keep one ordinary tab around.
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{self.debug_port}/json/list', timeout=5) as r:
+                    pages = [t for t in json.loads(r.read()) if t.get('type') == 'page'
+                             and not t.get('url', '').startswith('chrome-extension://')]
+                if not pages:
+                    urllib.request.urlopen(urllib.request.Request(
+                        f'http://127.0.0.1:{self.debug_port}/json/new?about:blank', method='PUT'), timeout=5).close()
+            except (OSError, ValueError):
+                pass
+            caps = {'browserName': 'chrome', 'goog:chromeOptions': {'debuggerAddress': f'127.0.0.1:{self.debug_port}'},
+                    'pageLoadStrategy': params.get('pageLoadStrategy', 'eager'),
+                    'unhandledPromptBehavior': params.get('unhandledPromptBehavior', 'ignore')}
+            got = self._http('POST', '/session', {'capabilities': {'alwaysMatch': caps}})
+            self.session = got['sessionId']
+            return got
+        if name == 'WebDriver:DeleteSession':
+            if self.session:
+                self._http('DELETE', f'/session/{self.session}', None)
+                self.session = None
+            return None
+        if name == 'Marionette:SetContext':
+            return None  # chromedriver is always in content
+        if name == 'WebDriver:SwitchToFrame':
+            frame = {ELEM: params['element']} if params.get('element') else params.get('id')
+            return self._http('POST', f'/session/{self.session}/frame', {'id': frame})
+        if name == 'WebDriver:TakeScreenshot':
+            if params.get('id'):
+                return self._http('GET', f"/session/{self.session}/element/{params['id']}/screenshot", None)
+            if params.get('full'):
+                size = self.cdp('Page.getLayoutMetrics')['cssContentSize']
+                return self.cdp('Page.captureScreenshot', {
+                    'format': 'png', 'captureBeyondViewport': True,
+                    'clip': {'x': 0, 'y': 0, 'width': size['width'], 'height': size['height'], 'scale': 1}})['data']
+            return self._http('GET', f'/session/{self.session}/screenshot', None)
+        if name not in self.ROUTES:
+            raise RuntimeError(f'unsupported operation: {name} is not available in Chromium')
+        method, path = self.ROUTES[name]
+        path = path.format(id=params.pop('id', ''))
+        if name == 'WebDriver:ElementSendKeys':
+            params = {'text': params.get('text', '')}
+        return self._http(method, f'/session/{self.session}{path}', params if method == 'POST' else None)
+
+    def js(self, script, *args):
+        return self.cmd('WebDriver:ExecuteScript', {'script': script, 'args': list(args)})
+
+    def close(self):
+        pass  # the session outlives the call (see __init__); `browser stop` ends it with the driver
 
 
 # Pages built from web components keep their content in open shadow roots,
@@ -227,6 +358,128 @@ for (const e of deepAll(SEL)) {
 return {items: out, next};
 """
 
+# A static accessibility audit of the current frame (or one subtree): the
+# checks that need no assistive technology to judge. Contrast composites the
+# text's background up the ancestors; text over an image or gradient can't be
+# judged and is counted as unknown.
+A11Y_JS = DEEP + NAMES + r"""
+const [contrast, sel, cap] = arguments;
+const scope = sel ? deepAll(sel)[0] : document;
+if (!scope) return {error: 'no element matches ' + sel};
+const all = (q) => sel ? [scope, ...scope.querySelectorAll('*')].filter(e => e.matches(q)) : deepAll(q);
+const out = [];
+const shown = (e) => { const r = e.getBoundingClientRect(), st = getComputedStyle(e);
+  return r.width >= 1 && r.height >= 1 && st.visibility !== 'hidden' && st.display !== 'none'; };
+const label = (e) => {
+  let n = e.tagName.toLowerCase();
+  if (e.id) n += '#' + e.id; else if (e.classList.length) n += '.' + [...e.classList].slice(0, 2).join('.');
+  const name = squeeze(nameOf(e)).slice(0, 40);
+  return name ? n + " '" + name + "'" : n;
+};
+const add = (rule, e, detail) => { if (out.length < cap) out.push({rule, where: e ? label(e) : 'page', detail: detail || ''}); };
+const hiddenTree = (e) => !!e.closest('[aria-hidden=true]');
+
+if (!sel) {
+  if (!squeeze(document.documentElement.getAttribute('lang'))) add('lang', null, '<html> has no lang');
+  if (!squeeze(document.title)) add('title', null, 'empty <title>');
+}
+// Controls with no accessible name (form fields are the label rule's).
+const CONTROLS = 'a[href],button,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],'
+  + '[role=tab],[role=menuitem],[role=option],[role=combobox],[role=slider]';
+const FIELDS = 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]):not([type=image]),select,textarea';
+const realName = (e) => {
+  const n = nameOf(e);
+  // nameOf falls back to the name attribute, which no screen reader reads out
+  return n && n !== squeeze(e.getAttribute('name')) ? n : '';
+};
+for (const e of all(CONTROLS)) {
+  if (e.matches(FIELDS) || !shown(e) || hiddenTree(e)) continue;
+  if (!realName(e)) add('no-name', e, 'a ' + roleOf(e) + ' with no accessible name (text, aria-label or alt)');
+}
+for (const e of all(FIELDS)) {
+  if (!shown(e) || hiddenTree(e)) continue;
+  const labelled = (e.labels && e.labels.length && squeeze([...e.labels].map(l => l.innerText).join(' ')))
+    || squeeze(e.getAttribute('aria-label')) || e.getAttribute('aria-labelledby') || squeeze(e.title);
+  if (!labelled) add('label', e, e.placeholder ? 'placeholder only, no label' : 'no label');
+}
+for (const e of all('img,svg[role=img],[role=img]')) {
+  if (!shown(e) || hiddenTree(e)) continue;
+  if (e.tagName === 'IMG' ? !e.hasAttribute('alt') && !squeeze(e.getAttribute('aria-label'))
+      : !squeeze(e.getAttribute('aria-label')) && !e.getAttribute('aria-labelledby') && !(e.querySelector && e.querySelector('title')))
+    add('img-alt', e, e.tagName === 'IMG' ? 'no alt (alt="" if decorative)' : 'image role with no name');
+}
+// Headings that skip a level going down (h2 -> h4).
+let last = 0;
+for (const h of all('h1,h2,h3,h4,h5,h6,[role=heading]')) {
+  if (!shown(h) || hiddenTree(h)) continue;
+  const lv = h.tagName[0] === 'H' && h.tagName.length === 2 ? +h.tagName[1] : +(h.getAttribute('aria-level') || 2);
+  if (last && lv > last + 1) add('heading-skip', h, 'h' + last + ' then h' + lv);
+  last = lv;
+}
+const ids = {};
+for (const e of all('[id]')) ids[e.id] = (ids[e.id] || 0) + 1;
+const refs = new Set();
+for (const e of all('[for],[aria-labelledby],[aria-describedby],[aria-controls]'))
+  for (const a of ['for', 'aria-labelledby', 'aria-describedby', 'aria-controls'])
+    for (const id of (e.getAttribute(a) || '').split(/\s+/)) if (id) refs.add(id);
+for (const id of refs) if (ids[id] > 1) add('dup-id', document.getElementById(id), 'id "' + id + '" is used ' + ids[id] + ' times and referenced by a label or ARIA');
+for (const e of all('[tabindex]')) if (+e.getAttribute('tabindex') > 0) add('tabindex', e, 'tabindex=' + e.getAttribute('tabindex') + ' reorders the Tab key');
+const FOCUSABLE = 'a[href],button,input:not([type=hidden]),select,textarea,[tabindex]:not([tabindex="-1"]),[contenteditable=true]';
+for (const e of all('[aria-hidden=true] ' + FOCUSABLE.split(',').join(',[aria-hidden=true] ')))
+  if (!e.disabled && shown(e)) add('hidden-focusable', e, 'focusable inside aria-hidden: reachable by Tab, silent to a screen reader');
+
+let unknown = 0;
+if (contrast) {
+  const rgba = (c) => { const m = /^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/.exec(c || '');
+    return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null; };
+  const over = (top, under) => { const a = top[3]; return [0, 1, 2].map(i => top[i] * a + under[i] * (1 - a)).concat(1); };
+  const lum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]); };
+  const background = (e) => {
+    const layers = [];
+    for (let a = e; a; a = a.parentElement || (a.getRootNode && a.getRootNode().host) || null) {
+      const st = getComputedStyle(a);
+      if (st.backgroundImage && st.backgroundImage !== 'none') return null;
+      const c = rgba(st.backgroundColor);
+      if (c === null) return null;
+      if (c[3] > 0) { layers.push(c); if (c[3] >= 1) break; }
+    }
+    return layers.reduceRight((under, top) => over(top, under), [255, 255, 255, 1]);
+  };
+  let n = 0;
+  for (const e of all('body *')) {
+    if (++n > 3000) break;
+    if (![...e.childNodes].some(t => t.nodeType === 3 && t.textContent.trim())) continue;
+    if (!shown(e) || hiddenTree(e) || e.closest('[disabled],[aria-disabled=true]')) continue;
+    const st = getComputedStyle(e);
+    const fg0 = rgba(st.color), bg = background(e);
+    if (!fg0 || !bg) { unknown++; continue; }
+    const fg = over(fg0, bg);
+    const [hi, lo] = [lum(fg), lum(bg)].sort((x, y) => y - x);
+    const ratio = (hi + 0.05) / (lo + 0.05);
+    const px = parseFloat(st.fontSize), large = px >= 24 || (px >= 18.66 && +st.fontWeight >= 700);
+    if (ratio < (large ? 3 : 4.5))
+      add('contrast', e, ratio.toFixed(2) + ':1, needs ' + (large ? '3' : '4.5') + ':1 (' + st.color + ' on rgb(' + bg.slice(0, 3).map(Math.round).join(', ') + '))');
+  }
+}
+return {findings: out, unknown, full: out.length >= cap};
+"""
+
+# The element focus is on, for the Tab walk: what it is and whether focus is
+# drawn (an outline or a box-shadow; a page that marks focus some other way
+# reads as not drawn).
+FOCUS_JS = DEEP + NAMES + r"""
+const e = focused();
+if (!e) return null;
+const r = e.getBoundingClientRect(), st = getComputedStyle(e);
+const ring = (st.outlineStyle !== 'none' && parseFloat(st.outlineWidth) > 0) || (st.boxShadow && st.boxShadow !== 'none');
+let id = e.getAttribute('data-agent-focus');
+if (!id) { id = String(Math.random()).slice(2, 10); e.setAttribute('data-agent-focus', id); }
+return {id, role: roleOf(e), name: nameOf(e).slice(0, 60), ring: !!ring,
+        shown: r.width >= 1 && r.height >= 1 && st.visibility !== 'hidden' && !e.closest('[aria-hidden=true]'),
+        tag: e.tagName.toLowerCase()};
+"""
+
 TEXT_JS = r"""
 let t = document.body ? document.body.innerText : '';
 if (t.trim().length < 200 && [...document.querySelectorAll('*')].some(e => e.shadowRoot)) {
@@ -284,7 +537,8 @@ const one = async (u) => {
   for (const method of ['HEAD', 'GET']) {
     const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
     try {
-      const r = await fetch(u, {method, signal: ctl.signal, redirect: 'follow', cache: 'no-store'});
+      // the unwrapped fetch: link checks are not the page's traffic
+      const r = await (window.__agentDeskRawFetch || window.fetch).call(window, u, {method, signal: ctl.signal, redirect: 'follow', cache: 'no-store'});
       if (method === 'HEAD' && (r.status === 405 || r.status === 501)) continue;
       return r.status;
     } catch (err) { return ctl.signal.aborted ? 'timeout' : 'error'; } finally { clearTimeout(t); }
@@ -301,36 +555,224 @@ return res;
 # Scripts here run in the page's own global, so the hook outlives the session.
 # It can't see anything before it was installed (load-time errors of a page
 # no verb has touched since it loaded).
+# fetch and XMLHttpRequest are wrapped the same way for `net`: method, path
+# (query string elided, it can carry tokens), status, time, type, size, and
+# the first 300 characters of a failed response. Request bodies are never kept.
 CONSOLE_KEY = '__agent_desk_console'
+NET_KEY = '__agent_desk_net'
 HOOK_JS = r"""
-if (window.__agentDeskConsole) return false;
-window.__agentDeskConsole = Date.now();
-const KEY = '%s';
+// Two halves with their own guards, so a page hooked by an older version
+// still gets the request log. Returns [console fresh, net fresh].
+// Nothing here may throw into page code or change what the page sees.
+const KEY = '%s', NKEY = '%s';
+const fresh = [false, false];
+const page = () => location.protocol + '//' + location.host + location.pathname;  // no query: tokens live there
 const text = (v) => {
   // duck-typed: the page's Error isn't this script's Error (instanceof fails across realms)
-  if (v && typeof v === 'object' && typeof v.message === 'string' && 'name' in v) return v.name + ': ' + v.message;
-  if (typeof v === 'string') return v;
-  try { return JSON.stringify(v); } catch (e) { return String(v); }
-};
-const push = (kind, msg, src) => {
   try {
-    const b = JSON.parse(sessionStorage.getItem(KEY) || '[]');
-    b.push({t: Date.now(), kind, msg: String(msg).slice(0, 500), src: src || '', page: location.href.split('#')[0]});
-    sessionStorage.setItem(KEY, JSON.stringify(b.slice(-100)));
-  } catch (e) {}  // storage off or full: nothing to record into
+    if (v && typeof v === 'object' && typeof v.message === 'string' && 'name' in v) return v.name + ': ' + v.message;
+    if (typeof v === 'string') return v;
+    return JSON.stringify(v);
+  } catch (e) { try { return String(v); } catch (e2) { return '?'; } }
 };
-addEventListener('error', (e) => {
-  const t = e.target;
-  if (t && t !== window && t.tagName) push('load', 'failed to load ' + t.tagName.toLowerCase(), t.src || t.href || '');
-  else push('error', e.error ? text(e.error) : e.message, (e.filename || '').split('/').pop() + (e.lineno ? ':' + e.lineno : ''));
-}, true);
-addEventListener('unhandledrejection', (e) => push('rejection', text(e.reason)));
-for (const level of ['error', 'warn']) {
-  const orig = console[level];
-  console[level] = function (...args) { push(level === 'warn' ? 'warn' : 'console', args.map(text).join(' ')); return orig.apply(this, args); };
+if (!window.__agentDeskConsole) {
+  window.__agentDeskConsole = Date.now();
+  fresh[0] = true;
+  const push = (kind, msg, src) => {
+    try {
+      const b = JSON.parse(sessionStorage.getItem(KEY) || '[]');
+      b.push({t: Date.now(), kind, msg: String(msg).slice(0, 500), src: src || '', page: page()});
+      sessionStorage.setItem(KEY, JSON.stringify(b.slice(-100)));
+    } catch (e) {}  // storage off or full: nothing to record into
+  };
+  addEventListener('error', (e) => {
+    const t = e.target;
+    if (t && t !== window && t.tagName) push('load', 'failed to load ' + t.tagName.toLowerCase(), t.src || t.href || '');
+    else push('error', e.error ? text(e.error) : e.message, (e.filename || '').split('/').pop() + (e.lineno ? ':' + e.lineno : ''));
+  }, true);
+  addEventListener('unhandledrejection', (e) => push('rejection', text(e.reason)));
+  for (const level of ['error', 'warn']) {
+    const orig = console[level];
+    console[level] = function (...args) { push(level === 'warn' ? 'warn' : 'console', args.map(text).join(' ')); return orig.apply(this, args); };
+  }
 }
-return true;
-""" % CONSOLE_KEY
+if (!window.__agentDeskNet) {
+  window.__agentDeskNet = Date.now();
+  fresh[1] = true;
+  // zq: one JSON parse+stringify of <=200 entries per request on the main thread; fine for app testing,
+  // batch the writes if a page with hundreds of requests a second ever stutters.
+  const npush = (e) => {
+    try {
+      const b = JSON.parse(sessionStorage.getItem(NKEY) || '[]');
+      e.page = page();
+      b.push(e);
+      sessionStorage.setItem(NKEY, JSON.stringify(b.slice(-200)));
+    } catch (_) {}
+  };
+  const short = (u) => {
+    try {
+      const x = new URL(String(u), location.href);
+      if (!/^(https?|wss?):$/.test(x.protocol)) return x.protocol + '…';  // data:, blob: carry their payload
+      return ((x.origin === location.origin ? '' : x.origin) + x.pathname).slice(0, 200) + (x.search ? '?…' : '');
+    } catch (_) {
+      try { return String(u).split(/[?#]/)[0].slice(0, 200); } catch (_2) { return '?'; }
+    }
+  };
+  const ctype = (h) => (h || '').split(';')[0].trim().slice(0, 80);
+  const size = (h) => (h === null || h === '' || isNaN(+h)) ? null : +h;
+  // The first 300 characters of a failed body from a clone, then cancel the
+  // clone: the page's own copy is untouched and a large or streaming body is
+  // not read to the end.
+  const head = async (r) => {
+    const rd = r.clone().body?.getReader();
+    if (!rd) return '';
+    const dec = new TextDecoder();
+    let out = '';
+    try {
+      while (out.length < 300) {
+        const {done, value} = await rd.read();
+        if (done) break;
+        out += dec.decode(value, {stream: true});
+      }
+    } finally { rd.cancel().catch(() => {}); }
+    return out.slice(0, 300);
+  };
+  const ofetch = window.fetch;
+  if (typeof ofetch === 'function') {
+    try { Object.defineProperty(window, '__agentDeskRawFetch', {value: ofetch}); } catch (_) {}  // for links --check
+    try {
+      window.fetch = function (input, init) {
+        let e = null, t0 = 0;
+        try {
+          const req = input && typeof input === 'object' && typeof input.url === 'string';
+          const m = (init && init.method) || (req && input.method) || 'GET';
+          e = {via: 'fetch', method: String(m).toUpperCase().slice(0, 10), url: short(req ? input.url : input)};
+          t0 = performance.now();
+        } catch (_) { e = null; }
+        const p = ofetch.apply(window, arguments);  // `this` is undefined for a bare fetch(): Window only
+        if (!e) return p;
+        return p.then((r) => {
+          try {
+            Object.assign(e, {t: Date.now(), ms: Math.round(performance.now() - t0), status: r.status,
+                              type: ctype(r.headers.get('content-type')), size: size(r.headers.get('content-length'))});
+            if (r.type === 'opaque') e.status = 'opaque';
+            else if (r.type === 'opaqueredirect') e.status = 'redirect';
+            if (typeof e.status === 'number' && e.status >= 400) head(r).then((b) => { e.body = b; npush(e); }, () => npush(e));
+            else npush(e);
+          } catch (_) {}
+          return r;
+        }, (err) => {
+          try {
+            Object.assign(e, {t: Date.now(), ms: Math.round(performance.now() - t0),
+                              status: err && err.name === 'AbortError' ? 'aborted' : 0, error: text(err).slice(0, 200)});
+            npush(e);
+          } catch (_) {}
+          throw err;
+        });
+      };
+    } catch (_) {}  // fetch not writable here: requests go unlogged
+  }
+  const XP = window.XMLHttpRequest && XMLHttpRequest.prototype;
+  if (XP) {
+    const reqs = new WeakMap();  // not an expando: the page never sees it
+    const xopen = XP.open, xsend = XP.send;
+    try {
+      XP.open = function (m, u) {
+        try { reqs.set(this, {via: 'xhr', method: String(m).toUpperCase().slice(0, 10), url: short(u)}); } catch (_) {}
+        return xopen.apply(this, arguments);
+      };
+      XP.send = function () {
+        const x = this, d = reqs.get(x);
+        let ended = null, stopped = null, snap = null;
+        if (d) {
+          try {
+            reqs.delete(x);  // one entry per open+send, even for a reused object
+            const t0 = performance.now();
+            stopped = (ev) => { d.stop = ev.type; };
+            // Snapshot at readyState 4, before load/loadend: a page handler on
+            // those can re-open the object (status back to 0) before ours runs.
+            snap = () => {
+              try {
+                if (x.readyState !== 4 || d.status !== undefined) return;
+                Object.assign(d, {t: Date.now(), ms: Math.round(performance.now() - t0), status: x.status,
+                                  type: ctype(x.getResponseHeader('content-type')),
+                                  size: size(x.getResponseHeader('content-length'))});
+                if (x.status >= 400 && (x.responseType === '' || x.responseType === 'text')) d.body = x.responseText.slice(0, 300);
+              } catch (_) {}
+            };
+            ended = () => {
+              try {
+                x.removeEventListener('readystatechange', snap);
+                if (d.status === undefined) Object.assign(d, {t: Date.now(), ms: Math.round(performance.now() - t0), status: 0});
+                if (d.stop) { d.status = d.stop === 'abort' ? 'aborted' : 0; delete d.body; if (d.stop !== 'abort') d.error = d.stop; }
+                else if (d.status === 0) d.error = 'network error or blocked';
+                delete d.stop;
+                npush(d);
+              } catch (_) {}
+            };
+            x.addEventListener('readystatechange', snap);
+            for (const ev of ['abort', 'timeout', 'error']) x.addEventListener(ev, stopped, {once: true});
+            x.addEventListener('loadend', ended, {once: true});
+          } catch (_) {}
+        }
+        try {
+          return xsend.apply(this, arguments);
+        } catch (err) {  // send refused (wrong state) or a sync request failed: leave no listener behind
+          try {
+            for (const ev of ['abort', 'timeout', 'error']) x.removeEventListener(ev, stopped);
+            x.removeEventListener('readystatechange', snap);
+            x.removeEventListener('loadend', ended);
+          } catch (_) {}
+          throw err;
+        }
+      };
+    } catch (_) {}
+  }
+}
+return fresh;
+""" % (CONSOLE_KEY, NET_KEY)
+
+# Horizontal overflow at the current width: how far the page scrolls
+# sideways, and the outermost elements that stick out past the right edge.
+# Not counted: anything inside a scroller or clipper (overflow-x other than
+# visible, e.g. a wide table in its own scroll box), position: fixed (it never
+# widens the page), and pages whose html/body hide horizontal overflow.
+OVERFLOW_JS = DEEP + r"""
+const html = document.documentElement, body = document.body;
+const W = html.clientWidth;  // without the vertical scrollbar
+const sw = Math.max(html.scrollWidth, body ? body.scrollWidth : 0);
+const hidden = [html, body].some(e => e && /hidden|clip/.test(getComputedStyle(e).overflowX));
+if (sw <= W + 1 || hidden) return {over: 0, width: W, hidden: hidden && sw > W + 1, items: []};
+const up = (e) => e.parentElement || (e.getRootNode && e.getRootNode().host) || null;
+const name = (e) => {
+  let n = e.tagName.toLowerCase();
+  if (e.id) return n + '#' + e.id;
+  const c = [...e.classList].slice(0, 2);
+  return n + (c.length ? '.' + c.join('.') : '');
+};
+const path = (e) => {
+  const parts = [];
+  for (let a = e; a && a !== body && a !== html && parts.length < 3; a = up(a)) parts.unshift(name(a));
+  return parts.join(' > ');
+};
+const contained = (e) => {
+  for (let a = up(e); a && a !== body && a !== html; a = up(a))
+    if (getComputedStyle(a).overflowX !== 'visible') return true;
+  return false;
+};
+const bad = new Set();
+for (const e of deepAll('body *').slice(0, 5000)) {
+  const r = e.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1 || r.right <= W + 1) continue;
+  const st = getComputedStyle(e);
+  if (st.position === 'fixed' || st.display === 'contents' || contained(e)) continue;
+  bad.add(e);
+}
+const outer = [...bad].filter(e => { for (let a = up(e); a; a = up(a)) if (bad.has(a)) return false; return true; });
+return {over: sw - W, width: W, hidden: false,
+        items: outer.slice(0, 3).map(e => ({path: path(e), width: Math.round(e.getBoundingClientRect().width),
+                                            right: Math.round(e.getBoundingClientRect().right)}))};
+"""
 
 READ_VALUE_JS = DEEP + r"""
 const e = byRef(arguments[0]);
@@ -409,22 +851,33 @@ class Browser:
             cmdline = Path(f'/proc/{int(pid)}/cmdline').read_bytes().split(b'\0')
         except (OSError, ValueError, TypeError):
             return False
-        return self.info.get('profile', '').encode() in cmdline
+        profile = self.info.get('profile', '').encode()
+        return bool(profile) and any(a == profile or a.endswith(b'=' + profile) for a in cmdline)
 
-    def start(self, profile=None, binary=None, plain=False, url='about:blank'):
+    def start(self, profile=None, binary=None, plain=False, url='about:blank', extensions=()):
         wanted = Path(profile).expanduser().absolute() if profile else None
+        if extensions and engine_of(binary or self.info.get('binary')) != 'chromium':
+            raise Usage('--extension needs Chromium: browser start --binary chromium --extension DIR')
         if self.running() and wanted and str(wanted) != self.info.get('profile'):
             raise RuntimeError(f"running with profile {self.info['profile']}; `browser stop` first")
+        want_ext = sorted(str(Path(e).expanduser().absolute()) for e in extensions)
+        if self.running() and extensions and want_ext != self.info.get('extensions'):
+            self.stop()  # extensions load at startup only
         if self.running() and bool(self.info.get('plain')) == plain:
             return f"running pid {self.info['pid']} port {self.info['port']}" + (' (plain)' if plain else '')
         if self.running():
             self.stop()
         if port_open(self.port):  # not ours (ours was stopped above): never drive another browser
             raise RuntimeError(f'port {self.port} is already taken (a certs worker?); pass --port N')
-        profile = wanted or Path(self.info.get('profile') or DEFAULT_PROFILE)
         binary = binary or self.info.get('binary') or 'firefox'
+        engine = engine_of(binary)
+        default = CHROMIUM_PROFILE if engine == 'chromium' else DEFAULT_PROFILE
+        last = self.info.get('profile') if engine_of(self.info.get('binary')) == engine else None
+        profile = wanted or Path(last or default)
         profile.mkdir(parents=True, exist_ok=True, mode=0o700)
         DOWNLOADS.mkdir(parents=True, exist_ok=True)
+        if engine == 'chromium':
+            return self.start_chromium(binary, profile, plain, url, want_ext)
         prefs = {
             'browser.aboutwelcome.enabled': False, 'browser.startup.homepage_override.mstone': 'ignore',
             'browser.shell.checkDefaultBrowser': False, 'browser.sessionstore.resume_from_crash': False,
@@ -458,14 +911,92 @@ class Browser:
                 time.sleep(.3)
         return f'started pid {pid} port {self.port}' + (' (plain: no Marionette)' if plain else '')
 
+    def start_chromium(self, binary, profile, plain, url, extensions):
+        """Chromium with its DevTools port on 127.0.0.1 (as open to local
+        processes as Marionette's), a private profile, downloads into DOWNLOADS
+        and any unpacked extensions loaded."""
+        for e in extensions:
+            if not (Path(e) / 'manifest.json').is_file():
+                raise Usage(f'{e} has no manifest.json: not an unpacked extension')
+        prefs_file = profile / 'Default' / 'Preferences'
+        prefs_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        prefs = load_json(prefs_file, {})
+        prefs.setdefault('download', {}).update({'default_directory': str(DOWNLOADS), 'prompt_for_download': False})
+        prefs.setdefault('browser', {})['check_default_browser'] = False
+        prefs.setdefault('profile', {})['exit_type'] = 'Normal'  # no "restore pages?" bubble after a kill
+        save_json(prefs_file, prefs)
+        args = [binary, f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check',
+                '--ozone-platform=wayland', '--disable-features=TranslateUI', '--password-store=basic']
+        if not plain:
+            args += [f'--remote-debugging-port={self.port}', '--remote-debugging-address=127.0.0.1']
+        if extensions:
+            args.append('--load-extension=' + ','.join(extensions))
+        pid = self.request('run', args + [url])['pid']
+        self.info = dict(pid=pid, port=self.port, profile=str(profile), binary=binary, plain=plain,
+                         engine='chromium', extensions=extensions)
+        save_json(self.info_file, self.info)
+        if not plain:
+            deadline = time.monotonic() + 30
+            while not port_open(self.port):
+                if time.monotonic() > deadline or not pid_alive(pid):
+                    raise RuntimeError(f'Chromium did not open its DevTools port {self.port}; see app-{pid}.log')
+                time.sleep(.3)
+            exe = os.environ.get('AGENT_DESK_CHROMEDRIVER') or shutil.which('chromedriver') \
+                or str(Path.home() / '.local/share/grabbit/bin/chromedriver')
+            with socket.socket() as probe:  # a free port for chromedriver
+                probe.bind(('127.0.0.1', 0))
+                driver_port = probe.getsockname()[1]
+            try:
+                driver = self.request('run', [exe, f'--port={driver_port}', '--allowed-ips=127.0.0.1'])['pid']
+            except RuntimeError as e:
+                raise RuntimeError(f'chromedriver did not start ({e}); install it or set AGENT_DESK_CHROMEDRIVER') from None
+            self.info.update(driver_pid=driver, driver_port=driver_port)
+            save_json(self.info_file, self.info)
+            deadline = time.monotonic() + 10
+            while not port_open(driver_port):
+                if time.monotonic() > deadline or not pid_alive(driver):
+                    raise RuntimeError(f'chromedriver did not open port {driver_port}; see app-{driver}.log')
+                time.sleep(.1)
+        return f'started chromium pid {pid} port {self.port}' + (' (plain: no DevTools)' if plain else '') \
+            + ''.join(f'\nextension {e}' for e in extensions)
+
+    def extensions(self):
+        """Loaded extensions with their ids and the pages to open, from the
+        DevTools target list (service workers, background and extension pages)."""
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/json/list', timeout=5) as r:
+            targets = json.loads(r.read())
+        found = {}
+        for t in targets:
+            u = t.get('url', '')
+            if u.startswith('chrome-extension://'):
+                ext_id = u.split('/')[2]
+                found.setdefault(ext_id, set()).add(f"{t.get('type')}: {u}")
+        rows, ours = [], {}
+        for src in self.info.get('extensions') or []:
+            try:
+                ours[unpacked_id(src)] = (src, json.loads((Path(src) / 'manifest.json').read_text()))
+            except (OSError, ValueError):
+                continue
+        for ext_id, (src, manifest) in ours.items():  # loaded by `start --extension`, listed even with no target
+            pages = found.pop(ext_id, set())
+            pop = (manifest.get('action') or manifest.get('browser_action') or {}).get('default_popup')
+            opts = manifest.get('options_page') or (manifest.get('options_ui') or {}).get('page')
+            pages |= {f'popup: chrome-extension://{ext_id}/{pop}'} if pop else set()
+            pages |= {f'options: chrome-extension://{ext_id}/{opts}'} if opts else set()
+            rows.append(f"{ext_id} {manifest.get('name', '')} ({src})" + ''.join(f'\n  {p}' for p in sorted(pages)))
+        for ext_id, pages in sorted(found.items()):
+            rows.append(f'{ext_id} (built in or from the profile)' + ''.join(f'\n  {p}' for p in sorted(pages)))
+        return '\n'.join(rows) or 'no extension targets (an extension with no background or open page has none)'
+
     def stop(self):
         """Quit Firefox cleanly, so it writes cookies and session to the
         profile first (a killed Firefox lost a fresh sign-in): Marionette's Quit,
         or with no Marionette (signin) closing its windows. Kill only if it hangs."""
         pid = self.info.get('pid')
         if self.running():
+            chromium = self.info.get('engine') == 'chromium'
             try:
-                if port_open(self.port):
+                if port_open(self.port) and not chromium:
                     m = Marionette(self.port)
                     m.cmd('WebDriver:NewSession', {})
                     m.cmd('Marionette:Quit', {'flags': ['eAttemptQuit']})
@@ -474,7 +1005,7 @@ class Browser:
             app = Path(self.info.get('binary') or 'firefox').name.split('-')[0]
             deadline, closed = time.monotonic() + 15, set()
             while self.running() and time.monotonic() < deadline:
-                if not port_open(self.port):  # its window may not be mapped yet: keep looking
+                if chromium or not port_open(self.port):  # its window may not be mapped yet: keep looking
                     for w in self.request('windows')['windows']:
                         if app in w['appId'].lower() and w['id'] not in closed:
                             self.request('close', [str(w['id'])])
@@ -482,8 +1013,13 @@ class Browser:
                 time.sleep(.3)
             if self.running():
                 self.request('kill', [str(pid)])
+        if self.info.get('driver_pid') and pid_alive(self.info['driver_pid']):
+            try:
+                self.request('kill', [str(self.info['driver_pid'])])
+            except RuntimeError:
+                pass
         self.info_file.unlink(missing_ok=True)
-        self.info = {k: v for k, v in self.info.items() if k in ('profile', 'binary')}
+        self.info = {k: v for k, v in self.info.items() if k in ('profile', 'binary', 'extensions')}
         return 'stopped'
 
     # ---- session ---------------------------------------------------------
@@ -494,7 +1030,10 @@ class Browser:
             if self.info.get('plain') and self.running():
                 raise RuntimeError('the browser runs without Marionette (sign-in); `browser start` after it')
             raise RuntimeError(f'no browser on port {self.port}; run `agent-desk browser start`')
-        self.m = Marionette(self.port)
+        if self.info.get('engine') == 'chromium':
+            self.m = ChromeDriver(self.port, self.info.get('driver_port'), self.info.get('session'))
+        else:
+            self.m = Marionette(self.port)
         self.m.cmd('WebDriver:NewSession', {
             # Flat: Marionette ignores the W3C {capabilities: {alwaysMatch}} form.
             # 'ignore' leaves a page's alert open for `dialog`; the default
@@ -503,6 +1042,13 @@ class Browser:
         # A session can be left in chrome scope, which fails every content command
         # with "privileged scope" (certs NOTES); always start in content.
         self.m.cmd('Marionette:SetContext', {'value': 'content'})
+        if isinstance(self.m, ChromeDriver) and self.m.session != self.info.get('session'):
+            self.info['session'] = self.m.session
+            save_json(self.info_file, self.info)
+            try:  # downloads land where `download` looks, without a prompt
+                self.m.cdp('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': str(DOWNLOADS)})
+            except RuntimeError:
+                pass
         self.handles = self.m.cmd('WebDriver:GetWindowHandles')
         handle = self.state.get('handle')
         if handle in self.handles:
@@ -541,7 +1087,7 @@ class Browser:
             u = self.m.cmd('WebDriver:GetCurrentURL')
         except RuntimeError:
             return None
-        return None if u.startswith('about:') and u != 'about:blank' else u
+        return None if (u.startswith('about:') and u != 'about:blank') or u.startswith('chrome://') else u
 
     def key(self):
         return f"{self.state.get('handle')}|{self.state.get('frame')}"
@@ -880,8 +1426,8 @@ class Browser:
                 .then(names => names.filter(Boolean));""", 'local' in clear, 'session' in clear, 'idb' in clear)
         cookies = self.m.cmd('WebDriver:GetCookies')
         web = self.m.js(r"""return (indexedDB.databases ? indexedDB.databases() : Promise.resolve([])).then(ds =>
-            [Object.keys(localStorage), Object.keys(sessionStorage).filter(k => k !== arguments[0]), ds.map(d => d.name)]);""",
-                        CONSOLE_KEY)  # the console hook's buffer isn't the site's state
+            [Object.keys(localStorage), Object.keys(sessionStorage).filter(k => !arguments[0].includes(k)), ds.map(d => d.name)]);""",
+                        [CONSOLE_KEY, NET_KEY])  # the hook's buffers aren't the site's state
         def names(xs):
             return ', '.join(x[:40] for x in xs[:20]) + (f' … {len(xs) - 20} more' if len(xs) > 20 else '')
         rows = [f'{"cleared " + ", ".join(sorted(clear)) + " for " if clear else ""}{strip(url)}',
@@ -982,13 +1528,16 @@ class Browser:
         shot = self.shot(True, out / 'page.png')
         entries, fresh = self.console_entries(keep=True)
         # Only this page's errors decide; the buffer also holds the site's other pages.
-        errors = [e for e in entries if e.get('kind') in ('error', 'rejection', 'load') and e.get('page') == strip(url)]
+        errors = [e for e in entries if e.get('kind') in ('error', 'rejection', 'load') and e.get('page') == page_key(url)]
+        requests, _ = self.net_entries(keep=True)
+        bad = [e for e in requests if failed_request(e) and e.get('page') == page_key(url)]
         links, dead = self.link_report(True, False, 200, 8) if check_links else ('(not checked: --no-links)', [])
         files = {'console.txt': format_console(entries, 200) + ('\n(recording started just now: nothing before it '
                                                                'was seen)' if fresh else ''),
+                 'net.txt': format_net(requests, page_key(url), 200, False, None, True),
                  'links.txt': links, 'controls.txt': controls(self, True, None, None, 500),
                  'page.txt': self.m.js(TEXT_JS)}
-        files['report.md'] = render_report(url, title, shot.split(' ', 1)[1], errors, dead, fresh)
+        files['report.md'] = render_report(url, title, shot.split(' ', 1)[1], errors, dead, fresh, bad)
         for name, text in files.items():
             path = out / name
             path.write_text(text + '\n')
@@ -1002,23 +1551,25 @@ class Browser:
         return summary
 
     def hook(self):
-        """Start recording page errors in this document; quiet on pages that
-        refuse scripts (privileged pages, a dialog open)."""
+        """Start recording page errors and requests in this document:
+        [console fresh, net fresh]; [None, None] on pages that refuse scripts
+        (privileged pages, a dialog open)."""
         try:
-            return self.m.js(HOOK_JS)
+            got = self.m.js(HOOK_JS)
         except RuntimeError:
-            return None
+            return [None, None]
+        return got if isinstance(got, list) and len(got) == 2 else [None, None]
 
     def console_entries(self, keep):
         """(entries recorded so far, whether recording only started now)."""
-        fresh = self.hook()
+        fresh = self.hook()[0]
         entries = self.m.js(f"const b = JSON.parse(sessionStorage.getItem('{CONSOLE_KEY}') || '[]');"
                             + ('' if keep else f"sessionStorage.removeItem('{CONSOLE_KEY}');") + 'return b;') or []
         return entries, fresh
 
     def console(self, keep, limit):
         entries, fresh = self.console_entries(keep)
-        here = strip(self.url() or '')
+        here = page_key(self.url() or '')
         for e in entries:  # the buffer spans the site: name other pages
             if e.get('page') and e['page'] != here:
                 e['msg'] = f"[{e['page'].split('/', 3)[-1] or '/'}] {e.get('msg', '')}"
@@ -1026,6 +1577,20 @@ class Browser:
                 'were not seen; repeat after the action)') if fresh else \
             '(recording since the first browser command on this page; load-time errors before it are missed)'
         return format_console(entries, limit) + '\n' + note
+
+    def net_entries(self, keep):
+        """(requests recorded so far, whether recording only started now)."""
+        fresh = self.hook()[1]
+        entries = self.m.js(f"const b = JSON.parse(sessionStorage.getItem('{NET_KEY}') || '[]');"
+                            + ('' if keep else f"sessionStorage.removeItem('{NET_KEY}');") + 'return b;') or []
+        return entries, fresh
+
+    def net(self, keep, limit, failed, match, body):
+        entries, fresh = self.net_entries(keep)
+        note = ('(recording started just now in this document: earlier requests were not seen; '
+                'repeat after the action)') if fresh else \
+            '(fetch/XHR since the first browser command on this page; page loads, images and beacons are not listed)'
+        return format_net(entries, page_key(self.url() or ''), limit, failed, match, body) + '\n' + note
 
     def fill(self, pairs, confirmed=False):
         """Several fields in one call. Every field is resolved and checked
@@ -1250,8 +1815,10 @@ class Browser:
             self.enter_frame()
         if got != want:
             self.state.pop('viewport', None)
-            hint = ' If this Firefox started before agent-desk wrote its userChrome.css, ' \
-                   '`browser stop` and `browser start`.' if want[0] < 500 <= got[0] else ''
+            hint = '' if not want[0] < 500 <= got[0] else \
+                ' Chromium windows stop at 500 px; use Firefox for narrower viewports.' \
+                if self.info.get('engine') == 'chromium' else \
+                ' If this Firefox started before agent-desk wrote its userChrome.css, `browser stop` and `browser start`.'
             raise RuntimeError(f'asked for {want[0]}x{want[1]}, the page got {got[0]}x{got[1]}: the window '
                                f'would not take that size (page zoom, or a minimum size).{hint}')
         self.state['viewport'] = want
@@ -1281,6 +1848,75 @@ class Browser:
                    'try `viewport` taller or `shot --full`)'
         return f'{path} {w}x{h}'
 
+    def responsive(self, out, widths, height, full, force):
+        """Screenshot each width and name what makes the page scroll sideways.
+        The viewport goes back to what it was (or fills the screen) after.
+        Exit 1 when any width overflows."""
+        out = Path(out).expanduser().absolute()
+        if out.exists() and (not out.is_dir() or any(out.iterdir())) and not force:
+            raise Usage(f'{out} exists and is not an empty directory (--force writes into it)')
+        out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        before = self.state.get('viewport')
+        rows = []
+        try:
+            for w in widths:
+                try:
+                    self.viewport((w, height))
+                except RuntimeError as error:  # one width the window can't take: say so, keep going
+                    rows.append({'w': w, 'h': height, 'error': str(error).split(':')[0]})
+                    continue
+                self.settle(3)
+                self.m.cmd('WebDriver:SwitchToFrame', {'id': None})
+                try:
+                    probe = self.m.js(OVERFLOW_JS)
+                    path = out / f'{w}.png'
+                    self.shot(full, path)
+                    path.chmod(0o600)  # page content can be personal
+                finally:
+                    self.enter_frame()
+                rows.append({'w': w, 'h': height, 'shot': str(path), **probe})
+        finally:
+            try:
+                self.viewport(tuple(before) if before else None)
+            except RuntimeError:
+                pass  # the sweep's own result matters more; `viewport` shows where it ended
+        text = format_responsive(rows)
+        if any(r.get('over') or r.get('error') for r in rows):
+            print(text, flush=True)
+            n = sum(1 for r in rows if r.get('over'))
+            raise RuntimeError(f'{n} of {len(rows)} widths overflow' if n else 'a width could not be set')
+        return text
+
+    def a11y(self, tab, contrast, limit, sel):
+        """Static audit plus an optional Tab walk; exit 1 on any finding."""
+        got = self.m.js(A11Y_JS, contrast, sel, 400)
+        if got.get('error'):
+            raise Stale(got['error'])
+        order = []
+        if tab:
+            # Start the walk where a fresh page starts it: from a throwaway first
+            # element with tabindex 1, the lowest positive, so the walk visits
+            # positive tabindex stops first as the browser would, then the rest.
+            # (Starting from a tabindex 0 or -1 point skips the positive ones.)
+            self.m.js("""const t = document.createElement('span'); t.tabIndex = 1;
+                t.setAttribute('data-agent-start', ''); t.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px';
+                document.body.prepend(t); t.focus();""")
+            try:
+                for i in range(tab):
+                    self.chord([KEYS['tab']])
+                    if i == 0:
+                        self.m.js("document.querySelectorAll('[data-agent-start]').forEach(e => e.remove())")
+                    time.sleep(.05)
+                    order.append(self.m.js(FOCUS_JS))
+            finally:
+                self.m.js("document.querySelectorAll('[data-agent-start]').forEach(e => e.remove());"
+                          "for (const e of document.querySelectorAll('[data-agent-focus]')) e.removeAttribute('data-agent-focus');")
+        text = format_a11y(got['findings'], order, limit, got.get('unknown', 0), got.get('full'))
+        if got['findings'] or any(f and (not f['ring'] or not f['shown']) for f in order) or tab_stuck(order):
+            print(text, flush=True)
+            raise RuntimeError('accessibility findings')
+        return text
+
     def signin(self, url, message):
         """Hand the window to the person for a sign-in. Google and Cloudflare
         refuse sign-in while Marionette runs (navigator.webdriver is true), so
@@ -1309,7 +1945,7 @@ class Browser:
 
 # With an @ in it, `x:y@host` is a sign-in unless x is one of these.
 KNOWN_SCHEMES = {'http', 'https', 'file', 'about', 'data', 'javascript', 'mailto', 'view-source', 'blob',
-                 'moz-extension', 'chrome', 'resource', 'ftp', 'ws', 'wss', 'tel', 'sms'}
+                 'moz-extension', 'chrome-extension', 'chrome', 'resource', 'ftp', 'ws', 'wss', 'tel', 'sms'}
 
 
 def page_label(url):
@@ -1331,8 +1967,8 @@ def describe(verb, args, url):
     flags = {a for a in args if a.startswith('--')}
     words = [a for i, a in enumerate(args) if not a.startswith('--') and
              not (i and args[i - 1] in ('--text', '--role', '--port', '--limit', '--timeout', '--out', '--sel',
-                                        '--control', '--json', '--profile', '--binary', '--find', '--url',
-                                        '--gone'))]
+                                        '--control', '--json', '--profile', '--binary', '--extension', '--find', '--url',
+                                        '--gone', '--match', '--widths', '--height', '--tab'))]
     on = f' on {page_label(url)}' if page_label(url) else ''
     first = (words[0][:40] if words else '')
     text = {
@@ -1349,13 +1985,17 @@ def describe(verb, args, url):
         'controls': lambda: 'Listed the controls' + on,
         'shot': lambda: 'Took a page screenshot' + on,
         'report': lambda: 'Wrote a QA report' + on,
+        'responsive': lambda: 'Checked the layout at several widths' + on,
+        'a11y': lambda: 'Audited accessibility' + on,
         'links': lambda: ('Checked links' if '--check' in flags else 'Listed links') + on,
         'console': lambda: 'Read the page console' + on,
+        'net': lambda: 'Read the page requests' + on,
         'storage': lambda: ('Cleared stored site data' if words[:1] == ['clear'] else 'Listed stored site data') + on,
         'viewport': lambda: 'Reset the viewport' if first == 'reset' else f'Set the viewport to {first}' if first
         else 'Read the viewport size',
         'js': lambda: 'Ran a page script' + on,
-        'start': lambda: 'Started the browser',
+        'start': lambda: 'Started the browser' + (' with an extension' if '--extension' in flags else ''),
+        'extensions': lambda: 'Listed the browser extensions',
         'stop': lambda: 'Stopped the browser',
     }.get(verb)
     return re.sub(r'\s+', ' ', text() if text else f'Used the browser ({verb})')[:100]
@@ -1422,7 +2062,74 @@ def parse_storage(args):
     return {STORAGE_KINDS[a] for a in args[1:]} or set(STORAGE_KINDS.values()), confirmed
 
 
-def render_report(url, title, shot, errors, dead, fresh):
+A11Y_RULES = ('lang', 'title', 'no-name', 'label', 'img-alt', 'contrast', 'heading-skip', 'dup-id',
+              'tabindex', 'hidden-focusable')
+
+
+def tab_stuck(order):
+    """Tab presses that left focus where it was (a trap), by position."""
+    return [i for i in range(1, len(order)) if order[i] and order[i - 1] and order[i]['id'] == order[i - 1]['id']]
+
+
+def format_a11y(findings, order=(), limit=50, unknown=0, full=False):
+    """Findings grouped by rule, then the Tab order with its flags."""
+    counts = {}
+    for f in findings:
+        counts[f['rule']] = counts.get(f['rule'], 0) + 1
+    rank = {r: i for i, r in enumerate(A11Y_RULES)}
+    rows = sorted(findings, key=lambda f: rank.get(f['rule'], 99))
+    head = (f"{len(findings)}{'+' if full else ''} findings: " + ', '.join(
+        f'{r} {counts[r]}' for r in sorted(counts, key=lambda r: rank.get(r, 99)))) if findings else 'no static findings'
+    lines = [head] + [f"{f['rule']:16} {squeeze(f['where'])}  {squeeze(f['detail'])}" for f in rows[:limit]]
+    if len(rows) > limit:
+        lines.append(f'… {len(rows) - limit} more (--limit N)')
+    if unknown:
+        lines.append(f'(contrast not judged for {unknown} text element(s) over an image, gradient or unparsed colour)')
+    if order:
+        stuck = set(tab_stuck(order))
+        lines += ['', 'Tab order:']
+        for i, f in enumerate(order):
+            if not f:
+                lines.append(f'{i + 1:3} (focus left the page)')
+                continue
+            flags = [x for x, bad in (('no focus ring', not f['ring']), ('hidden', not f['shown']),
+                                      ('stuck', i in stuck)) if bad]
+            lines.append(f"{i + 1:3} {f['role']} '{squeeze(f['name'])}'" + (f"  ⚠ {', '.join(flags)}" if flags else ''))
+    return '\n'.join(lines)
+
+
+RESPONSIVE_WIDTHS = (360, 390, 768, 1024, 1440)
+
+
+def parse_widths(text):
+    """'360,390,768' -> [360, 390, 768]: 100..8000, duplicates dropped, at most 8."""
+    out = []
+    for part in (text or '').split(','):
+        if not part.strip().isdigit() or not 100 <= int(part) <= 8000:
+            raise Usage(f'--widths takes CSS widths 100..8000 separated by commas, not {part.strip()!r}')
+        if int(part) not in out:
+            out.append(int(part))
+    if len(out) > 8:
+        raise Usage('--widths: at most 8')
+    return out
+
+
+def format_responsive(rows):
+    lines = []
+    for r in rows:
+        size = f"{r['w']}x{r['h']}"
+        if r.get('error'):
+            lines.append(f'{size} not set: {r["error"]}')
+        elif r.get('over'):
+            what = '; '.join(f"{squeeze(i['path'])} ({i['width']}px)" for i in r.get('items') or []) or \
+                'no single element found (margins or transforms?)'
+            lines.append(f"{size} overflow +{r['over']}px: {what}  {r['shot']}")
+        else:
+            lines.append(f"{size} ok{' (overflow hidden by html/body)' if r.get('hidden') else ''}  {r['shot']}")
+    return '\n'.join(lines)
+
+
+def render_report(url, title, shot, errors, dead, fresh, bad=()):
     """report.md: verdict on line 3, then what failed, then the files."""
     verdict = 'PASS' if not errors and not dead else \
         f'FAIL: {len(errors)} page errors, {len(dead)} dead references'
@@ -1433,7 +2140,9 @@ def render_report(url, title, shot, errors, dead, fresh):
         lines.append('(recording started with this report: errors before it were not seen)')
     lines += ['', '## Dead references'] + ([f'- {st} {i["kind"]} {i["url"]}' + (f' "{i["text"]}"' if i['text'] else '')
                                             for st, i in dead] or ['(none)'])
-    lines += ['', '## Files', f'- page.png ({shot})', '- console.txt, links.txt, controls.txt, page.txt']
+    if bad:  # listed, not counted: an app can expect a 401 or 404
+        lines += ['', '## Failed requests (not in the verdict)'] + [f'- {net_line(e)}' for e in bad]
+    lines += ['', '## Files', f'- page.png ({shot})', '- console.txt, net.txt, links.txt, controls.txt, page.txt']
     return '\n'.join(lines)
 
 
@@ -1451,6 +2160,39 @@ def format_console(entries, limit=50):
         return 'no errors or warnings'
     out = [r + (f'  ×{n}' if n > 1 else '') for r, n in rows]
     return '\n'.join(out[-limit:]) + (f'\n… {len(out) - limit} earlier (--limit N)' if len(out) > limit else '')
+
+
+def failed_request(e):
+    st = e.get('status')
+    return isinstance(st, int) and (st == 0 or st >= 400)
+
+
+def net_line(e):
+    st = e.get('status')
+    size = e.get('size')
+    meta = ', '.join(x for x in (e.get('type') or '', f'{size} B' if isinstance(size, int) else '') if x)
+    return (f"{squeeze(str(e.get('method', '?'))):6} {'ERR' if st == 0 else st} {e.get('ms', '?')}ms "
+            f"{squeeze(str(e.get('url', '')))}" + (f' ({squeeze(meta)})' if meta else '')
+            + (f" — {squeeze(str(e['error']))}" if e.get('error') else ''))
+
+
+def format_net(entries, here='', limit=50, failed=False, match=None, body=False):
+    """Requests in time order; other pages of the site named in brackets."""
+    rows = []
+    for e in sorted(entries, key=lambda e: e.get('t', 0)):
+        if failed and not failed_request(e):
+            continue
+        if match and match not in (e.get('url') or ''):
+            continue
+        line = net_line(e)
+        if e.get('page') and here and e['page'] != here:
+            line = f"[{e['page'].split('/', 3)[-1] or '/'}] {line}"
+        if body and e.get('body'):
+            line += '\n    ' + ' '.join(e['body'].split())[:300]
+        rows.append(line)
+    if not rows:
+        return 'no failed requests' if failed else 'no requests'
+    return '\n'.join(rows[-limit:]) + (f'\n… {len(rows) - limit} earlier (--limit N)' if len(rows) > limit else '')
 
 
 def http_status(url, timeout):
@@ -1530,6 +2272,12 @@ def strip(url):
     return url.split('#')[0]
 
 
+def page_key(url):
+    """scheme://host/path, as the page hook records `page` (no query, no fragment)."""
+    parts = urllib.parse.urlsplit(url)
+    return f'{parts.scheme}://{parts.netloc}{parts.path}'
+
+
 def squeeze(s):
     return re.sub(r'\s+', ' ', s or '').strip()
 
@@ -1567,7 +2315,9 @@ def controls(b, all_, find, role, limit):
 
 
 HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, driven over Marionette)
-  start [--profile DIR] [--binary firefox|zen-browser] [--plain] [URL]
+  start [--profile DIR] [--binary firefox|zen-browser|chromium] [--extension DIR]… [--plain] [URL]
+                                       chromium: driven through chromedriver; --extension loads an unpacked one
+  extensions                           (chromium) loaded extensions: id, name, popup/options/worker pages
   stop | status
   open URL [--new-tab]                 go there (localhost:3000, /path, example.com); lists controls
   controls [--all] [--find T] [--role R] [--limit N]
@@ -1575,9 +2325,15 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   fill N|NAME=VALUE … | --json FILE|- [--confirmed]  several fields, all checked before any is typed; read back
                                        (check boxes: on/off; <select>: option text). Submit with press
   report DIR [--no-links] [--force]    QA evidence folder: screenshot, console, links, controls, text, report.md
+  a11y [--tab N] [--no-contrast] [--sel CSS] [--limit N]   static audit (names, labels, alt, contrast,
+                                       headings, ids, tabindex) + Tab order with focus-ring check; exit 1 on findings
+  responsive DIR [--widths 360,390,…] [--height 900] [--full] [--force]   a shot per width and what
+                                       overflows sideways (exit 1 if any width does)
                                        (exit 1 on page errors or dead references)
   console [--keep] [--limit N]         page errors, rejections, failed loads, console.error/warn since the
                                        last read (recorded from the first browser command on the page)
+  net [--failed] [--match TEXT] [--body] [--keep] [--limit N]   fetch/XHR since the last read: method,
+                                       status, ms, path; --body: start of each failed response
   links [--check [--external]] [--limit N]   the page's links/images/styles/scripts; --check: dead ones
                                        (exit 1), same site only unless --external
   storage [list] | storage clear [--cookies --local --session --idb] --confirmed
@@ -1635,8 +2391,11 @@ def run(argv, runtime, request, ask):
     # agent holds the claim, as it does for every input command.
     request('browser', [verb, describe(verb, args, b.state.get('url'))])
     if verb == 'start':
-        print(b.start(take(args, '--profile', True), take(args, '--binary', True), take(args, '--plain'),
-                      args[0] if args else 'about:blank'))
+        profile, binary, plain = take(args, '--profile', True), take(args, '--binary', True), take(args, '--plain')
+        extensions = []
+        while (e := take(args, '--extension', True)) is not None:
+            extensions.append(e)
+        print(b.start(profile, binary, plain, args[0] if args else 'about:blank', extensions))
         return 0
     if verb == 'stop':
         print(b.stop())
@@ -1651,12 +2410,12 @@ def run(argv, runtime, request, ask):
         return 0
     b.connect()
     try:
-        if verb != 'console':
-            b.hook()  # errors this verb causes are recorded for `console`
+        if verb not in ('console', 'net'):
+            b.hook()  # errors and requests this verb causes are recorded
         try:
             out = dispatch(b, verb, args)
         finally:
-            if verb != 'console':
+            if verb not in ('console', 'net'):
                 b.hook()  # and in the page it led to
         if out:
             print(out)
@@ -1675,6 +2434,9 @@ def dispatch(b, verb, args):
             b.state['handle'] = h['handle'] if isinstance(h, dict) else h
             m.cmd('WebDriver:SwitchToWindow', {'handle': b.state['handle']})
         url = normalize_url(args[0])
+        if url.startswith('chrome-extension://') and isinstance(m, ChromeDriver):
+            raise Usage('chromedriver cannot drive chrome-extension:// pages (it hides those tabs). Test the '
+                        "extension's effect on web pages here; `browser extensions` lists its pages.")
         b.top()
         m.cmd('WebDriver:Navigate', {'url': url})
         b.settle(12)
@@ -1696,6 +2458,26 @@ def dispatch(b, verb, args):
             raise Usage('upload N|NAME PATH… | upload --sel CSS PATH…  [--confirmed]')
         ref, paths = (None, args) if sel is not None else (args[0], args[1:])
         return b.upload(ref, sel, paths, confirmed)
+    if verb == 'extensions':
+        if b.info.get('engine') != 'chromium':
+            raise Usage('extensions: only for a Chromium started with `browser start --binary chromium`')
+        return b.extensions()
+    if verb == 'a11y':
+        contrast, sel = not take(args, '--no-contrast'), take(args, '--sel', True)
+        try:
+            tab = int(take(args, '--tab', True) or 0)
+            limit = int(take(args, '--limit', True) or 50)
+        except ValueError:
+            raise Usage('--tab and --limit take counts') from None
+        if args or not 0 <= tab <= 200 or limit < 1:
+            raise Usage('a11y [--tab N (0..200)] [--no-contrast] [--sel CSS] [--limit N]')
+        return b.a11y(tab, contrast, limit, sel)
+    if verb == 'responsive':
+        widths = parse_widths(take(args, '--widths', True) or ','.join(map(str, RESPONSIVE_WIDTHS)))
+        height, full, force = take(args, '--height', True) or '900', take(args, '--full'), take(args, '--force')
+        if len(args) != 1 or not height.isdigit() or not 100 <= int(height) <= 8000:
+            raise Usage('responsive DIR [--widths 360,390,768,1024,1440] [--height 900] [--full] [--force]')
+        return b.responsive(args[0], widths, int(height), full, force)
     if verb == 'report':
         no_links, force = take(args, '--no-links'), take(args, '--force')
         if len(args) != 1:
@@ -1710,6 +2492,16 @@ def dispatch(b, verb, args):
         if args:
             raise Usage('console [--keep] [--limit N]')
         return b.console(keep, limit)
+    if verb == 'net':
+        keep, failed, body, match = take(args, '--keep'), take(args, '--failed'), take(args, '--body'), \
+            take(args, '--match', True)
+        try:
+            limit = int(take(args, '--limit', True) or 50)
+        except ValueError:
+            raise Usage('--limit takes a count') from None
+        if args or limit < 1:
+            raise Usage('net [--keep] [--failed] [--match TEXT] [--body] [--limit N]')
+        return b.net(keep, limit, failed, match, body)
     if verb == 'links':
         check, external = take(args, '--check'), take(args, '--external')
         try:

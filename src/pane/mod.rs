@@ -7,6 +7,7 @@
 //! only while the supervisor reports manual control (after Take over), and the
 //! pane stays connected across take-over, hand-back and desktop restarts.
 
+mod apps;
 mod rfb;
 
 use crate::util::runtime;
@@ -154,6 +155,11 @@ struct App {
     activity_stamp: Option<(u64, SystemTime)>,
     show_history: bool,
     run_text: String,
+    /// The Apps menu: .desktop entries, read when the menu opens.
+    apps: Vec<apps::DesktopApp>,
+    app_filter: String,
+    /// Windows whose close was asked, dimmed until they leave the list (or 5 s pass).
+    closing: HashMap<i64, Instant>,
     show_logs: bool,
     log_name: String,
     log_text: String,
@@ -191,6 +197,9 @@ impl App {
             activity_stamp: None,
             show_history: true,
             run_text: String::new(),
+            apps: Vec::new(),
+            app_filter: String::new(),
+            closing: HashMap::new(),
             show_logs: false,
             log_name: "supervisor.log".into(),
             log_text: String::new(),
@@ -719,15 +728,19 @@ impl eframe::App for App {
                     })
                     .unwrap_or_default();
                 let live = self.desk_running && !busy;
+                self.closing.retain(|id, at| at.elapsed() < Duration::from_secs(5) && windows.iter().any(|w| w.0 == *id));
                 for (id, title, focused) in windows.into_iter().take(10) {
+                    let closing = self.closing.contains_key(&id);
                     egui::Frame::new().fill(SURFACE0).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let label = egui::Button::new(RichText::new(title).color(if focused { MAUVE } else { SUBTEXT0 })).frame(false);
+                        let color = if closing { OVERLAY0 } else if focused { MAUVE } else { SUBTEXT0 };
+                        let label = egui::Button::new(RichText::new(if closing { format!("{title} (closing…)") } else { title }).color(color)).frame(false);
                         if ui.add_enabled(live, label).on_hover_text("Focus this window").clicked() {
                             self.run_action(&ctx, &["focus".to_owned(), id.to_string()], true);
                         }
                         let close = egui::Button::new(RichText::new("\u{d7}").color(OVERLAY1)).frame(false);
-                        if ui.add_enabled(live, close).on_hover_text("Close this window").clicked() {
+                        if ui.add_enabled(live && !closing, close).on_hover_text("Close this window").clicked() {
+                            self.closing.insert(id, Instant::now());
                             self.run_action(&ctx, &["close".to_owned(), id.to_string()], true);
                         }
                     });
@@ -763,6 +776,44 @@ impl eframe::App for App {
                 if (submit || run.clicked()) && !self.run_text.trim().is_empty() && !busy {
                     let line = std::mem::take(&mut self.run_text);
                     self.run_action(&ctx, &["run", "--", "sh", "-c", line.trim()], true);
+                }
+                // Installed apps by name, from their .desktop entries; picking one runs
+                // its Exec the same way the field does.
+                let menu = ui.add_enabled_ui(self.desk_running && !busy, |ui| {
+                    ui.menu_button("Apps…", |ui| {
+                        if self.apps.is_empty() {
+                            self.apps = apps::load();
+                        }
+                        let filter = ui.add(egui::TextEdit::singleline(&mut self.app_filter).hint_text("Filter").desired_width(260.0));
+                        filter.request_focus();
+                        // Name matches before command-only ones ("kitty" lists kitty before btop's `kitty -e`).
+                        let q = self.app_filter.trim().to_lowercase();
+                        let mut shown: Vec<apps::DesktopApp> =
+                            self.apps.iter().filter(|a| apps::matches(a, &self.app_filter)).cloned().collect();
+                        shown.sort_by_key(|a| !a.name.to_lowercase().contains(&q));
+                        // The filter holds focus while the menu is open, so Enter is meant for it.
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        let mut chosen = if enter { shown.first().cloned() } else { None };
+                        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                            if shown.is_empty() {
+                                ui.label(RichText::new("no matching apps").color(OVERLAY0));
+                            }
+                            for app in &shown {
+                                let hover = if app.comment.is_empty() { app.command.clone() } else { format!("{}\n{}", app.comment, app.command) };
+                                if ui.add(egui::Button::new(&app.name).frame(false)).on_hover_text(hover).clicked() {
+                                    chosen = Some(app.clone());
+                                }
+                            }
+                        });
+                        if let Some(app) = chosen {
+                            self.run_action(&ctx, &["run", "--", "sh", "-c", app.command.as_str()], true);
+                            self.app_filter.clear();
+                            ui.close();
+                        }
+                    })
+                });
+                if menu.inner.response.clicked() {
+                    self.apps.clear(); // re-read on every open: new installs show up
                 }
                 if let Some(e) = self.action_error.lock().unwrap().clone() {
                     ui.label(RichText::new(e).color(RED));

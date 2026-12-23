@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use crate::keys::{chord_symbols, press, us_chord, Rfb};
 use crate::util::*;
 
-pub const MUTATIONS: [&str; 16] = [
-    "run", "obsidian-cli", "obsidian", "key", "type", "move", "click", "scroll", "drag", "focus", "desktop",
+pub const MUTATIONS: [&str; 17] = [
+    "run", "obsidian-cli", "obsidian", "obsidian-reload", "key", "type", "move", "click", "scroll", "drag", "focus", "desktop",
     "geometry", "close", "clip", "release", "kill",
 ];
 const BROWSER: &str = "browser"; // also a mutation: its gate shares the claim and pause checks
@@ -50,9 +50,26 @@ pub fn session_keys() -> impl Iterator<Item = &'static str> {
 
 /// Private Obsidian opens the real vault (files 1:1) with its own config folder,
 /// a per-device override, so the host app's workspace and plugin builds are
-/// never touched. The folder is in ~/notes/.stignore.
+/// never touched.
+/// The vault the private Obsidian opens: `$AGENT_DESK_VAULT`, else the one the
+/// host Obsidian has open (its obsidian.json), else its most recent, else ~/notes.
 fn notes() -> PathBuf {
-    home().join("notes")
+    if let Some(v) = std::env::var("AGENT_DESK_VAULT").ok().filter(|v| !v.is_empty()) {
+        return expand_user(&v);
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
+    vault_from(&read_json(&config.join("obsidian/obsidian.json")).unwrap_or_default()).unwrap_or_else(|| home().join("notes"))
+}
+
+/// The open vault in an obsidian.json, else the most recently opened one.
+fn vault_from(config: &Value) -> Option<PathBuf> {
+    let vaults = config["vaults"].as_object()?;
+    let path = |v: &Value| v["path"].as_str().map(PathBuf::from);
+    vaults
+        .values()
+        .find(|v| v["open"].as_bool() == Some(true))
+        .and_then(path)
+        .or_else(|| vaults.values().max_by_key(|v| v["ts"].as_i64().unwrap_or(0)).and_then(path))
 }
 const AGENT_CONFIG: &str = ".obsidian-agent";
 
@@ -574,8 +591,8 @@ impl Desktop {
         ])
     }
 
-    /// Make sure ~/notes' per-device config folder and plugin trust are in the
-    /// profile's localStorage before ~/notes opens: without them Obsidian uses (and
+    /// Make sure the vault's per-device config folder and plugin trust are in the
+    /// profile's localStorage before the vault opens: without them Obsidian uses (and
     /// writes) the real .obsidian. Checked from the scratch vault on every launch
     /// (~4 s); written only when missing, then read back by a fresh process, since a
     /// killed renderer loses unflushed localStorage.
@@ -724,6 +741,7 @@ impl Desktop {
                 })
             }
             "obsidian" => Some("Opened Obsidian".into()),
+            "obsidian-reload" => Some("Reloaded the Obsidian plugin".into()),
             "obsidian-cli" => Some(format!("Ran Obsidian command {}", args.first().map(String::as_str).unwrap_or(""))),
             "focus" | "close" | "geometry" | "kill" | "desktop" if !args.is_empty() => Some(format!(
                 "{}{}",
@@ -895,6 +913,27 @@ impl Desktop {
             "browser" => Ok(json!({"ok": true})),
             "windows" => reach_request(&self.env, "list"),
             "focus" | "desktop" | "geometry" | "close" => reach_request(&self.env, &[command].iter().map(|s| s.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ")),
+            "obsidian-reload" => {
+                // The edit-build-test loop without a restart: copy the build again and
+                // turn the plugin off and on in the running private Obsidian.
+                let owners = self.owned_obsidian();
+                if owners.is_empty() {
+                    bail!("no private Obsidian is running; start it with `agent-desk obsidian`");
+                }
+                let plugin =
+                    plugin_dir(args, "obsidian-reload")?.ok_or_else(|| anyhow!("no plugin to reload; pass --plugin-dir PATH"))?;
+                let build = install_plugin(&plugin, &notes().join(AGENT_CONFIG), &state_dir(), &notes())?;
+                let id = get_str(&build, "id").to_owned();
+                let code = format!(
+                    "(async () => {{ const p = app.plugins; await p.disablePlugin({id:?}); await p.loadManifests(); await p.enablePlugin({id:?}); \
+                     return p.plugins[{id:?}] ? 'loaded ' + p.plugins[{id:?}].manifest.version : 'not loaded'; }})()"
+                );
+                let output = self.obsidian_cli(&["eval".into(), format!("code={code}")], &notes(), &owners)?;
+                if !output.contains("loaded ") || output.contains("not loaded") {
+                    bail!("{id} did not load after the reload: {}", output.trim());
+                }
+                Ok(json!({"ok": true, "id": id, "output": format!("reloaded {id}: {}\n", output.trim().trim_start_matches("=> "))}))
+            }
             "obsidian-cli" => {
                 if args.is_empty() {
                     bail!("obsidian-cli requires a command");
@@ -1073,13 +1112,7 @@ impl Desktop {
     fn run_app(&mut self, command: &str, args: &[String]) -> Result<Value> {
         let mut argv: Vec<String> = args.to_vec();
         if command == "obsidian" {
-            let mut plugin = home().join("Projects/doc-works");
-            if !args.is_empty() {
-                if args.len() != 2 || args[0] != "--plugin-dir" {
-                    bail!("obsidian accepts --plugin-dir PATH");
-                }
-                plugin = std::path::absolute(expand_user(&args[1]))?;
-            }
+            let plugin = plugin_dir(args, "obsidian")?;
             let state = state_dir();
             private_dir(&state)?;
             let scratch = state.join("vault"); // only to bootstrap the profile
@@ -1115,34 +1148,8 @@ impl Desktop {
                 // their data.json writes stay here.
                 copy_tree(&notes.join(".obsidian"), &config)?;
             }
-            if plugin.is_dir() {
-                let manifest = read_json(&plugin.join("manifest.json"))?;
-                let plugin_id = get_str(&manifest, "id").to_owned();
-                if plugin_id.is_empty() || !plugin_id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-                    bail!("invalid plugin id");
-                }
-                let target = config.join("plugins").join(&plugin_id);
-                fs::create_dir_all(&target)?;
-                let mut hashes = serde_json::Map::new();
-                for name in ["main.js", "manifest.json", "styles.css"] {
-                    let data = fs::read(plugin.join(name))?;
-                    fs::write(target.join(name), &data)?;
-                    hashes.insert(name.into(), hex(&Sha256::digest(&data)).into());
-                }
-                let enabled = config.join("community-plugins.json");
-                let mut entries: Vec<Value> =
-                    if enabled.exists() { read_json(&enabled)?.as_array().cloned().unwrap_or_default() } else { Vec::new() };
-                if !entries.iter().any(|e| e.as_str() == Some(&plugin_id)) {
-                    entries.push(plugin_id.clone().into());
-                }
-                let mut seen = Vec::new();
-                entries.retain(|e| if seen.contains(e) { false } else { seen.push(e.clone()); true });
-                write_json(&enabled, &Value::Array(entries))?;
-                write_json(
-                    &state.join("plugin-build.json"),
-                    &json!({"source": plugin.display().to_string(), "id": plugin_id, "version": manifest["version"],
-                            "vault": notes.display().to_string(), "config": AGENT_CONFIG, "sha256": hashes}),
-                )?;
+            if let Some(plugin) = &plugin {
+                install_plugin(plugin, &config, &state, &notes)?;
             }
             if !running {
                 self.obsidian_override(&profile, &scratch, &ids[&notes])?;
@@ -1464,8 +1471,14 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
         write_json(&root.join("supervisor.json"), &record)?;
         let mut last_status = String::new();
         let mut last_refresh = Instant::now() - Duration::from_secs(10);
+        // A command's effect on the window list lands just after its reply (a
+        // close is a request the app answers), so for 2 s after one the status
+        // refreshes every 100 ms: the bar drops a closed window in ~0.1 s, not ~1 s.
+        let mut burst_until = Instant::now();
         while desktop.running && !STOP.load(Ordering::SeqCst) {
-            if last_refresh.elapsed() >= Duration::from_secs(1) {
+            let burst = Instant::now() < burst_until;
+            let every = if burst { Duration::from_millis(100) } else { Duration::from_secs(1) };
+            if last_refresh.elapsed() >= every {
                 let snapshot = desktop.status()?.to_string();
                 if snapshot != last_status {
                     write_json(&root.join("status.json"), &serde_json::from_str(&snapshot)?)?;
@@ -1492,7 +1505,7 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
                     }
                 }
             }
-            let Some(mut conn) = accept_within(&listener, 250)? else {
+            let Some(mut conn) = accept_within(&listener, if burst { 50 } else { 250 })? else {
                 let river = desktop.river;
                 if !desktop.alive(river) {
                     bail!("private river exited");
@@ -1501,6 +1514,7 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
             };
             let result = handle_connection(&mut desktop, &mut conn);
             last_refresh = Instant::now() - Duration::from_secs(10);
+            burst_until = Instant::now() + Duration::from_secs(2);
             let mut reply = Deadline { sock: &conn, until: Instant::now() + Duration::from_secs(2) };
             let _ = reply.write_all(format!("{result}\n").as_bytes());
         }
@@ -1519,6 +1533,101 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
     let _ = fs::remove_file(root.join("control.sock"));
     let _ = fs::remove_file(root.join("supervisor.json"));
     outcome
+}
+
+/// The plugin `obsidian`/`obsidian-reload` install: `--plugin-dir PATH` must be a
+/// plugin build (an explicit path that isn't one is an error, not a silent launch
+/// without it); with no argument, the last one installed, else none.
+fn plugin_dir(args: &[String], command: &str) -> Result<Option<PathBuf>> {
+    if args.is_empty() {
+        let last = read_json(&state_dir().join("plugin-build.json")).ok().map(|b| PathBuf::from(get_str(&b, "source")));
+        return Ok(last.filter(|d| d.join("main.js").is_file() && d.join("manifest.json").is_file()));
+    }
+    if args.len() != 2 || args[0] != "--plugin-dir" {
+        bail!("{command} accepts --plugin-dir PATH");
+    }
+    let dir = std::path::absolute(expand_user(&args[1]))?;
+    for name in ["manifest.json", "main.js"] {
+        if !dir.join(name).is_file() {
+            bail!("{} has no {name}: not a built Obsidian plugin", dir.display());
+        }
+    }
+    Ok(Some(dir))
+}
+
+/// Copy a plugin build into the agent's vault config and enable it; returns what
+/// plugin-build.json records. styles.css is optional (many plugins have none).
+fn install_plugin(plugin: &Path, config: &Path, state: &Path, notes: &Path) -> Result<Value> {
+    let manifest = read_json(&plugin.join("manifest.json"))?;
+    let plugin_id = get_str(&manifest, "id").to_owned();
+    if plugin_id.is_empty() || !plugin_id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        bail!("invalid plugin id {plugin_id:?} in {}", plugin.join("manifest.json").display());
+    }
+    let target = config.join("plugins").join(&plugin_id);
+    fs::create_dir_all(&target)?;
+    let mut hashes = serde_json::Map::new();
+    for name in ["main.js", "manifest.json", "styles.css"] {
+        match fs::read(plugin.join(name)) {
+            Ok(data) => {
+                fs::write(target.join(name), &data)?;
+                hashes.insert(name.into(), hex(&Sha256::digest(&data)).into());
+            }
+            Err(e) if name == "styles.css" && e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(target.join(name)); // not a stale copy of an old build
+            }
+            Err(e) => return Err(anyhow!("{}: {e}", plugin.join(name).display())),
+        }
+    }
+    let enabled = config.join("community-plugins.json");
+    let mut entries: Vec<Value> =
+        if enabled.exists() { read_json(&enabled)?.as_array().cloned().unwrap_or_default() } else { Vec::new() };
+    if !entries.iter().any(|e| e.as_str() == Some(&plugin_id)) {
+        entries.push(plugin_id.clone().into());
+    }
+    let mut seen = Vec::new();
+    entries.retain(|e| if seen.contains(e) { false } else { seen.push(e.clone()); true });
+    write_json(&enabled, &Value::Array(entries))?;
+    let build = json!({"source": plugin.display().to_string(), "id": plugin_id, "version": manifest["version"],
+                       "vault": notes.display().to_string(), "config": AGENT_CONFIG, "sha256": hashes});
+    write_json(&state.join("plugin-build.json"), &build)?;
+    Ok(build)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_prefers_the_open_one() {
+        let c = json!({"vaults": {"a": {"path": "/v/old", "ts": 1}, "b": {"path": "/v/new", "ts": 9}, "c": {"path": "/v/open", "ts": 5, "open": true}}});
+        assert_eq!(vault_from(&c), Some(PathBuf::from("/v/open")));
+        let c = json!({"vaults": {"a": {"path": "/v/old", "ts": 1}, "b": {"path": "/v/new", "ts": 9}}});
+        assert_eq!(vault_from(&c), Some(PathBuf::from("/v/new")));
+        assert_eq!(vault_from(&json!({})), None);
+    }
+
+    #[test]
+    fn install_plugin_copies_and_enables_once() {
+        let dir = std::env::temp_dir().join(format!("agent-desk-plugin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (plugin, config, state) = (dir.join("src"), dir.join("cfg"), dir.join("state"));
+        for d in [&plugin, &config, &state] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(plugin.join("manifest.json"), r#"{"id": "doc-works", "version": "1.2.3"}"#).unwrap();
+        fs::write(plugin.join("main.js"), "module.exports = {}").unwrap();
+        fs::write(config.join("community-plugins.json"), r#"["other", "doc-works", "doc-works"]"#).unwrap();
+        let build = install_plugin(&plugin, &config, &state, &dir).unwrap();
+        assert_eq!(build["id"], "doc-works");
+        assert!(config.join("plugins/doc-works/main.js").is_file());
+        assert!(!config.join("plugins/doc-works/styles.css").exists(), "styles.css is optional");
+        assert_eq!(read_json(&config.join("community-plugins.json")).unwrap(), json!(["other", "doc-works"]));
+        fs::write(plugin.join("manifest.json"), r#"{"id": "../evil"}"#).unwrap();
+        assert!(install_plugin(&plugin, &config, &state, &dir).is_err());
+        assert!(plugin_dir(&["--plugin-dir".into(), dir.join("nope").display().to_string()], "obsidian").is_err());
+        assert!(plugin_dir(&["--plugin-dir".into(), config.display().to_string()], "obsidian").is_err(), "no main.js");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 /// `_init`, run by river inside the private session: publish the session
