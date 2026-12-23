@@ -880,7 +880,8 @@ class Browser:
                 .then(names => names.filter(Boolean));""", 'local' in clear, 'session' in clear, 'idb' in clear)
         cookies = self.m.cmd('WebDriver:GetCookies')
         web = self.m.js(r"""return (indexedDB.databases ? indexedDB.databases() : Promise.resolve([])).then(ds =>
-            [Object.keys(localStorage), Object.keys(sessionStorage), ds.map(d => d.name)]);""")
+            [Object.keys(localStorage), Object.keys(sessionStorage).filter(k => k !== arguments[0]), ds.map(d => d.name)]);""",
+                        CONSOLE_KEY)  # the console hook's buffer isn't the site's state
         def names(xs):
             return ', '.join(x[:40] for x in xs[:20]) + (f' … {len(xs) - 20} more' if len(xs) > 20 else '')
         rows = [f'{"cleared " + ", ".join(sorted(clear)) + " for " if clear else ""}{strip(url)}',
