@@ -484,6 +484,47 @@ class Browser:
             last = now
             time.sleep(.3)
 
+    def wait(self, text=None, gone=None, control=None, url=None, sel=None, timeout=10.0):
+        """Poll until every given condition holds (they AND). For async UI
+        after a press or key, where `settle` can't know what to wait for."""
+        def unmet():
+            missing = []
+            if text is not None or gone is not None:
+                page = '\n'.join(self.page_lines()).casefold()
+                if text is not None and text.casefold() not in page:
+                    missing.append(f'text {text!r}')
+                if gone is not None and gone.casefold() in page:
+                    missing.append(f'text {gone!r} still shown')
+            if control is not None:
+                want = control.casefold()
+                if not any(want in i['name'].casefold() for i in self.snapshot(rebase=False).values()):
+                    missing.append(f'control {control!r}')
+            if url is not None and url not in (self.url() or ''):
+                missing.append(f'url containing {url!r}')
+            if sel is not None and not self.m.js(DEEP + 'return deepAll(arguments[0]).length;', sel):
+                missing.append(f'selector {sel!r}')
+            return missing
+        start = time.monotonic()
+        while True:
+            try:
+                missing = unmet()
+            except RuntimeError as error:
+                shown = self.dialog()
+                if shown is not None:
+                    raise Stale(f'a dialog opened while waiting: {shown!r} '
+                                '(answer: browser dialog accept|dismiss [--text T])')
+                if 'selector' in str(error).lower() or 'syntax' in str(error).lower():
+                    raise Usage(f'bad --sel {sel!r}: {error}')
+                missing = [f'page busy ({str(error)[:60]})']  # mid-navigation: try again
+            took = time.monotonic() - start
+            if not missing:
+                return f'ready after {took:.1f}s\n' + self.in_view()
+            if took >= timeout:
+                tail = [l for l in self.page_lines() if l.strip()][-6:]
+                raise Stale(f'timed out after {timeout:g}s waiting for ' + ', '.join(missing) +
+                            '\npage ends with: ' + (' | '.join(l[:80] for l in tail) or '(no text)'))
+            time.sleep(.3)
+
     def dialog(self):
         try:
             return self.m.cmd('WebDriver:GetAlertText')
@@ -822,6 +863,8 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   key COMBO… [--confirmed]             Enter Tab Escape ctrl+a shift+Tab …
   read [--limit CHARS]                 the page's text
   scroll [down|up|top|bottom]
+  wait [--text T] [--gone T] [--control NAME] [--url PART] [--sel CSS] [--timeout S]
+                                       until all hold (default 10 s); exit 3 on timeout
   back | forward | reload
   tabs | tab N | close [N]
   frames | frame N|N/M|top
@@ -1000,6 +1043,16 @@ def dispatch(b, verb, args):
         if len(args) != 1:
             raise Usage('download N|NAME [--timeout S]')
         return b.download(args[0], timeout, confirmed)
+    if verb == 'wait':
+        conds = {k: take(args, '--' + k, True) for k in ('text', 'gone', 'control', 'url', 'sel')}
+        timeout = take(args, '--timeout', True)
+        try:
+            timeout = float(timeout) if timeout is not None else 10.0
+        except ValueError:
+            raise Usage('--timeout takes seconds') from None
+        if args or all(v is None for v in conds.values()) or not 0 < timeout <= 300:
+            raise Usage('wait [--text T] [--gone T] [--control NAME] [--url PART] [--sel CSS] [--timeout S≤300]')
+        return b.wait(timeout=timeout, **conds)
     if verb == 'shot':
         return b.shot(take(args, '--full'), take(args, '--out', True))
     if verb == 'js':

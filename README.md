@@ -144,6 +144,13 @@ that cost time:
   `AGENT_DESK_SECRET_FIELDS=allow` lifts the secret guard for a runbook whose
   course simulations ask for sample passwords.
 
+- `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
+  `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
+  then lists the controls in view; on timeout (default 10 s, at most 300) it
+  exits 3 with the conditions still missing and the page's last lines. Use it
+  after a `press` or `key` that starts async work instead of `sleep`. A dialog
+  opening mid-wait exits 3 naming it.
+
 `agent-desk ask MESSAGE [--wait]` sends a critical notification with View and
 Take control buttons; with `--wait` it blocks until Resume.
 
