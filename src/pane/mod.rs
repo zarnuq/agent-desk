@@ -142,6 +142,9 @@ fn note_worker(root: PathBuf) -> mpsc::Sender<String> {
 
 struct App {
     root: PathBuf,
+    /// When Hand back was clicked: the supervisor answers `resume` before it rewrites
+    /// status.json, so a poll in between still says manual and would hand control back.
+    handed_back: Option<Instant>,
     vnc: Arc<rfb::Shared>,
     texture: Option<TextureHandle>,
     status: Value,
@@ -203,6 +206,7 @@ impl App {
             scroll_acc: Vec2::ZERO,
             held_keys: HashMap::new(),
             held_mods: [false; 3],
+            handed_back: None,
         }
     }
 
@@ -222,7 +226,12 @@ impl App {
             .and_then(|v| v["pid"].as_i64())
             .is_some_and(|pid| unsafe { libc::kill(pid as libc::pid_t, 0) } == 0);
         self.desk_running = self.status["running"].as_bool() == Some(true) && supervisor_alive;
-        let manual = self.desk_running && self.status["manual"].as_bool() == Some(true);
+        let reported = self.desk_running && self.status["manual"].as_bool() == Some(true);
+        let failed = self.action_error.lock().unwrap().is_some();
+        let (manual, keep) = effective_manual(reported, self.handed_back.map(|at| at.elapsed()), failed);
+        if !keep {
+            self.handed_back = None;
+        }
         if manual != self.manual {
             if !manual {
                 self.release_input();
@@ -739,6 +748,7 @@ impl eframe::App for App {
                         if ui.add_enabled(live, hand_back).on_hover_text("Stop sending your input and resume the agent").clicked() {
                             self.release_input();
                             self.manual = false; // stop forwarding now, not at the next status poll
+                            self.handed_back = Some(Instant::now());
                             self.run_action(&ctx, &["resume"], false);
                         }
                     } else {
@@ -928,4 +938,31 @@ pub fn run() -> anyhow::Result<()> {
     };
     eframe::run_native("Agent desk", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
         .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Whether the person has control, from what status.json reports and how long
+/// ago they clicked Hand back (if they did): a stale "manual" is ignored for up
+/// to 3 s after Hand back unless the resume failed. Returns the state and
+/// whether to keep remembering the click.
+fn effective_manual(reported: bool, since_hand_back: Option<Duration>, failed: bool) -> (bool, bool) {
+    match since_hand_back {
+        Some(t) if reported && !failed && t < Duration::from_secs(3) => (false, true),
+        _ => (reported, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_manual;
+    use std::time::Duration;
+
+    #[test]
+    fn hand_back_outlasts_a_stale_status() {
+        let ms = Duration::from_millis;
+        assert_eq!(effective_manual(true, Some(ms(200)), false), (false, true), "stale manual ignored");
+        assert_eq!(effective_manual(false, Some(ms(200)), false), (false, false), "status caught up");
+        assert_eq!(effective_manual(true, Some(ms(3500)), false), (true, false), "a manual that persists wins");
+        assert_eq!(effective_manual(true, Some(ms(200)), true), (true, false), "a failed resume doesn't lie");
+        assert_eq!(effective_manual(true, None, false), (true, false), "take over by status");
+    }
 }
