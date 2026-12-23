@@ -102,6 +102,48 @@ pub fn receive_line(sock: &mut impl Read, limit: usize) -> Result<Value> {
     Ok(serde_json::from_slice(line)?)
 }
 
+/// A socket whose reads and writes share one deadline. Per-call timeouts reset on
+/// every byte, so a client dripping one byte at a time could hold a single-threaded
+/// server for hours; this caps the whole exchange.
+pub struct Deadline<'a> {
+    pub sock: &'a UnixStream,
+    pub until: Instant,
+}
+
+impl Deadline<'_> {
+    fn arm(&self, write: bool) -> io::Result<()> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "client too slow: deadline passed"));
+        }
+        if write { self.sock.set_write_timeout(Some(left)) } else { self.sock.set_read_timeout(Some(left)) }
+    }
+
+    fn timed<T>(r: io::Result<T>) -> io::Result<T> {
+        r.map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(io::ErrorKind::TimedOut, "client too slow: deadline passed"),
+            _ => e,
+        })
+    }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm(false)?;
+        Self::timed((&mut &*self.sock).read(buf))
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.arm(true)?;
+        Self::timed((&mut &*self.sock).write(buf))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Did connecting fail because no supervisor is listening (stopped desktop)?
 pub fn not_running(error: &anyhow::Error) -> bool {
     error

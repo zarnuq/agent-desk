@@ -1395,13 +1395,12 @@ fn accept_within(listener: &UnixListener, ms: i32) -> Result<Option<UnixStream>>
 
 fn handle_connection(desktop: &mut Desktop, conn: &mut UnixStream) -> Value {
     let result = (|| -> Result<(Value, Option<(String, String, Option<String>)>)> {
-        conn.set_read_timeout(Some(Duration::from_secs(2)))?;
-        conn.set_write_timeout(Some(Duration::from_secs(2)))?;
         let (_, uid) = peer_cred(conn.as_raw_fd())?;
         if uid != unsafe { libc::getuid() } {
             bail!("wrong user");
         }
-        let message = receive_line(conn, 65536)?;
+        // 2 s for the whole request, not per read: the loop serves one client at a time.
+        let message = receive_line(&mut Deadline { sock: conn, until: Instant::now() + Duration::from_secs(2) }, 65536)?;
         let command = message["command"].as_str().ok_or_else(|| anyhow!("'command'"))?.to_owned();
         let args: Vec<String> = message["args"]
             .as_array()
@@ -1475,7 +1474,8 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
             };
             let result = handle_connection(&mut desktop, &mut conn);
             last_refresh = Instant::now() - Duration::from_secs(10);
-            let _ = conn.write_all(format!("{result}\n").as_bytes());
+            let mut reply = Deadline { sock: &conn, until: Instant::now() + Duration::from_secs(2) };
+            let _ = reply.write_all(format!("{result}\n").as_bytes());
         }
         Ok(())
     })();

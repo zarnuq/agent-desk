@@ -259,6 +259,14 @@ def smoke(artifacts):
             raise AssertionError('stale ID accepted')
         except RuntimeError as error:
             check('stale window IDs fail', 'unknown window' in str(error))
+        drip = socket.socket(socket.AF_UNIX)
+        drip.connect(str(runtime()/'control.sock'))
+        drip.send(b'{')  # then nothing: a stalled client must not hold the loop
+        started = time.monotonic()
+        try:
+            check('a stalled client does not block others', q('status')['running'] and time.monotonic() - started < 3)
+        finally:
+            drip.close()
         q('close', [str(window_id)])
         check('window closes without stopping the session', wait(lambda: all(w['id'] != window_id for w in q('windows')['windows'])) and q('status')['running'])
         window_id = None
