@@ -345,12 +345,16 @@ class Browser:
             'marionette.port': self.port,
             'browser.download.folderList': 2, 'browser.download.dir': str(DOWNLOADS),
             'browser.download.useDownloadDir': True, 'browser.download.always_ask_before_handling_new_types': False,
-            'toolkit.legacyUserProfileCustomizations.stylesheets': True,  # MIN_WIDTH_CSS, for `viewport`
         }
         css = profile / 'chrome' / 'userChrome.css'
-        if not css.exists() or css.read_text().startswith(MIN_WIDTH_CSS.split('\n')[0]):  # never a person's own
+        try:
+            ours = not css.exists() or css.read_text().startswith(MIN_WIDTH_CSS.split('\n')[0])
+        except (OSError, ValueError):  # a directory, unreadable, not UTF-8: not ours either way
+            ours = False
+        if ours:  # never a person's own stylesheet, nor its on/off pref
             css.parent.mkdir(exist_ok=True)
             css.write_text(MIN_WIDTH_CSS)
+            prefs['toolkit.legacyUserProfileCustomizations.stylesheets'] = True  # for `viewport` < 500 px
         (profile / 'user.js').write_text(''.join(f'user_pref({json.dumps(k)}, {json.dumps(v)});\n' for k, v in prefs.items()))
         args = ['env', 'MOZ_CRASHREPORTER_DISABLE=1', binary, '--no-remote'] + ([] if plain else ['--marionette']) \
             + ['--profile', str(profile), url]
@@ -427,12 +431,7 @@ class Browser:
             self.state['handle'] = self.m.cmd('WebDriver:GetWindowHandle')
             if strip(url or '') != strip(self.state.get('url') or ''):
                 self.state['frame'] = None
-        for i in self.state.get('frame') or []:
-            frames = self.m.js("return [...document.querySelectorAll('iframe')]")
-            if i >= len(frames):  # the page changed under the saved frame path
-                self.top()
-                break
-            self.m.cmd('WebDriver:SwitchToFrame', {'element': frames[i][ELEM]})
+        self.enter_frame()
 
     def close(self):
         if self.m:
@@ -501,32 +500,31 @@ class Browser:
         after a press or key, where `settle` can't know what to wait for."""
         def unmet():
             missing = []
+            if url is not None and url not in (self.url() or ''):
+                missing.append(f'url containing {url!r}')
+            if sel is not None and not self.m.js(DEEP + 'return deepAll(arguments[0]).length;', sel):
+                missing.append(f'selector {sel!r}')
             if text is not None or gone is not None:
-                page = '\n'.join(self.page_lines()).casefold()
-                if text is not None and text.casefold() not in page:
+                page = squeeze(self.m.js(TEXT_JS)).casefold()  # raises mid-navigation: busy, not gone
+                if text is not None and squeeze(text).casefold() not in page:
                     missing.append(f'text {text!r}')
-                if gone is not None and gone.casefold() in page:
+                if gone is not None and squeeze(gone).casefold() in page:
                     missing.append(f'text {gone!r} still shown')
             if control is not None:
                 want = control.casefold()
                 if not any(want in i['name'].casefold() for i in self.snapshot(rebase=False).values()):
                     missing.append(f'control {control!r}')
-            if url is not None and url not in (self.url() or ''):
-                missing.append(f'url containing {url!r}')
-            if sel is not None and not self.m.js(DEEP + 'return deepAll(arguments[0]).length;', sel):
-                missing.append(f'selector {sel!r}')
             return missing
         start = time.monotonic()
         while True:
+            shown = self.dialog()
+            if shown is not None:
+                raise Stale(f'a dialog is open: {shown!r} (answer: browser dialog accept|dismiss [--text T])')
             try:
                 missing = unmet()
             except RuntimeError as error:
-                shown = self.dialog()
-                if shown is not None:
-                    raise Stale(f'a dialog opened while waiting: {shown!r} '
-                                '(answer: browser dialog accept|dismiss [--text T])')
-                if 'selector' in str(error).lower() or 'syntax' in str(error).lower():
-                    raise Usage(f'bad --sel {sel!r}: {error}')
+                if sel is not None and re.search(r'not a valid selector|SyntaxError', str(error)):
+                    raise Usage(f'bad --sel {sel!r}: {error}') from None
                 missing = [f'page busy ({str(error)[:60]})']  # mid-navigation: try again
             took = time.monotonic() - start
             if not missing:
@@ -792,13 +790,22 @@ class Browser:
             time.sleep(.5)
         raise RuntimeError(f'no finished download in {DOWNLOADS} within {timeout:g} s')
 
+    def enter_frame(self):
+        """Back into the frame path `frame N/M` chose, from the top document."""
+        for i in self.state.get('frame') or []:
+            frames = self.m.js("return [...document.querySelectorAll('iframe')]")
+            if i >= len(frames):  # the page changed under the saved frame path
+                self.top()
+                break
+            self.m.cmd('WebDriver:SwitchToFrame', {'element': frames[i][ELEM]})
+
     def window(self):
         """This browser's window on the desktop: its app id, narrowed by the
-        page title when several windows share it."""
+        page title when several windows share it. Call from the top frame."""
         app = Path(self.info.get('binary') or 'firefox').name.split('-')[0]
-        mine = [w for w in self.request('windows')['windows'] if app in w['appId'].lower() and w['mapped']]
+        mine = [w for w in self.request('windows')['windows']
+                if w['appId'].lower().split('-')[0] == app and w.get('mapped', True)]
         if len(mine) > 1:
-            self.top()
             title = self.m.cmd('WebDriver:GetTitle')
             mine = [w for w in mine if title and w['title'].startswith(title)] or mine
         if len(mine) != 1:
@@ -808,40 +815,43 @@ class Browser:
     def viewport(self, size):
         """Size the page's CSS viewport by floating the window at the size that
         gives it: the window is the viewport plus Firefox's own chrome, measured
-        from the page and corrected once. Chrome-scope emulation (DPR, touch)
+        as (window size sent) - (viewport it gave), because outerWidth/Height
+        include the client-side shadow. Chrome-scope emulation (DPR, touch)
         would need MOZ_REMOTE_ALLOW_SYSTEM_ACCESS, which lets any local process
         on the Marionette port run code as the user, so it isn't used."""
-        win = self.window()
-        if size is None:  # the desktop is one 1920x1200 output at scale 1
-            self.request('geometry', [str(win['id']), '0', '0', '1920', '1200'])
-            self.state.pop('viewport', None)
-            time.sleep(.5)
-            return f"viewport reset: window fills the screen (still floating), page " \
-                   f"{'x'.join(map(str, self.m.js('return [innerWidth, innerHeight]')))}"
-        # outerWidth/Height include the client-side shadow, so the chrome is
-        # measured as (window size sent) - (viewport it gave), from reach's own
-        # numbers: the window as listed, then each size this loop sends.
-        want, sent = list(size), [win['width'], win['height']]
-        got = self.m.js('return [innerWidth, innerHeight]')
-        for _ in range(4):
-            if got == want:
-                break
-            ww, wh = (s + w - g for s, w, g in zip(sent, want, got))
-            ww, wh = max(ww, 1), max(wh, 1)
-            if [ww, wh] == sent:  # the window can't get there (minimum size)
-                break
-            self.request('geometry', [str(win['id']), str(max(0, (1920 - ww) // 2)),
-                                      str(max(0, (1200 - wh) // 2)), str(ww), str(wh)])
-            sent, before = [ww, wh], got
-            end = time.monotonic() + 3
-            while time.monotonic() < end and (got := self.m.js('return [innerWidth, innerHeight]')) == before:
-                time.sleep(.1)
-            time.sleep(.2)  # a second configure can follow the first
-            got = self.m.js('return [innerWidth, innerHeight]')
+        status = self.request('status')
+        screen = [int(status.get('width') or 1920), int(status.get('height') or 1200)]
+        self.m.cmd('WebDriver:SwitchToFrame', {'id': None})  # measure the page, not a chosen frame
+        try:
+            win = self.window()
+            inner = lambda: self.m.js('return [innerWidth, innerHeight]')  # noqa: E731
+            if size is None:
+                self.request('geometry', [str(win['id']), '0', '0', str(screen[0]), str(screen[1])])
+                self.state.pop('viewport', None)
+                time.sleep(.5)
+                return 'viewport reset: window fills the screen (still floating), page {}x{}'.format(*inner())
+            want, sent, got = list(size), [win['width'], win['height']], inner()
+            for _ in range(4):
+                if got == want:
+                    break
+                ww, wh = (max(1, s + w - g) for s, w, g in zip(sent, want, got))
+                if [ww, wh] == sent:  # the window can't get there (minimum size)
+                    break
+                self.request('geometry', [str(win['id']), str(max(0, (screen[0] - ww) // 2)),
+                                          str(max(0, (screen[1] - wh) // 2)), str(ww), str(wh)])
+                sent, before, end = [ww, wh], got, time.monotonic() + 3
+                while time.monotonic() < end and (got := inner()) == before:
+                    time.sleep(.1)
+                time.sleep(.2)  # a second configure can follow the first
+                got = inner()
+        finally:
+            self.enter_frame()
         if got != want:
             self.state.pop('viewport', None)
-            raise Stale(f'asked for {want[0]}x{want[1]}, the page got {got[0]}x{got[1]} '
-                        '(Firefox has a minimum window width; the page is centred in the window)')
+            hint = ' If this Firefox started before agent-desk wrote its userChrome.css, ' \
+                   '`browser stop` and `browser start`.' if want[0] < 500 <= got[0] else ''
+            raise RuntimeError(f'asked for {want[0]}x{want[1]}, the page got {got[0]}x{got[1]}: the window '
+                               f'would not take that size (page zoom, or a minimum size).{hint}')
         self.state['viewport'] = want
         return f'viewport {got[0]}x{got[1]} (window floated; `viewport reset` to fill the screen)\n' + self.in_view()
 
@@ -895,18 +905,33 @@ class Browser:
         return f'{answer}; back under Marionette at {self.url()}\n' + self.in_view()
 
 
+# With an @ in it, `x:y@host` is a sign-in unless x is one of these.
+KNOWN_SCHEMES = {'http', 'https', 'file', 'about', 'data', 'javascript', 'mailto', 'view-source', 'blob',
+                 'moz-extension', 'chrome', 'resource', 'ftp', 'ws', 'wss', 'tel', 'sms'}
+
+
 def normalize_url(raw):
     """What a person typing into the address bar means: a scheme is kept, a
-    path is a file, a local or private host is plain http (dev servers,
-    routers), anything else https. `host:port` is not a scheme."""
+    path is a file, a local, single-label or private host is plain http (dev
+    servers, routers), anything else https. `host:port` is not a scheme."""
     raw = raw.strip()
-    if re.match(r'^[a-z][a-z0-9+.-]*:(?!\d+(/|$|[?#]))', raw, re.I):
-        return raw
-    if raw.startswith(('/', '~')):
-        return Path(raw).expanduser().absolute().as_uri()
-    host = re.match(r'^(\[[^\]]*\]|[^/:?#]*)', raw)[1].lower()
-    local = host in ('localhost', '[::1]') or host.endswith('.localhost') or \
-        re.fullmatch(r'(127|10)(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2}|0\.0\.0\.0', host)
+    if not raw:
+        raise Usage('open needs a URL')
+    if raw.startswith(('/', '~', './', '../')) or raw in ('.', '..'):
+        path, sep, rest = raw, '', ''
+        if not Path(raw).expanduser().exists() and re.search(r'[?#]', raw):  # /a.html#part
+            path, sep, rest = re.split(r'([?#])', raw, maxsplit=1)
+        return Path(path).expanduser().absolute().as_uri() + sep + rest
+    authority = re.match(r'^[^/?#]*', raw)[0]
+    scheme = re.match(r'^([a-z][a-z0-9+.-]*):', raw, re.I)
+    if scheme and not re.match(r'^[^:]*:\d+([/?#]|$)', raw) and \
+            ('@' not in authority or scheme[1].lower() in KNOWN_SCHEMES):
+        return raw  # a scheme: not host:port, not user:pass@host
+    host = re.match(r'^(\[[^\]]*\]|[^:]*)', authority.rpartition('@')[2])[1].lower()
+    local = host in ('localhost', '[::1]') or '.' not in host and not host.startswith('[') or \
+        host.endswith(('.localhost', '.local', '.lan', '.home.arpa', '.internal')) or \
+        re.fullmatch(r'(127|10)(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2}|'
+                     r'169\.254(\.\d{1,3}){2}|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.\d{1,3}){2}|0\.0\.0\.0', host)
     return ('http://' if local else 'https://') + raw
 
 
@@ -1148,7 +1173,7 @@ def dispatch(b, verb, args):
             timeout = float(timeout) if timeout is not None else 10.0
         except ValueError:
             raise Usage('--timeout takes seconds') from None
-        if args or all(v is None for v in conds.values()) or not 0 < timeout <= 300:
+        if args or all(v is None for v in conds.values()) or '' in conds.values() or not 0 < timeout <= 300:
             raise Usage('wait [--text T] [--gone T] [--control NAME] [--url PART] [--sel CSS] [--timeout S≤300]')
         return b.wait(timeout=timeout, **conds)
     if verb == 'viewport':

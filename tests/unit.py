@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
-from browser import normalize_url  # noqa: E402
+from browser import Usage, normalize_url  # noqa: E402
 
 CASES = {
     'localhost': 'http://localhost',
@@ -25,6 +25,16 @@ CASES = {
     'data:text/html,hi': 'data:text/html,hi',
     'moz-extension://abc/page.html': 'moz-extension://abc/page.html',
     '/tmp/a b.html': 'file:///tmp/a%20b.html',
+    '/tmp/nonexistent-agent-desk.html#sec': 'file:///tmp/nonexistent-agent-desk.html#sec',
+    'user:pass@localhost:3000': 'http://user:pass@localhost:3000',
+    'user@example.com/x': 'https://user@example.com/x',
+    'router': 'http://router',
+    'nas:5000/ui': 'http://nas:5000/ui',
+    'printer.local': 'http://printer.local',
+    'pi.home.arpa:8080': 'http://pi.home.arpa:8080',
+    '100.100.1.2': 'http://100.100.1.2',
+    'javascript:void(0)': 'javascript:void(0)',
+    'mailto:a@b.c': 'mailto:a@b.c',
 }
 
 failed = 0
@@ -33,5 +43,15 @@ for raw, want in CASES.items():
     if got != want:
         failed += 1
         print(f'FAIL {raw!r}: {got!r} != {want!r}')
-print(f'{len(CASES) - failed}/{len(CASES)} url cases pass')
+try:
+    normalize_url('  ')
+    failed += 1
+    print('FAIL empty url accepted')
+except Usage:
+    pass
+rel = normalize_url('./a.html')
+if not (rel.startswith('file:///') and rel.endswith('/a.html')):
+    failed += 1
+    print(f'FAIL ./a.html: {rel!r}')
+print(f'{len(CASES) + 2 - failed}/{len(CASES) + 2} url cases pass')
 sys.exit(1 if failed else 0)
