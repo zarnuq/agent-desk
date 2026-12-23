@@ -145,8 +145,9 @@ that cost time:
   course simulations ask for sample passwords.
 
 - `browser open` reads a URL as an address bar does: a scheme is kept,
-  `/path` is a file, `localhost[:port]`, `*.localhost`, loopback and private
-  IPv4 hosts get `http://` (dev servers), anything else `https://`.
+  `/path` and `./path` are files, and `localhost[:port]`, single-label hosts
+  (`router`), `.local`/`.lan`/`.home.arpa`, loopback, private, link-local and
+  CGNAT IPv4 get `http://` (dev servers, homelab); anything else `https://`.
 - `browser shot --control N|NAME` or `--sel CSS` (shadow roots, current
   frame) writes a PNG of that one element, scrolled into view. Marionette
   crops an element to the viewport; the output says so when it did.
@@ -163,7 +164,9 @@ that cost time:
   `outerWidth` includes the client-side shadow. Firefox's toolbars hold the
   window at 500 px or wider, so `start` writes a `userChrome.css` dropping
   those minimums (only when the profile has none of its own).
-  `viewport reset` fills the screen; the window stays floating. No DPR or touch
+  It measures the top document even with a `frame` chosen, and exits 1 when
+  the window won't take the size (page zoom). `viewport reset` fills the
+  screen; the window stays floating. No DPR or touch
   emulation: those need chrome-scope JS, which needs
   `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS`, and that lets any local process on the
   Marionette port run code as the user.
