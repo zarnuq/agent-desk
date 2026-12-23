@@ -295,6 +295,43 @@ await Promise.all(Array.from({length: 8}, async () => { while (i < urls.length) 
 return res;
 """
 
+# Installed in the page by every verb (idempotent): errors, rejections, failed
+# loads and console.error/warn go to a sessionStorage buffer, so a later
+# command reads what happened in between, across reloads of the same site.
+# Scripts here run in the page's own global, so the hook outlives the session.
+# It can't see anything before it was installed (load-time errors of a page
+# no verb has touched since it loaded).
+CONSOLE_KEY = '__agent_desk_console'
+HOOK_JS = r"""
+if (window.__agentDeskConsole) return false;
+window.__agentDeskConsole = Date.now();
+const KEY = '%s';
+const text = (v) => {
+  // duck-typed: the page's Error isn't this script's Error (instanceof fails across realms)
+  if (v && typeof v === 'object' && typeof v.message === 'string' && 'name' in v) return v.name + ': ' + v.message;
+  if (typeof v === 'string') return v;
+  try { return JSON.stringify(v); } catch (e) { return String(v); }
+};
+const push = (kind, msg, src) => {
+  try {
+    const b = JSON.parse(sessionStorage.getItem(KEY) || '[]');
+    b.push({t: Date.now(), kind, msg: String(msg).slice(0, 500), src: src || ''});
+    sessionStorage.setItem(KEY, JSON.stringify(b.slice(-100)));
+  } catch (e) {}  // storage off or full: nothing to record into
+};
+addEventListener('error', (e) => {
+  const t = e.target;
+  if (t && t !== window && t.tagName) push('load', 'failed to load ' + t.tagName.toLowerCase(), t.src || t.href || '');
+  else push('error', e.error ? text(e.error) : e.message, (e.filename || '').split('/').pop() + (e.lineno ? ':' + e.lineno : ''));
+}, true);
+addEventListener('unhandledrejection', (e) => push('rejection', text(e.reason)));
+for (const level of ['error', 'warn']) {
+  const orig = console[level];
+  console[level] = function (...args) { push(level === 'warn' ? 'warn' : 'console', args.map(text).join(' ')); return orig.apply(this, args); };
+}
+return true;
+""" % CONSOLE_KEY
+
 READ_VALUE_JS = DEEP + r"""
 const e = byRef(arguments[0]);
 if (!e) return null;
@@ -927,6 +964,23 @@ class Browser:
             raise RuntimeError(f'{len(dead)} dead references')
         return '\n'.join(out)
 
+    def hook(self):
+        """Start recording page errors in this document; quiet on pages that
+        refuse scripts (privileged pages, a dialog open)."""
+        try:
+            return self.m.js(HOOK_JS)
+        except RuntimeError:
+            return None
+
+    def console(self, keep, limit):
+        fresh = self.hook()
+        entries = self.m.js(f"const b = JSON.parse(sessionStorage.getItem('{CONSOLE_KEY}') || '[]');"
+                            + ('' if keep else f"sessionStorage.removeItem('{CONSOLE_KEY}');") + 'return b;') or []
+        note = ('(recording started just now in this document: earlier errors, including load-time ones, '
+                'were not seen; repeat after the action)') if fresh else \
+            '(recording since the first browser command on this page; load-time errors before it are missed)'
+        return format_console(entries, limit) + '\n' + note
+
     def fill(self, pairs, confirmed=False):
         """Several fields in one call. Every field is resolved and checked
         before anything is typed, so a refusal leaves the form untouched; a
@@ -1273,6 +1327,22 @@ def parse_storage(args):
     return {STORAGE_KINDS[a] for a in args[1:]} or set(STORAGE_KINDS.values()), confirmed
 
 
+def format_console(entries, limit=50):
+    """Entries in time order, a run of the same message folded into ×N."""
+    rows, last = [], None
+    for e in sorted(entries, key=lambda e: e.get('t', 0)):
+        key = (e.get('kind'), e.get('msg'), e.get('src'))
+        if key == last:
+            rows[-1][1] += 1
+            continue
+        last = key
+        rows.append([f"{e.get('kind', '?'):9} {e.get('msg', '')}" + (f"  ({e['src']})" if e.get('src') else ''), 1])
+    if not rows:
+        return 'no errors or warnings'
+    out = [r + (f'  ×{n}' if n > 1 else '') for r, n in rows]
+    return '\n'.join(out[-limit:]) + (f'\n… {len(out) - limit} earlier (--limit N)' if len(out) > limit else '')
+
+
 def http_status(url, timeout):
     """Status of a URL on another host (only with `links --check --external`)."""
     for method in ('HEAD', 'GET'):
@@ -1394,6 +1464,8 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   press N|NAME [--text T] [--enter] [--role R] [--confirmed]
   fill N|NAME=VALUE … | --json FILE|- [--confirmed]  several fields, all checked before any is typed; read back
                                        (check boxes: on/off; <select>: option text). Submit with press
+  console [--keep] [--limit N]         page errors, rejections, failed loads, console.error/warn since the
+                                       last read (recorded from the first browser command on the page)
   links [--check [--external]] [--limit N]   the page's links/images/styles/scripts; --check: dead ones
                                        (exit 1), same site only unless --external
   storage [list] | storage clear [--cookies --local --session --idb] --confirmed
@@ -1467,7 +1539,13 @@ def run(argv, runtime, request, ask):
         return 0
     b.connect()
     try:
-        out = dispatch(b, verb, args)
+        if verb != 'console':
+            b.hook()  # errors this verb causes are recorded for `console`
+        try:
+            out = dispatch(b, verb, args)
+        finally:
+            if verb != 'console':
+                b.hook()  # and in the page it led to
         if out:
             print(out)
     finally:
@@ -1506,6 +1584,15 @@ def dispatch(b, verb, args):
             raise Usage('upload N|NAME PATH… | upload --sel CSS PATH…  [--confirmed]')
         ref, paths = (None, args) if sel is not None else (args[0], args[1:])
         return b.upload(ref, sel, paths, confirmed)
+    if verb == 'console':
+        keep = take(args, '--keep')
+        try:
+            limit = int(take(args, '--limit', True) or 50)
+        except ValueError:
+            raise Usage('--limit takes a count') from None
+        if args:
+            raise Usage('console [--keep] [--limit N]')
+        return b.console(keep, limit)
     if verb == 'links':
         check, external = take(args, '--check'), take(args, '--external')
         try:

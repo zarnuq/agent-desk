@@ -3,7 +3,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
-from browser import Usage, drag_steps, normalize_url, parse_fill, parse_storage, upload_files  # noqa: E402
+from browser import (Usage, drag_steps, format_console, normalize_url, parse_fill, parse_storage,  # noqa: E402
+                     upload_files)
 
 CASES = {
     'localhost': 'http://localhost',
@@ -131,4 +132,13 @@ for name, ok in checks.items():
         failed += 1
         print(f'FAIL upload: {name}')
 print(f'{len(checks)} upload policy cases run')
+
+got = format_console([{'t': 3, 'kind': 'console', 'msg': 'again'}, {'t': 1, 'kind': 'error', 'msg': 'Error: boom', 'src': 'a.js:4'},
+                      {'t': 4, 'kind': 'console', 'msg': 'again'}, {'t': 2, 'kind': 'console', 'msg': 'again'}])
+want = 'error     Error: boom  (a.js:4)\nconsole   again  ×3'
+if got != want or format_console([]) != 'no errors or warnings' or '… 1 earlier' not in format_console(
+        [{'t': i, 'kind': 'warn', 'msg': str(i)} for i in range(3)], limit=2):
+    failed += 1
+    print(f'FAIL format_console: {got!r}')
+print('console format checked')
 sys.exit(1 if failed else 0)

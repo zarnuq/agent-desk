@@ -190,6 +190,12 @@ that cost time:
   load, a missing `file://` target. Same-site URLs are checked with `fetch`
   inside the page (its cookies apply), HEAD then GET; 401/403/429 count as
   refused, not dead. Other hosts are contacted only with `--external`.
+- `browser console [--keep]` prints page errors, unhandled rejections, failed
+  loads and `console.error`/`warn` since the last read. Every browser verb
+  installs a hook in the page (its scripts run in the page's global, so it
+  outlives the Marionette session) that writes to `sessionStorage`, which also
+  survives a reload of the same site. It can't see what happened before the
+  first verb touched the document, such as load-time errors: reload, then act.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it
