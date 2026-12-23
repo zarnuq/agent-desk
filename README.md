@@ -144,6 +144,9 @@ that cost time:
   `AGENT_DESK_SECRET_FIELDS=allow` lifts the secret guard for a runbook whose
   course simulations ask for sample passwords.
 
+- `browser open` reads a URL as an address bar does: a scheme is kept,
+  `/path` is a file, `localhost[:port]`, `*.localhost`, loopback and private
+  IPv4 hosts get `http://` (dev servers), anything else `https://`.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it
@@ -319,6 +322,7 @@ target without signalling it.
 ## Verification
 
 ```sh
+python3 tests/unit.py   # no desktop needed
 cargo build --release && agent-desk start && agent-desk move 0 0
 AGENT_DESK_BIN=target/release/agent-desk /usr/bin/python3 tests/smoke.py
 ```

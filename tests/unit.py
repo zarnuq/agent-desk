@@ -1,0 +1,37 @@
+"""Checks that need no desktop: python3 tests/unit.py"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
+from browser import normalize_url  # noqa: E402
+
+CASES = {
+    'localhost': 'http://localhost',
+    'localhost:3000/a?b=1': 'http://localhost:3000/a?b=1',
+    'LOCALHOST:80': 'http://LOCALHOST:80',
+    'app.localhost:5173': 'http://app.localhost:5173',
+    '127.0.0.1:8080': 'http://127.0.0.1:8080',
+    '[::1]:5173/x': 'http://[::1]:5173/x',
+    '192.168.1.5:80': 'http://192.168.1.5:80',
+    '10.0.0.2': 'http://10.0.0.2',
+    '172.20.1.1:9000': 'http://172.20.1.1:9000',
+    '172.32.1.1': 'https://172.32.1.1',
+    'example.com/x': 'https://example.com/x',
+    'example.com:8443': 'https://example.com:8443',
+    'https://x.org': 'https://x.org',
+    'http://localhost:3000': 'http://localhost:3000',
+    'file:///tmp/a.html': 'file:///tmp/a.html',
+    'about:blank': 'about:blank',
+    'data:text/html,hi': 'data:text/html,hi',
+    'moz-extension://abc/page.html': 'moz-extension://abc/page.html',
+    '/tmp/a b.html': 'file:///tmp/a%20b.html',
+}
+
+failed = 0
+for raw, want in CASES.items():
+    got = normalize_url(raw)
+    if got != want:
+        failed += 1
+        print(f'FAIL {raw!r}: {got!r} != {want!r}')
+print(f'{len(CASES) - failed}/{len(CASES)} url cases pass')
+sys.exit(1 if failed else 0)

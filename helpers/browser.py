@@ -878,6 +878,21 @@ class Browser:
         return f'{answer}; back under Marionette at {self.url()}\n' + self.in_view()
 
 
+def normalize_url(raw):
+    """What a person typing into the address bar means: a scheme is kept, a
+    path is a file, a local or private host is plain http (dev servers,
+    routers), anything else https. `host:port` is not a scheme."""
+    raw = raw.strip()
+    if re.match(r'^[a-z][a-z0-9+.-]*:(?!\d+(/|$|[?#]))', raw, re.I):
+        return raw
+    if raw.startswith(('/', '~')):
+        return Path(raw).expanduser().absolute().as_uri()
+    host = re.match(r'^(\[[^\]]*\]|[^/:?#]*)', raw)[1].lower()
+    local = host in ('localhost', '[::1]') or host.endswith('.localhost') or \
+        re.fullmatch(r'(127|10)(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2}|0\.0\.0\.0', host)
+    return ('http://' if local else 'https://') + raw
+
+
 def strip(url):
     return url.split('#')[0]
 
@@ -921,7 +936,7 @@ def controls(b, all_, find, role, limit):
 HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, driven over Marionette)
   start [--profile DIR] [--binary firefox|zen-browser] [--plain] [URL]
   stop | status
-  open URL [--new-tab]                 go there; lists the controls in view
+  open URL [--new-tab]                 go there (localhost:3000, /path, example.com); lists controls
   controls [--all] [--find T] [--role R] [--limit N]
   press N|NAME [--text T] [--enter] [--role R] [--confirmed]
   type TEXT [--clear] [--editor]       into the focused field (--editor: Monaco/Ace/CodeMirror)
@@ -1007,7 +1022,7 @@ def dispatch(b, verb, args):
             h = m.cmd('WebDriver:NewWindow', {'type': 'tab'})
             b.state['handle'] = h['handle'] if isinstance(h, dict) else h
             m.cmd('WebDriver:SwitchToWindow', {'handle': b.state['handle']})
-        url = args[0] if re.match(r'^[a-z]+:', args[0]) else 'https://' + args[0]
+        url = normalize_url(args[0])
         b.top()
         m.cmd('WebDriver:Navigate', {'url': url})
         b.settle(12)
