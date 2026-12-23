@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
-from browser import Usage, normalize_url, parse_fill  # noqa: E402
+from browser import Usage, drag_steps, normalize_url, parse_fill  # noqa: E402
 
 CASES = {
     'localhost': 'http://localhost',
@@ -75,4 +75,12 @@ fill_case(['=v'], Usage)
 fill_case(['Name=a', 'name=b'], Usage)
 fill_case(['a=1', '--json', '-'], Usage)
 print(f'{fills} fill parse cases run')
+
+steps = drag_steps('A', 'B')
+kinds = [s['type'] for s in steps]
+if kinds[:2] != ['pointerMove', 'pointerDown'] or kinds[-1] != 'pointerUp' or steps[-2]['origin'] != 'B' \
+        or kinds.count('pointerDown') != 1:
+    failed += 1
+    print(f'FAIL drag_steps: {kinds}')
+print('drag steps checked')
 sys.exit(1 if failed else 0)

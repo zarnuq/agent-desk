@@ -721,6 +721,42 @@ class Browser:
         return f'{label} has ' + ', '.join(f'{n} ({size} bytes)' for n, size in got) + '\n' + \
             self.changes(before, url_before, lines)
 
+    def pointer(self, steps):
+        """One pointer action sequence (moves relative to elements, down, up,
+        pauses), then release whatever it left pressed."""
+        try:
+            self.m.cmd('WebDriver:PerformActions', {'actions': [
+                {'type': 'pointer', 'id': 'agent-desk', 'parameters': {'pointerType': 'mouse'}, 'actions': steps}]})
+        finally:
+            self.m.cmd('WebDriver:ReleaseActions')
+
+    def hover(self, ref, role=None):
+        item = self.target(ref, role)
+        n = str(item['n'])
+        before, url_before, lines = self.snapshot(), self.url() or '', self.page_lines()
+        eid = self.element(n)
+        self.m.js('arguments[0].scrollIntoView({block: "center"})', {ELEM: eid})
+        self.pointer([{'type': 'pointerMove', 'origin': {ELEM: eid}, 'x': 0, 'y': 0, 'duration': 100},
+                      {'type': 'pause', 'duration': 300}])
+        return f'hovering {n} {item["role"]} {item["name"]!r} (until the next pointer action)\n' + \
+            self.changes(before, url_before, lines)
+
+    def drag(self, src, dst, confirmed=False):
+        a, b = self.target(src), self.target(dst)
+        if not confirmed and DESTRUCTIVE_RE.search(b['name']):
+            raise Refused(f'dropping on {b["role"]} {b["name"]!r} can delete data. Tell the person what would be '
+                          'lost; drag again with --confirmed only after they confirm.')
+        before, url_before, lines = self.snapshot(), self.url() or '', self.page_lines()
+        ea, eb = self.element(a['n']), self.element(b['n'])
+        self.m.js('arguments[0].scrollIntoView({block: "center"})', {ELEM: ea})
+        # Marionette's pointer actions never start an HTML5 drag (draggable=true):
+        # those get the drag events a browser would send, sharing one DataTransfer.
+        how = 'HTML5 drag events' if self.m.js(HTML5_DRAG_JS, {ELEM: ea}, {ELEM: eb}) else 'pointer'
+        if how == 'pointer':
+            self.pointer(drag_steps({ELEM: ea}, {ELEM: eb}))
+        return f'dragged {a["n"]} {a["name"]!r} onto {b["n"]} {b["name"]!r} ({how})\n' + \
+            self.changes(before, url_before, lines)
+
     def fill(self, pairs):
         """Several fields in one call. Every field is resolved and checked
         before anything is typed, so a refusal leaves the form untouched; a
@@ -1032,6 +1068,30 @@ ON_OFF = {'on': True, 'true': True, 'yes': True, 'checked': True, '1': True,
           'off': False, 'false': False, 'no': False, 'unchecked': False, '0': False}
 
 
+HTML5_DRAG_JS = r"""
+const src = arguments[0].closest('[draggable="true"]'), dst = arguments[1];
+if (!src) return false;
+const dt = new DataTransfer();
+const at = (e) => { const r = e.getBoundingClientRect(); return {clientX: r.x + r.width / 2, clientY: r.y + r.height / 2}; };
+const fire = (e, type) => e.dispatchEvent(new DragEvent(type, {bubbles: true, cancelable: true, composed: true,
+                                                               dataTransfer: dt, ...at(e)}));
+fire(src, 'dragstart');
+fire(dst, 'dragenter');
+const accepted = !fire(dst, 'dragover');  // a drop target cancels dragover
+if (accepted) fire(dst, 'drop');
+fire(src, 'dragend');
+return true;
+"""
+
+
+def drag_steps(src, dst):
+    """Press on the source, leave it in small moves (pages start a drag after
+    a few pixels), travel to the target, let go there."""
+    move = lambda origin, x=0, y=0, ms=0: {'type': 'pointerMove', 'origin': origin, 'x': x, 'y': y, 'duration': ms}  # noqa: E731
+    return [move(src), {'type': 'pointerDown', 'button': 0}, move(src, 5, 5, 50), move(src, 12, 12, 50),
+            move(dst, 0, 0, 250), move(dst, 1, 1, 50), {'type': 'pointerUp', 'button': 0}]
+
+
 def parse_fill(args):
     """`NAME=VALUE …` (split at the first =) or `--json FILE|-` holding an
     object, into [(ref, value)] in order."""
@@ -1104,6 +1164,8 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   press N|NAME [--text T] [--enter] [--role R] [--confirmed]
   fill N|NAME=VALUE … | --json FILE|-  several fields, all checked before any is typed; read back
                                        (check boxes: on/off; <select>: option text). Submit with press
+  hover N|NAME [--role R]              menus and tooltips that open on hover
+  drag FROM TO [--confirmed]           pointer drag between two controls (sliders, sortables, drop zones)
   upload N|NAME|--sel CSS PATH… [--confirmed]   files into a file input (no native dialog)
   type TEXT [--clear] [--editor]       into the focused field (--editor: Monaco/Ace/CodeMirror)
   key COMBO… [--confirmed]             Enter Tab Escape ctrl+a shift+Tab …
@@ -1210,6 +1272,16 @@ def dispatch(b, verb, args):
             raise Usage('upload N|NAME PATH… | upload --sel CSS PATH…  [--confirmed]')
         ref, paths = (None, args) if sel is not None else (args[0], args[1:])
         return b.upload(ref, sel, paths, confirmed)
+    if verb == 'hover':
+        role = take(args, '--role', True)
+        if len(args) != 1:
+            raise Usage('hover N|NAME [--role R]')
+        return b.hover(args[0], role)
+    if verb == 'drag':
+        confirmed = take(args, '--confirmed')
+        if len(args) != 2:
+            raise Usage('drag FROM TO [--confirmed]   (control numbers or names)')
+        return b.drag(args[0], args[1], confirmed)
     if verb == 'fill':
         return b.fill(parse_fill(args))
     if verb == 'type':

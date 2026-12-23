@@ -164,6 +164,13 @@ that cost time:
   `~/Downloads/agent-desk`, after resolving symlinks, needs `--confirmed`
   (exit 4): it sends a local file to the page. `fill`/`press --text` refuse a
   file chooser.
+- `browser hover N|NAME` moves the Marionette pointer onto a control and
+  reports what appeared (menus, tooltips); it lasts until the next pointer
+  action. `browser drag FROM TO` presses, moves in small steps and releases
+  (sliders, pointer-event sortables); a `draggable=true` source gets
+  synthesized HTML5 drag events instead, because Marionette's pointer actions
+  never start an HTML5 drag. A drop target named like Delete needs
+  `--confirmed`.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it
