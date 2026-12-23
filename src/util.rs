@@ -1,0 +1,317 @@
+//! Paths, the control-socket client, process identity and small process helpers
+//! shared by the CLI, the supervisor and the pane.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+
+pub type Env = BTreeMap<String, String>;
+
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn env_dir(key: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(fallback))
+}
+
+pub fn runtime() -> PathBuf {
+    if let Some(base) = std::env::var_os("AGENT_DESK_RUNTIME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(base);
+        let base = match base.strip_prefix("~") {
+            Ok(rest) => home().join(rest),
+            Err(_) => base,
+        };
+        return std::path::absolute(&base).unwrap_or(base);
+    }
+    let run = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+    run.join("agent-desk")
+}
+
+/// `~/.local/state/agent-desk`: profiles, the xdg-open shim, pane.log.
+pub fn state_dir() -> PathBuf {
+    env_dir("XDG_STATE_HOME", ".local/state").join("agent-desk")
+}
+
+/// The host's config/cache dirs. Reach runs with private ones (its config),
+/// but apps must read the user's real GTK/dconf/fontconfig/app settings.
+pub fn app_dirs() -> [(&'static str, String); 2] {
+    [
+        ("XDG_CONFIG_HOME", env_dir("XDG_CONFIG_HOME", ".config").display().to_string()),
+        ("XDG_CACHE_HOME", env_dir("XDG_CACHE_HOME", ".cache").display().to_string()),
+    ]
+}
+
+pub fn private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    let info = fs::symlink_metadata(path)?;
+    if !info.is_dir() || info.uid() != unsafe { libc::getuid() } || info.mode() & 0o7777 != 0o700 {
+        bail!("{} must be an owned directory with mode 0700", path.display());
+    }
+    Ok(())
+}
+
+/// Atomic: a temp file beside it (same name, `.tmp` suffix), mode 0600, renamed over.
+pub fn write_json(path: &Path, value: &Value) -> Result<()> {
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, serde_json::to_vec(value)?)?;
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&temp, path)?;
+    Ok(())
+}
+
+pub fn read_json(path: &Path) -> Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// starttime from /proc/PID/stat: disambiguates reused PIDs (comm may hold spaces or ')').
+pub fn process_identity(pid: i64) -> Result<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let rest = stat.rsplit_once(')').map(|(_, r)| r).ok_or_else(|| anyhow!("bad /proc/{pid}/stat"))?;
+    rest.split_whitespace().nth(19).map(str::to_owned).ok_or_else(|| anyhow!("bad /proc/{pid}/stat"))
+}
+
+pub fn receive_line(sock: &mut impl Read, limit: usize) -> Result<Value> {
+    let mut data = Vec::new();
+    let mut block = [0u8; 65536];
+    while !data.contains(&b'\n') {
+        let n = sock.read(&mut block[..(limit + 1 - data.len()).min(65536)])?;
+        if n == 0 {
+            bail!("session closed the connection");
+        }
+        data.extend_from_slice(&block[..n]);
+        if data.len() > limit {
+            bail!("session response exceeds limit");
+        }
+    }
+    let line = data.split(|&b| b == b'\n').next().unwrap_or_default();
+    Ok(serde_json::from_slice(line)?)
+}
+
+/// Did connecting fail because no supervisor is listening (stopped desktop)?
+pub fn not_running(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
+}
+
+/// One request to the supervisor. Errors from the supervisor become this error's text.
+pub fn request_at(root: &Path, command: &str, args: &[String]) -> Result<Value> {
+    let mut sock = UnixStream::connect(root.join("control.sock"))?;
+    sock.set_read_timeout(Some(Duration::from_secs(90)))?; // first `obsidian` bootstraps a profile
+    sock.set_write_timeout(Some(Duration::from_secs(90)))?;
+    let claim = std::env::var("AGENT_DESK_CLAIM").ok().filter(|c| !c.is_empty());
+    // The pane's runner sets this for the user's own run/close/focus: those skip the
+    // agent's claim and pause gates. Advisory, like the history (same uid).
+    let user = std::env::var("AGENT_DESK_AS_USER").is_ok_and(|v| v == "1");
+    let msg = serde_json::json!({"command": command, "args": args, "claim": claim, "user": user});
+    sock.write_all(format!("{msg}\n").as_bytes())?;
+    let result = receive_line(&mut sock, 1024 * 1024)?;
+    if result["ok"].as_bool() != Some(true) {
+        bail!("{}", result["error"].as_str().unwrap_or("session request failed"));
+    }
+    Ok(result)
+}
+
+pub fn request(command: &str, args: &[String]) -> Result<Value> {
+    request_at(&runtime(), command, args)
+}
+
+pub fn strings<S: AsRef<str>>(items: &[S]) -> Vec<String> {
+    items.iter().map(|s| s.as_ref().to_owned()).collect()
+}
+
+/// PATH lookup, like shutil.which.
+pub fn which(name: &str, path: Option<&str>) -> Option<PathBuf> {
+    if name.contains('/') {
+        return Some(PathBuf::from(name)).filter(|p| is_executable(p));
+    }
+    let path = path.map(str::to_owned).or_else(|| std::env::var("PATH").ok())?;
+    path.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join(name)).find(|p| is_executable(p))
+}
+
+pub fn is_executable(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else { return false };
+    let ok = unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0;
+    ok && path.is_file()
+}
+
+/// POSIX shell quoting, like shlex.quote.
+pub fn shell_quote(word: &str) -> String {
+    if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c)) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\"'\"'"))
+    }
+}
+
+/// New session and process group for a child: every owned child is a group leader,
+/// so killpg reaches whatever it forks.
+pub fn new_session(cmd: &mut Command) -> &mut Command {
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Run with captured output and a timeout (the child is killed when it expires).
+pub fn run_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("cannot run {program}"))?;
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let out_t = thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out.read_to_end(&mut v);
+        v
+    });
+    let err_t = thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err.read_to_end(&mut v);
+        v
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{program} timed out after {} s", timeout.as_secs_f64());
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    Ok(Output { status, stdout: out_t.join().unwrap_or_default(), stderr: err_t.join().unwrap_or_default() })
+}
+
+/// run_timeout that fails on a non-zero exit, with the program's stderr.
+pub fn run_checked(cmd: &mut Command, timeout: Duration) -> Result<Output> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let out = run_timeout(cmd, timeout)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("{program} exited {}: {}", out.status.code().unwrap_or(-1), stderr.trim());
+    }
+    Ok(out)
+}
+
+/// (pid, uid) of a Unix socket's peer.
+pub fn peer_cred(fd: RawFd) -> Result<(i32, u32)> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len)
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok((cred.pid, cred.uid))
+}
+
+/// One request on Reach's agent socket (SOCK_SEQPACKET: one datagram each way).
+pub fn reach_request(env: &Env, command: &str) -> Result<Value> {
+    let path = env.get("REACH_AGENT_SOCKET").ok_or_else(|| anyhow!("no Reach agent socket"))?;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+    let timeout = libc::timeval { tv_sec: 5, tv_usec: 0 };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                &timeout as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_bytes();
+    if bytes.len() >= addr.sun_path.len() {
+        bail!("Reach agent socket path is too long");
+    }
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = *src as libc::c_char;
+    }
+    let len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
+    if unsafe { libc::connect(sock.as_raw_fd(), &addr as *const _ as *const libc::sockaddr, len) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if unsafe { libc::send(sock.as_raw_fd(), command.as_ptr() as *const libc::c_void, command.len(), 0) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if msg.msg_flags & libc::MSG_TRUNC != 0 {
+        bail!("Reach response was truncated");
+    }
+    let result: Value = serde_json::from_slice(&buf[..n as usize])?;
+    if result["ok"].as_bool() != Some(true) {
+        bail!("{}", result["error"].as_str().unwrap_or("Reach command failed"));
+    }
+    Ok(result)
+}
+
+pub fn monotonic() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+pub fn epoch() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+pub fn sleep(seconds: f64) {
+    if seconds > 0.0 {
+        thread::sleep(Duration::from_secs_f64(seconds));
+    }
+}
+
+pub fn exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-desk"))
+}
+
+/// Python-style float formatting for values echoed into argv (`0.5`, `2.0`).
+pub fn py_float(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e16 { format!("{v:.1}") } else { format!("{v}") }
+}
+
+pub fn get_str<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
