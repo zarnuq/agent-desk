@@ -171,6 +171,14 @@ that cost time:
   synthesized HTML5 drag events instead, because Marionette's pointer actions
   never start an HTML5 drag. A drop target named like Delete needs
   `--confirmed`.
+- `browser storage` lists the page's origin's cookies, localStorage,
+  sessionStorage and IndexedDB by name (never values: they are often tokens);
+  `storage clear [--cookies --local --session --idb] --confirmed` empties them
+  (all four when none is named) for a clean test run. Clearing ends sign-ins,
+  hence exit 4 without `--confirmed`. A database the page holds open can't be
+  deleted from that page (the delete is blocked and dropped with it): clear it
+  from another page of the same site. Cookies of other domains and service
+  workers are untouched.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it

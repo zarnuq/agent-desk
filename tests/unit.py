@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
-from browser import Usage, drag_steps, normalize_url, parse_fill  # noqa: E402
+from browser import Usage, drag_steps, normalize_url, parse_fill, parse_storage  # noqa: E402
 
 CASES = {
     'localhost': 'http://localhost',
@@ -83,4 +83,18 @@ if kinds[:2] != ['pointerMove', 'pointerDown'] or kinds[-1] != 'pointerUp' or st
     failed += 1
     print(f'FAIL drag_steps: {kinds}')
 print('drag steps checked')
+
+ALL = {'cookies', 'local', 'session', 'idb'}
+for args, want in [([], (None, False)), (['list'], (None, False)), (['clear', '--confirmed'], (ALL, True)),
+                   (['clear', '--local'], ({'local'}, False)), (['clear', '--cookies', '--idb', '--confirmed'],
+                                                                ({'cookies', 'idb'}, True)),
+                   (['clear', '--bogus'], Usage), (['wipe'], Usage)]:
+    try:
+        got = parse_storage(args)
+    except Usage:
+        got = Usage
+    if got != want:
+        failed += 1
+        print(f'FAIL storage {args!r}: {got!r} != {want!r}')
+print('storage parse checked')
 sys.exit(1 if failed else 0)

@@ -757,6 +757,51 @@ class Browser:
         return f'dragged {a["n"]} {a["name"]!r} onto {b["n"]} {b["name"]!r} ({how})\n' + \
             self.changes(before, url_before, lines)
 
+    def storage(self, clear=None, confirmed=False):
+        """The current origin's cookies, localStorage, sessionStorage and
+        IndexedDB: names and counts only (values are often tokens), or cleared.
+        Cookies go by the page's domain, as WebDriver scopes them."""
+        self.m.cmd('WebDriver:SwitchToFrame', {'id': None})  # the page's origin, not a chosen frame's
+        try:
+            return self._storage(clear, confirmed)
+        finally:
+            self.enter_frame()
+
+    def _storage(self, clear, confirmed):
+        url, blocked = self.url(), []
+        if not url or not url.startswith(('http://', 'https://')):
+            raise Stale(f'storage needs an http(s) page, not {url or "a privileged page"}; open the site first')
+        if clear is not None:
+            if not confirmed:
+                raise Refused('clearing ' + ', '.join(sorted(clear)) + f' for {url} ends sign-ins and loses saved '
+                              'state. Tell the person; repeat with --confirmed only after they agree.')
+            if 'cookies' in clear:
+                self.m.cmd('WebDriver:DeleteAllCookies')
+            # Resolve with strings: an IDB event can't be serialized back to us.
+            blocked = self.m.js(r"""const [local, session, idb] = arguments;
+              if (local) localStorage.clear();
+              if (session) sessionStorage.clear();
+              if (!idb || !indexedDB.databases) return [];
+              return indexedDB.databases().then(ds => Promise.all(ds.map(d => new Promise(ok => {
+                const r = indexedDB.deleteDatabase(d.name);
+                r.onsuccess = r.onerror = () => ok(null); r.onblocked = () => ok(d.name); }))))
+                .then(names => names.filter(Boolean));""", 'local' in clear, 'session' in clear, 'idb' in clear)
+        cookies = self.m.cmd('WebDriver:GetCookies')
+        web = self.m.js(r"""return (indexedDB.databases ? indexedDB.databases() : Promise.resolve([])).then(ds =>
+            [Object.keys(localStorage), Object.keys(sessionStorage), ds.map(d => d.name)]);""")
+        def names(xs):
+            return ', '.join(x[:40] for x in xs[:20]) + (f' … {len(xs) - 20} more' if len(xs) > 20 else '')
+        rows = [f'{"cleared " + ", ".join(sorted(clear)) + " for " if clear else ""}{strip(url)}',
+                f'cookies ({len(cookies)}): ' + names([c['name'] + (' [httpOnly]' if c.get('httpOnly') else '')
+                                                       for c in cookies]),
+                f'localStorage ({len(web[0])}): {names(web[0])}',
+                f'sessionStorage ({len(web[1])}): {names(web[1])}',
+                f'IndexedDB ({len(web[2])}): {names(web[2])}']
+        if clear is not None and blocked:
+            rows.append(f'IndexedDB {names(blocked)} NOT deleted: this page holds it open. Open a page of the same '
+                        'site that does not use it (e.g. a 404 path) and run `storage clear --idb` there')
+        return '\n'.join(rows) + '\n(values are not shown; other domains\' cookies and service workers are untouched)'
+
     def fill(self, pairs):
         """Several fields in one call. Every field is resolved and checked
         before anything is typed, so a refusal leaves the form untouched; a
@@ -1084,6 +1129,21 @@ return true;
 """
 
 
+STORAGE_KINDS = {'--cookies': 'cookies', '--local': 'local', '--session': 'session', '--idb': 'idb'}
+
+
+def parse_storage(args):
+    """[] or ['list'] lists; ['clear', kinds…] clears those (none named: all).
+    Returns (kinds to clear or None, confirmed)."""
+    args = list(args)
+    confirmed = take(args, '--confirmed')
+    if args in ([], ['list']):
+        return None, confirmed
+    if args[0] != 'clear' or any(a not in STORAGE_KINDS for a in args[1:]):
+        raise Usage('storage [list] | storage clear [--cookies] [--local] [--session] [--idb] --confirmed')
+    return {STORAGE_KINDS[a] for a in args[1:]} or set(STORAGE_KINDS.values()), confirmed
+
+
 def drag_steps(src, dst):
     """Press on the source, leave it in small moves (pages start a drag after
     a few pixels), travel to the target, let go there."""
@@ -1164,6 +1224,8 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   press N|NAME [--text T] [--enter] [--role R] [--confirmed]
   fill N|NAME=VALUE … | --json FILE|-  several fields, all checked before any is typed; read back
                                        (check boxes: on/off; <select>: option text). Submit with press
+  storage [list] | storage clear [--cookies --local --session --idb] --confirmed
+                                       this origin's stored state, names only; clear for a clean test run
   hover N|NAME [--role R]              menus and tooltips that open on hover
   drag FROM TO [--confirmed]           pointer drag between two controls (sliders, sortables, drop zones)
   upload N|NAME|--sel CSS PATH… [--confirmed]   files into a file input (no native dialog)
@@ -1272,6 +1334,8 @@ def dispatch(b, verb, args):
             raise Usage('upload N|NAME PATH… | upload --sel CSS PATH…  [--confirmed]')
         ref, paths = (None, args) if sel is not None else (args[0], args[1:])
         return b.upload(ref, sel, paths, confirmed)
+    if verb == 'storage':
+        return b.storage(*parse_storage(args))
     if verb == 'hover':
         role = take(args, '--role', True)
         if len(args) != 1:
