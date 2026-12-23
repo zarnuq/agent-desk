@@ -157,6 +157,13 @@ that cost time:
   back and a value a mask rewrote is a `MISMATCH` row and exit 1, with the
   rest still filled. It never submits: `press` the button, which keeps the
   destructive-button guard in one place.
+- `browser upload N|NAME|--sel CSS PATH…` sets files on an `<input type=file>`
+  through `ElementSendKeys` (the native dialog can't be driven), also through
+  a button or label that is the input's own label, and reads `files` back.
+  A path outside `/tmp`, the working directory (unless that is `~` or `/`) and
+  `~/Downloads/agent-desk`, after resolving symlinks, needs `--confirmed`
+  (exit 4): it sends a local file to the page. `fill`/`press --text` refuse a
+  file chooser.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it

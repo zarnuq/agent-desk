@@ -651,6 +651,8 @@ class Browser:
         """Put text in a field (a <select> by option text, a check box or radio
         by on/off) and return (what it holds now, what was meant)."""
         n = str(item['n'])
+        if item['role'] == 'file chooser':
+            raise Usage(f'{n} is a file chooser: use `browser upload {n} PATH`')
         if item['role'] in ('check box', 'radio button'):
             on = ON_OFF.get(text.strip().lower())
             if on is None:
@@ -672,6 +674,52 @@ class Browser:
                 self.m.cmd('WebDriver:ElementSendKeys', {'id': eid, 'text': text})
             want = text
         return self.m.js(READ_VALUE_JS, n), want
+
+    def upload(self, ref, sel, paths, confirmed):
+        """Set files on an <input type=file> without its native dialog (which
+        nothing on the agent desktop can operate). Files outside the scratch
+        places go to a web page only with --confirmed: this reads local files."""
+        files = [Path(p).expanduser().absolute() for p in paths]
+        for f in files:
+            if not f.is_file():
+                raise Usage(f'not a file: {f}')
+        cwd = Path.cwd()
+        roots = [Path('/tmp'), Path(os.environ.get('TMPDIR', '/tmp')), self.runtime, DOWNLOADS] + \
+            ([cwd] if cwd not in (Path.home(), Path('/')) else [])
+        outside = [f for f in files if not any(f.resolve().is_relative_to(r.resolve()) for r in roots)]
+        if outside and not confirmed:
+            raise Refused(f'{outside[0]} is outside /tmp, the working directory and ~/Downloads/agent-desk; '
+                          'uploading sends it to the page. Tell the person which file goes where, and repeat '
+                          'with --confirmed only after they agree.')
+        if sel is not None:
+            found = self.m.js(DEEP + "return deepAll(arguments[0]).find(e => e.type === 'file') || null;", sel)
+            if not found:
+                raise Stale(f'no file input matches {sel!r} in this frame')
+            eid, label = found[ELEM], sel
+        else:
+            item = self.target(ref)
+            if item['role'] != 'file chooser':  # a styled button or label: the input it stands for
+                found = self.m.js(DEEP + r"""const e = byRef(arguments[0]);
+                  const l = e && e.closest('label');  // only what this control is or labels
+                  const f = e && (e.control || e.querySelector('input[type=file]') || (l && l.control));
+                  return f && f.type === 'file' ? f : null;""", str(item['n']))
+                if not found:
+                    raise Stale(f'{item["role"]} {item["name"]!r} is not a file chooser and labels none; '
+                                'try `upload --sel "input[type=file]"`')
+                eid = found[ELEM]
+            else:
+                eid = self.element(item['n'])
+            label = f'{item["n"]} {item["name"]!r}'
+        multiple = self.m.js('return arguments[0].multiple', {ELEM: eid})
+        if len(files) > 1 and not multiple:
+            raise Usage(f'{label} takes one file')
+        before, url_before, lines = self.snapshot(), self.url() or '', self.page_lines()
+        self.m.cmd('WebDriver:ElementSendKeys', {'id': eid, 'text': '\n'.join(map(str, files))})
+        got = self.m.js('return [...arguments[0].files].map(f => [f.name, f.size])', {ELEM: eid})
+        if sorted(n for n, _ in got) != sorted(f.name for f in files):
+            raise RuntimeError(f'{label} holds {[n for n, _ in got]}, not {[f.name for f in files]}')
+        return f'{label} has ' + ', '.join(f'{n} ({size} bytes)' for n, size in got) + '\n' + \
+            self.changes(before, url_before, lines)
 
     def fill(self, pairs):
         """Several fields in one call. Every field is resolved and checked
@@ -1056,6 +1104,7 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   press N|NAME [--text T] [--enter] [--role R] [--confirmed]
   fill N|NAME=VALUE … | --json FILE|-  several fields, all checked before any is typed; read back
                                        (check boxes: on/off; <select>: option text). Submit with press
+  upload N|NAME|--sel CSS PATH… [--confirmed]   files into a file input (no native dialog)
   type TEXT [--clear] [--editor]       into the focused field (--editor: Monaco/Ace/CodeMirror)
   key COMBO… [--confirmed]             Enter Tab Escape ctrl+a shift+Tab …
   read [--limit CHARS]                 the page's text
@@ -1155,6 +1204,12 @@ def dispatch(b, verb, args):
         if len(args) != 1:
             raise Usage('press N|NAME [--text T] [--enter] [--role R] [--confirmed]')
         return b.press(args[0], text, enter, role, confirmed)
+    if verb == 'upload':
+        sel, confirmed = take(args, '--sel', True), take(args, '--confirmed')
+        if (sel is None and len(args) < 2) or (sel is not None and not args):
+            raise Usage('upload N|NAME PATH… | upload --sel CSS PATH…  [--confirmed]')
+        ref, paths = (None, args) if sel is not None else (args[0], args[1:])
+        return b.upload(ref, sel, paths, confirmed)
     if verb == 'fill':
         return b.fill(parse_fill(args))
     if verb == 'type':
