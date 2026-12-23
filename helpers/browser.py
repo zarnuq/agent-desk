@@ -845,11 +845,28 @@ class Browser:
         self.state['viewport'] = want
         return f'viewport {got[0]}x{got[1]} (window floated; `viewport reset` to fill the screen)\n' + self.in_view()
 
-    def shot(self, full, out):
-        data = base64.b64decode(self.m.cmd('WebDriver:TakeScreenshot', {'full': full, 'hash': False}))
+    def shot(self, full, out, control=None, sel=None):
+        params = {'full': full, 'hash': False}
+        if control is not None or sel is not None:  # one element, cropped by Marionette
+            if sel is not None:
+                found = self.m.js(DEEP + 'return deepAll(arguments[0])[0] || null;', sel)
+                if not found:
+                    raise Stale(f'no element matches {sel!r} in this frame')
+                eid = found[ELEM]
+            else:
+                eid = self.element(self.resolve(control)['n'])
+            size = self.m.js('arguments[0].scrollIntoView({block: "center"});'
+                             'const r = arguments[0].getBoundingClientRect(); return [r.width, r.height];', {ELEM: eid})
+            if size[0] < 1 or size[1] < 1:
+                raise Stale(f'{control or sel!r} has no size on screen (hidden?)')
+            params = {'id': eid, 'full': False, 'hash': False, 'scroll': True}
+        data = base64.b64decode(self.m.cmd('WebDriver:TakeScreenshot', params))
         path = Path(out).expanduser().absolute() if out else self.runtime / f'browser-shot-{int(time.time() * 1000)}.png'
         path.write_bytes(data)
         w, h = struct.unpack('>II', data[16:24])
+        if 'id' in params and (w + 1 < size[0] or h + 1 < size[1]):  # Marionette crops to the viewport
+            return f'{path} {w}x{h} (clipped to the viewport: the element is {size[0]:.0f}x{size[1]:.0f}; ' \
+                   'try `viewport` taller or `shot --full`)'
         return f'{path} {w}x{h}'
 
     def signin(self, url, message):
@@ -951,7 +968,7 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   frames | frame N|N/M|top
   dialog accept|dismiss [--text T]
   download N|NAME [--timeout S] [--confirmed]   saves to ~/Downloads/agent-desk
-  shot [--full] [--out PATH]          works while the window is covered
+  shot [--full|--control N|--sel CSS] [--out PATH]   page or one element; works while covered
   signin URL [MESSAGE]                 hand the window to the person to sign in
   js 'return …'                        setup and assertions only: it bypasses every guard
 Exit: 0 done, 1 failed, 2 bad arguments, 3 not found/stale/ambiguous, 4 refused by a guard."""
@@ -1146,7 +1163,11 @@ def dispatch(b, verb, args):
             raise Usage('viewport [WxH|reset]  (CSS px, 100..8000; e.g. 390x844 for a phone)')
         return b.viewport((int(size[1]), int(size[2])))
     if verb == 'shot':
-        return b.shot(take(args, '--full'), take(args, '--out', True))
+        full, out = take(args, '--full'), take(args, '--out', True)
+        control, sel = take(args, '--control', True), take(args, '--sel', True)
+        if args or (control is not None and sel is not None) or (full and (control or sel) is not None):
+            raise Usage('shot [--full | --control N|NAME | --sel CSS] [--out PATH]')
+        return b.shot(full, out, control, sel)
     if verb == 'js':
         if len(args) != 1:
             raise Usage("js 'return …'")

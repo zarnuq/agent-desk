@@ -147,6 +147,9 @@ that cost time:
 - `browser open` reads a URL as an address bar does: a scheme is kept,
   `/path` is a file, `localhost[:port]`, `*.localhost`, loopback and private
   IPv4 hosts get `http://` (dev servers), anything else `https://`.
+- `browser shot --control N|NAME` or `--sel CSS` (shadow roots, current
+  frame) writes a PNG of that one element, scrolled into view. Marionette
+  crops an element to the viewport; the output says so when it did.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it
