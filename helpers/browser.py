@@ -315,7 +315,7 @@ const text = (v) => {
 const push = (kind, msg, src) => {
   try {
     const b = JSON.parse(sessionStorage.getItem(KEY) || '[]');
-    b.push({t: Date.now(), kind, msg: String(msg).slice(0, 500), src: src || ''});
+    b.push({t: Date.now(), kind, msg: String(msg).slice(0, 500), src: src || '', page: location.href.split('#')[0]});
     sessionStorage.setItem(KEY, JSON.stringify(b.slice(-100)));
   } catch (e) {}  // storage off or full: nothing to record into
 };
@@ -915,11 +915,18 @@ class Browser:
                 raise Stale(f"{label}: {got['error']} {value!r}; options: " + ', '.join(got['options']))
 
     def links(self, check, external, limit, timeout):
-        """The page's links, images, styles, scripts and frames; with check,
-        which are dead. Other hosts are only contacted with external."""
+        text, dead = self.link_report(check, external, limit, timeout)
+        if dead:
+            print(text, flush=True)  # before main's error line on stderr
+            raise RuntimeError(f'{len(dead)} dead references')
+        return text
+
+    def link_report(self, check, external, limit, timeout):
+        """The page's links, images, styles, scripts and frames, and with check
+        the dead ones as (status, item). Other hosts only with external."""
         items = self.m.js(LINKS_JS)
         if not items:
-            return 'no links'
+            return 'no links', []
         here = self.url() or ''
         origin = re.match(r'^[a-z]+://[^/]*', here)
         origin = origin[0] if origin and here.startswith('http') else None
@@ -931,7 +938,7 @@ class Browser:
             rows = [f'{i["kind"]:6} {i["url"][:110]}' + (f'  {i["text"]!r}' if i['text'] else '') +
                     (f'  [{i["bad"]}]' if i.get('bad') else '') for i in items[:limit]]
             more = [f'… {len(items) - limit} more (--limit N)'] if len(items) > limit else []
-            return '\n'.join([head] + rows + more)
+            return '\n'.join([head] + rows + more), []
         status = {}
         todo = [i['url'] for i in items if not i.get('bad')][:limit]
         same = [u for u in todo if origin and u.startswith(origin + '/') or u == origin]
@@ -960,10 +967,39 @@ class Browser:
         out += [f'DEAD {str(st):8} {i["kind"]:6} {i["url"][:100]}' + (f'  {i["text"]!r}' if i['text'] else '')
                 for st, i in dead]
         out += [f'refused {st} {i["kind"]:6} {i["url"][:100]}' for st, i in blocked[:10]]
-        if dead:
-            print('\n'.join(out), flush=True)
-            raise RuntimeError(f'{len(dead)} dead references')
-        return '\n'.join(out)
+        return '\n'.join(out), dead
+
+    def report(self, out, check_links=True, force=False):
+        """One folder of QA evidence for the current page: full screenshot,
+        console (kept, not cleared), link check, controls, text and report.md.
+        Fails (exit 1) on page errors or dead references."""
+        out = Path(out).expanduser().absolute()
+        if out.exists() and (not out.is_dir() or any(out.iterdir())) and not force:
+            raise Usage(f'{out} exists and is not an empty directory (--force writes into it)')
+        out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.m.cmd('WebDriver:SwitchToFrame', {'id': None})  # the page, not a chosen frame (kept for later verbs)
+        url, title = self.url() or '', self.m.cmd('WebDriver:GetTitle')
+        shot = self.shot(True, out / 'page.png')
+        entries, fresh = self.console_entries(keep=True)
+        # Only this page's errors decide; the buffer also holds the site's other pages.
+        errors = [e for e in entries if e.get('kind') in ('error', 'rejection', 'load') and e.get('page') == strip(url)]
+        links, dead = self.link_report(True, False, 200, 8) if check_links else ('(not checked: --no-links)', [])
+        files = {'console.txt': format_console(entries, 200) + ('\n(recording started just now: nothing before it '
+                                                               'was seen)' if fresh else ''),
+                 'links.txt': links, 'controls.txt': controls(self, True, None, None, 500),
+                 'page.txt': self.m.js(TEXT_JS)}
+        files['report.md'] = render_report(url, title, shot.split(' ', 1)[1], errors, dead, fresh)
+        for name, text in files.items():
+            path = out / name
+            path.write_text(text + '\n')
+            path.chmod(0o600)  # page text can hold personal data
+        (out / 'page.png').chmod(0o600)
+        verdict = files['report.md'].split('\n')[2]
+        summary = f'{out}: {verdict}\n' + '\n'.join(sorted(files) + ['page.png'])
+        if errors or dead:
+            print(summary, flush=True)
+            raise RuntimeError(verdict)
+        return summary
 
     def hook(self):
         """Start recording page errors in this document; quiet on pages that
@@ -973,10 +1009,19 @@ class Browser:
         except RuntimeError:
             return None
 
-    def console(self, keep, limit):
+    def console_entries(self, keep):
+        """(entries recorded so far, whether recording only started now)."""
         fresh = self.hook()
         entries = self.m.js(f"const b = JSON.parse(sessionStorage.getItem('{CONSOLE_KEY}') || '[]');"
                             + ('' if keep else f"sessionStorage.removeItem('{CONSOLE_KEY}');") + 'return b;') or []
+        return entries, fresh
+
+    def console(self, keep, limit):
+        entries, fresh = self.console_entries(keep)
+        here = strip(self.url() or '')
+        for e in entries:  # the buffer spans the site: name other pages
+            if e.get('page') and e['page'] != here:
+                e['msg'] = f"[{e['page'].split('/', 3)[-1] or '/'}] {e.get('msg', '')}"
         note = ('(recording started just now in this document: earlier errors, including load-time ones, '
                 'were not seen; repeat after the action)') if fresh else \
             '(recording since the first browser command on this page; load-time errors before it are missed)'
@@ -1328,6 +1373,21 @@ def parse_storage(args):
     return {STORAGE_KINDS[a] for a in args[1:]} or set(STORAGE_KINDS.values()), confirmed
 
 
+def render_report(url, title, shot, errors, dead, fresh):
+    """report.md: verdict on line 3, then what failed, then the files."""
+    verdict = 'PASS' if not errors and not dead else \
+        f'FAIL: {len(errors)} page errors, {len(dead)} dead references'
+    lines = [f'# {title or "(untitled)"}', f'<{url}>', verdict, '', '## Page errors']
+    lines += [f"- {e.get('kind')}: {e.get('msg', '')}" + (f" ({e['src']})" if e.get('src') else '')
+              for e in errors] or ['(none)']
+    if fresh:
+        lines.append('(recording started with this report: errors before it were not seen)')
+    lines += ['', '## Dead references'] + ([f'- {st} {i["kind"]} {i["url"]}' + (f' "{i["text"]}"' if i['text'] else '')
+                                            for st, i in dead] or ['(none)'])
+    lines += ['', '## Files', f'- page.png ({shot})', '- console.txt, links.txt, controls.txt, page.txt']
+    return '\n'.join(lines)
+
+
 def format_console(entries, limit=50):
     """Entries in time order, a run of the same message folded into ×N."""
     rows, last = [], None
@@ -1465,6 +1525,8 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   press N|NAME [--text T] [--enter] [--role R] [--confirmed]
   fill N|NAME=VALUE … | --json FILE|- [--confirmed]  several fields, all checked before any is typed; read back
                                        (check boxes: on/off; <select>: option text). Submit with press
+  report DIR [--no-links] [--force]    QA evidence folder: screenshot, console, links, controls, text, report.md
+                                       (exit 1 on page errors or dead references)
   console [--keep] [--limit N]         page errors, rejections, failed loads, console.error/warn since the
                                        last read (recorded from the first browser command on the page)
   links [--check [--external]] [--limit N]   the page's links/images/styles/scripts; --check: dead ones
@@ -1585,6 +1647,11 @@ def dispatch(b, verb, args):
             raise Usage('upload N|NAME PATH… | upload --sel CSS PATH…  [--confirmed]')
         ref, paths = (None, args) if sel is not None else (args[0], args[1:])
         return b.upload(ref, sel, paths, confirmed)
+    if verb == 'report':
+        no_links, force = take(args, '--no-links'), take(args, '--force')
+        if len(args) != 1:
+            raise Usage('report DIR [--no-links] [--force]')
+        return b.report(args[0], not no_links, force)
     if verb == 'console':
         keep = take(args, '--keep')
         try:

@@ -198,6 +198,14 @@ that cost time:
   outlives the Marionette session) that writes to `sessionStorage`, which also
   survives a reload of the same site. It can't see what happened before the
   first verb touched the document, such as load-time errors: reload, then act.
+- `browser report DIR [--no-links]` writes one folder of QA evidence for the
+  current page (0600 files): `page.png` (full page), `console.txt`,
+  `links.txt` (`--check`), `controls.txt`, `page.txt` and `report.md` with a
+  PASS/FAIL verdict on its third line; exit 1 when this page logged errors or
+  has dead references. It keeps the console buffer (`console` still shows it)
+  and refuses a non-empty DIR without `--force`. The console buffer spans the
+  site, so entries carry their page: the verdict counts this page's only, and
+  `console` labels other pages' entries.
 - `browser wait` polls every 0.3 s until all of `--text`, `--gone`, `--control`,
   `--url` and `--sel` (CSS, through shadow roots, in the current frame) hold,
   then lists the controls in view; on timeout (default 10 s, at most 300) it

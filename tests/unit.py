@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
 from browser import (Usage, drag_steps, format_console, normalize_url, parse_fill, parse_storage,  # noqa: E402
-                     upload_files)
+                     render_report, upload_files)
 
 CASES = {
     'localhost': 'http://localhost',
@@ -141,4 +141,13 @@ if got != want or format_console([]) != 'no errors or warnings' or '… 1 earlie
     failed += 1
     print(f'FAIL format_console: {got!r}')
 print('console format checked')
+
+clean = render_report('http://x/', 'T', '10x10', [], [], False).split('\n')
+bad = render_report('http://x/', '', '10x10', [{'kind': 'error', 'msg': 'boom', 'src': 'a.js:1'}],
+                    [(404, {'kind': 'link', 'url': 'http://x/n', 'text': 'N'})], True)
+if clean[2] != 'PASS' or clean.count('(none)') != 2 or not bad.split('\n')[2].startswith('FAIL: 1 page errors, 1 dead') \
+        or '- error: boom (a.js:1)' not in bad or '- 404 link http://x/n "N"' not in bad or 'recording started' not in bad:
+    failed += 1
+    print(f'FAIL render_report: {bad!r}')
+print('report render checked')
 sys.exit(1 if failed else 0)
