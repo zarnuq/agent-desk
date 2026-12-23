@@ -48,6 +48,13 @@ CTRL, META, SHIFT, INSERT, END = KEYS['ctrl'], KEYS['meta'], KEYS['shift'], KEYS
 PRIVATE_USE = re.compile('[\ue000-\uf8ff]')
 
 
+# Firefox's toolbars hold the window at 500 px or wider; phone viewports need less.
+MIN_WIDTH_CSS = """/* agent-desk: lets `browser viewport` go below 500 px (rewritten on start) */
+:root, #navigator-toolbox, #nav-bar, #nav-bar-customization-target, #TabsToolbar, #urlbar-container, #urlbar,
+#search-container { min-width: 0 !important; }
+"""
+
+
 class Usage(Exception):
     code = 2
 
@@ -338,7 +345,12 @@ class Browser:
             'marionette.port': self.port,
             'browser.download.folderList': 2, 'browser.download.dir': str(DOWNLOADS),
             'browser.download.useDownloadDir': True, 'browser.download.always_ask_before_handling_new_types': False,
+            'toolkit.legacyUserProfileCustomizations.stylesheets': True,  # MIN_WIDTH_CSS, for `viewport`
         }
+        css = profile / 'chrome' / 'userChrome.css'
+        if not css.exists() or css.read_text().startswith(MIN_WIDTH_CSS.split('\n')[0]):  # never a person's own
+            css.parent.mkdir(exist_ok=True)
+            css.write_text(MIN_WIDTH_CSS)
         (profile / 'user.js').write_text(''.join(f'user_pref({json.dumps(k)}, {json.dumps(v)});\n' for k, v in prefs.items()))
         args = ['env', 'MOZ_CRASHREPORTER_DISABLE=1', binary, '--no-remote'] + ([] if plain else ['--marionette']) \
             + ['--profile', str(profile), url]
@@ -780,6 +792,59 @@ class Browser:
             time.sleep(.5)
         raise RuntimeError(f'no finished download in {DOWNLOADS} within {timeout:g} s')
 
+    def window(self):
+        """This browser's window on the desktop: its app id, narrowed by the
+        page title when several windows share it."""
+        app = Path(self.info.get('binary') or 'firefox').name.split('-')[0]
+        mine = [w for w in self.request('windows')['windows'] if app in w['appId'].lower() and w['mapped']]
+        if len(mine) > 1:
+            self.top()
+            title = self.m.cmd('WebDriver:GetTitle')
+            mine = [w for w in mine if title and w['title'].startswith(title)] or mine
+        if len(mine) != 1:
+            raise Stale(f'{len(mine)} {app} windows match; close the others or use one browser')
+        return mine[0]
+
+    def viewport(self, size):
+        """Size the page's CSS viewport by floating the window at the size that
+        gives it: the window is the viewport plus Firefox's own chrome, measured
+        from the page and corrected once. Chrome-scope emulation (DPR, touch)
+        would need MOZ_REMOTE_ALLOW_SYSTEM_ACCESS, which lets any local process
+        on the Marionette port run code as the user, so it isn't used."""
+        win = self.window()
+        if size is None:  # the desktop is one 1920x1200 output at scale 1
+            self.request('geometry', [str(win['id']), '0', '0', '1920', '1200'])
+            self.state.pop('viewport', None)
+            time.sleep(.5)
+            return f"viewport reset: window fills the screen (still floating), page " \
+                   f"{'x'.join(map(str, self.m.js('return [innerWidth, innerHeight]')))}"
+        # outerWidth/Height include the client-side shadow, so the chrome is
+        # measured as (window size sent) - (viewport it gave), from reach's own
+        # numbers: the window as listed, then each size this loop sends.
+        want, sent = list(size), [win['width'], win['height']]
+        got = self.m.js('return [innerWidth, innerHeight]')
+        for _ in range(4):
+            if got == want:
+                break
+            ww, wh = (s + w - g for s, w, g in zip(sent, want, got))
+            ww, wh = max(ww, 1), max(wh, 1)
+            if [ww, wh] == sent:  # the window can't get there (minimum size)
+                break
+            self.request('geometry', [str(win['id']), str(max(0, (1920 - ww) // 2)),
+                                      str(max(0, (1200 - wh) // 2)), str(ww), str(wh)])
+            sent, before = [ww, wh], got
+            end = time.monotonic() + 3
+            while time.monotonic() < end and (got := self.m.js('return [innerWidth, innerHeight]')) == before:
+                time.sleep(.1)
+            time.sleep(.2)  # a second configure can follow the first
+            got = self.m.js('return [innerWidth, innerHeight]')
+        if got != want:
+            self.state.pop('viewport', None)
+            raise Stale(f'asked for {want[0]}x{want[1]}, the page got {got[0]}x{got[1]} '
+                        '(Firefox has a minimum window width; the page is centred in the window)')
+        self.state['viewport'] = want
+        return f'viewport {got[0]}x{got[1]} (window floated; `viewport reset` to fill the screen)\n' + self.in_view()
+
     def shot(self, full, out):
         data = base64.b64decode(self.m.cmd('WebDriver:TakeScreenshot', {'full': full, 'hash': False}))
         path = Path(out).expanduser().absolute() if out else self.runtime / f'browser-shot-{int(time.time() * 1000)}.png'
@@ -865,6 +930,7 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   scroll [down|up|top|bottom]
   wait [--text T] [--gone T] [--control NAME] [--url PART] [--sel CSS] [--timeout S]
                                        until all hold (default 10 s); exit 3 on timeout
+  viewport [WxH|reset]                 page size in CSS px (390x844 phone); no WxH: show it
   back | forward | reload
   tabs | tab N | close [N]
   frames | frame N|N/M|top
@@ -1053,6 +1119,17 @@ def dispatch(b, verb, args):
         if args or all(v is None for v in conds.values()) or not 0 < timeout <= 300:
             raise Usage('wait [--text T] [--gone T] [--control NAME] [--url PART] [--sel CSS] [--timeout S≤300]')
         return b.wait(timeout=timeout, **conds)
+    if verb == 'viewport':
+        if args == ['reset']:
+            return b.viewport(None)
+        if not args:
+            v = b.state.get('viewport')
+            got = m.js('return [innerWidth, innerHeight, devicePixelRatio]')
+            return f'page {got[0]}x{got[1]} @{got[2]:g}x' + (f' (set to {v[0]}x{v[1]})' if v else '')
+        size = re.fullmatch(r'(\d{2,5})x(\d{2,5})', args[0]) if len(args) == 1 else None
+        if not size or not (100 <= int(size[1]) <= 8000 and 100 <= int(size[2]) <= 8000):
+            raise Usage('viewport [WxH|reset]  (CSS px, 100..8000; e.g. 390x844 for a phone)')
+        return b.viewport((int(size[1]), int(size[2])))
     if verb == 'shot':
         return b.shot(take(args, '--full'), take(args, '--out', True))
     if verb == 'js':

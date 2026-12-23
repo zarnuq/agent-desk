@@ -151,6 +151,17 @@ that cost time:
   after a `press` or `key` that starts async work instead of `sleep`. A dialog
   opening mid-wait exits 3 naming it.
 
+- `browser viewport WxH` sizes the page in CSS px (390x844 for a phone) by
+  floating the window through reach's `geometry`: the chrome is measured as
+  window size sent minus `innerWidth/Height` and corrected, because
+  `outerWidth` includes the client-side shadow. Firefox's toolbars hold the
+  window at 500 px or wider, so `start` writes a `userChrome.css` dropping
+  those minimums (only when the profile has none of its own).
+  `viewport reset` fills the screen; the window stays floating. No DPR or touch
+  emulation: those need chrome-scope JS, which needs
+  `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS`, and that lets any local process on the
+  Marionette port run code as the user.
+
 `agent-desk ask MESSAGE [--wait]` sends a critical notification with View and
 Take control buttons; with `--wait` it blocks until Resume.
 
