@@ -130,6 +130,17 @@ fn request_update(shared: &Shared, incremental: bool, w: usize, h: usize) {
     shared.send(&msg);
 }
 
+/// The agent desktop is one output; 8K by 8K is far past any real one. Anything
+/// bigger (or empty) is a broken server, and allocating it would abort the pane.
+const MAX_PIXELS: usize = 8192 * 8192;
+
+fn check_size(width: usize, height: usize) -> io::Result<()> {
+    if width == 0 || height == 0 || width * height > MAX_PIXELS {
+        return Err(fail(format!("implausible desktop size {width}x{height}")));
+    }
+    Ok(())
+}
+
 fn session(path: &Path, shared: &Shared, ctx: &egui::Context) -> io::Result<()> {
     let mut s = UnixStream::connect(path)?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -155,6 +166,7 @@ fn session(path: &Path, shared: &Shared, ctx: &egui::Context) -> io::Result<()> 
     let init = read_exact::<24>(&mut s)?;
     let mut width = u16::from_be_bytes([init[0], init[1]]) as usize;
     let mut height = u16::from_be_bytes([init[2], init[3]]) as usize;
+    check_size(width, height)?;
     let name_len = u32::from_be_bytes([init[20], init[21], init[22], init[23]]);
     skip(&mut s, name_len as u64)?;
     // An idle desktop sends nothing for as long as it stays idle.
@@ -177,6 +189,7 @@ fn session(path: &Path, shared: &Shared, ctx: &egui::Context) -> io::Result<()> 
 
     let mut buf = Vec::new();
     loop {
+        let mut resized = false;
         match read_exact::<1>(&mut s)?[0] {
             0 => {
                 read_exact::<1>(&mut s)?;
@@ -197,14 +210,17 @@ fn session(path: &Path, shared: &Shared, ctx: &egui::Context) -> io::Result<()> 
                             blit(shared, &buf, x, y, w, h);
                         }
                         -223 => {
+                            check_size(w, h)?;
                             width = w;
                             height = h;
                             reset(shared, width, height);
+                            resized = true;
                         }
                         other => return Err(fail(format!("unrequested encoding {other}"))),
                     }
                 }
-                request_update(shared, true, width, height);
+                // reset() blanked the frame: ask for all of it, not just what changes next.
+                request_update(shared, !resized, width, height);
                 ctx.request_repaint();
             }
             1 => {
@@ -249,4 +265,71 @@ fn blit(shared: &Shared, data: &[u8], x: usize, y: usize, w: usize, h: usize) {
         Some([a, b, c, d]) => [a.min(x), b.min(y), c.max(x1), d.max(y1)],
         None => [x, y, x1, y1],
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// A server that does the 3.8 handshake with no auth, announces `init` as its
+    /// size, then sends a DesktopSize update of `resize`; returns the client's
+    /// first FramebufferUpdateRequest after that update, if it sent one.
+    fn serve(init: (u16, u16), resize: (u16, u16)) -> (io::Result<()>, Option<[u8; 10]>) {
+        let dir = std::env::temp_dir().join(format!("agent-desk-rfb-test-{}-{}-{}", std::process::id(), init.0, resize.0));
+        let _ = std::fs::remove_file(&dir);
+        let listener = UnixListener::bind(&dir).unwrap();
+        let server = thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(b"RFB 003.008\n").unwrap();
+            let _ = read_exact::<12>(&mut c);
+            c.write_all(&[1, 1]).unwrap();
+            let _ = read_exact::<1>(&mut c);
+            c.write_all(&0u32.to_be_bytes()).unwrap();
+            let _ = read_exact::<1>(&mut c);
+            let mut si = [0u8; 24];
+            si[0..2].copy_from_slice(&init.0.to_be_bytes());
+            si[2..4].copy_from_slice(&init.1.to_be_bytes());
+            if c.write_all(&si).is_err() {
+                return None;
+            }
+            // SetPixelFormat (20), SetEncodings (4 + 2*4), first full request (10)
+            let mut skip_bytes = [0u8; 42];
+            if c.read_exact(&mut skip_bytes).is_err() {
+                return None;
+            }
+            let mut update = vec![0u8, 0, 0, 1, 0, 0, 0, 0];
+            update.extend_from_slice(&resize.0.to_be_bytes());
+            update.extend_from_slice(&resize.1.to_be_bytes());
+            update.extend_from_slice(&(-223i32).to_be_bytes());
+            c.write_all(&update).ok()?;
+            let request = read_exact::<10>(&mut c).ok();
+            drop(c); // ends the client's session with an error
+            request
+        });
+        let shared = Shared::new();
+        let result = session(&dir, &shared, &egui::Context::default());
+        let request = server.join().unwrap();
+        let _ = std::fs::remove_file(&dir);
+        (result, request)
+    }
+
+    #[test]
+    fn resize_asks_for_the_whole_frame() {
+        let (_, request) = serve((640, 480), (800, 600));
+        let r = request.expect("a request after the resize");
+        assert_eq!(r[0..2], [3, 0], "non-incremental");
+        assert_eq!(r[6..10], [3, 32, 2, 88], "800x600");
+    }
+
+    #[test]
+    fn implausible_sizes_end_the_session() {
+        for (init, resize) in [((640, 480), (65535, 65535)), ((640, 480), (0, 600)), ((0, 0), (1, 1))] {
+            let (result, request) = serve(init, resize);
+            let error = result.expect_err("must refuse").to_string();
+            assert!(error.contains("implausible desktop size"), "{init:?} {resize:?}: {error}");
+            assert!(request.is_none());
+        }
+    }
 }
