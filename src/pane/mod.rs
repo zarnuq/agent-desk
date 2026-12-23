@@ -328,10 +328,17 @@ impl App {
         let last = self.activity.iter().rev().find(|a| a.who == "agent");
         match last {
             Some(a) if now_epoch() - a.t < WORKING_FOR => {
-                (format!("{} is working", a.by.clone().unwrap_or_else(|| self.agent_name())), GREEN)
+                let who = clip(&a.by.clone().unwrap_or_else(|| self.agent_name()), 24);
+                (format!("{who} is working \u{b7} {}", clip(&a.text, 60)), GREEN)
             }
-            _ => (format!("{} is idle", self.agent_name()), TEXT),
+            Some(a) => (format!("{} is idle \u{b7} {}: {}", self.agent_name(), ago(now_epoch() - a.t), clip(&a.text, 48)), TEXT),
+            None => (format!("{} is idle", self.agent_name()), TEXT),
         }
+    }
+
+    /// The agent's last action in full, for the headline's hover text.
+    fn last_action(&self) -> Option<String> {
+        self.activity.iter().rev().find(|a| a.who == "agent").map(|a| a.text.clone())
     }
 
     // ---- input forwarding (manual control only) ----
@@ -742,7 +749,10 @@ impl eframe::App for App {
         egui::Panel::top("toolbar").frame(egui::Frame::new().fill(BASE).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (headline, color) = self.headline();
-                ui.label(RichText::new(headline).strong().size(15.0).color(color));
+                let label = ui.label(RichText::new(headline).strong().size(15.0).color(color));
+                if let Some(full) = self.last_action() {
+                    label.on_hover_text(full);
+                }
                 ui.add_space(12.0);
                 let field = ui.add_enabled(
                     self.desk_running,
@@ -953,6 +963,26 @@ pub fn run() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// At most `max` characters, with an ellipsis when cut (on a char boundary).
+fn clip(text: &str, max: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max {
+        return one_line;
+    }
+    one_line.chars().take(max.saturating_sub(1)).collect::<String>() + "\u{2026}"
+}
+
+/// "just now", "45s ago", "3m ago", "2h ago", "4d ago" (a clock that ran back counts as just now).
+fn ago(secs: f64) -> String {
+    match secs.max(0.0) as u64 {
+        s if s < 10 => "just now".into(),
+        s if s < 60 => format!("{s}s ago"),
+        s if s < 3600 => format!("{}m ago", s / 60),
+        s if s < 86400 => format!("{}h ago", s / 3600),
+        s => format!("{}d ago", s / 86400),
+    }
+}
+
 /// Whether the person has control, from what status.json reports and how long
 /// ago they clicked Hand back (if they did): a stale "manual" is ignored for up
 /// to 3 s after Hand back unless the resume failed. Returns the state and
@@ -966,8 +996,20 @@ fn effective_manual(reported: bool, since_hand_back: Option<Duration>, failed: b
 
 #[cfg(test)]
 mod tests {
-    use super::effective_manual;
+    use super::{ago, clip, effective_manual};
     use std::time::Duration;
+
+    #[test]
+    fn headline_text_helpers() {
+        assert_eq!(clip("Typed  \"hi\"\nthere", 60), "Typed \"hi\" there");
+        assert_eq!(clip("\u{e9}".repeat(70).as_str(), 10).chars().count(), 10);
+        assert!(clip(&"x".repeat(70), 10).ends_with('\u{2026}'));
+        assert_eq!(ago(-5.0), "just now");
+        assert_eq!(ago(45.0), "45s ago");
+        assert_eq!(ago(200.0), "3m ago");
+        assert_eq!(ago(7300.0), "2h ago");
+        assert_eq!(ago(200000.0), "2d ago");
+    }
 
     #[test]
     fn hand_back_outlasts_a_stale_status() {
