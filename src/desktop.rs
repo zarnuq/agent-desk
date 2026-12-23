@@ -707,7 +707,12 @@ impl Desktop {
             "scroll" => Some(format!("Scrolled {}", args.join(" "))),
             "drag" if args.len() == 4 => Some(format!("Dragged from {}, {} to {}, {}", args[0], args[1], args[2], args[3])),
             "run" => {
-                let rest = if args.first().map(String::as_str) == Some("--") { &args[1..] } else { args };
+                let mut rest = if args.first().map(String::as_str) == Some("--") { &args[1..] } else { args };
+                // `env VAR=x … prog`: name the program, not the environment.
+                if rest.first().map(String::as_str) == Some("env") {
+                    let skip = 1 + rest[1..].iter().take_while(|a| a.contains('=') || a.starts_with('-')).count();
+                    rest = &rest[skip.min(rest.len())..];
+                }
                 if rest.len() == 3 && rest[0] == "sh" && rest[1] == "-c" {
                     let line: String = rest[2].chars().take(80).collect();
                     return Some(("agent".into(), format!("Opened {}", line.trim()), self.claim_info()["name"].as_str().map(str::to_owned)));
@@ -746,9 +751,12 @@ impl Desktop {
                 Some("Looked at the screen".into())
             }
             "record" => Some(if args.first().map(String::as_str) == Some("start") { "Started recording" } else { "Stopped recording" }.into()),
-            "browser" => Some(match args.first() {
-                Some(verb) => format!("Used the browser ({verb})"),
-                None => "Used the browser".into(),
+            // The helper sends [verb, description]; the description is built from
+            // names only (no typed text or values) and capped here as well.
+            "browser" => Some(match (args.first(), args.get(1)) {
+                (_, Some(text)) if !text.trim().is_empty() => text.chars().filter(|c| !c.is_control()).take(100).collect(),
+                (Some(verb), _) => format!("Used the browser ({verb})"),
+                _ => "Used the browser".into(),
             }),
             "a11y" => Some("Read the accessibility tree".into()),
             "claim" if !args.is_empty() => Some(format!("{} claimed the desktop", args[0])),

@@ -1312,6 +1312,55 @@ KNOWN_SCHEMES = {'http', 'https', 'file', 'about', 'data', 'javascript', 'mailto
                  'moz-extension', 'chrome', 'resource', 'ftp', 'ws', 'wss', 'tel', 'sms'}
 
 
+def page_label(url):
+    """host/path of a URL for the history: no scheme, query or fragment
+    (tokens live there)."""
+    if not url:
+        return ''
+    if url.startswith('file:'):
+        return Path(urllib.parse.unquote(urllib.parse.urlsplit(url).path)).name
+    parts = urllib.parse.urlsplit(url)
+    return (parts.netloc + parts.path.rstrip('/'))[:60]
+
+
+def describe(verb, args, url):
+    """One line for the person watching the history: what the agent did and
+    where, from the command line alone. Never typed text, field values,
+    script source or a query string."""
+    args = list(args)
+    flags = {a for a in args if a.startswith('--')}
+    words = [a for i, a in enumerate(args) if not a.startswith('--') and
+             not (i and args[i - 1] in ('--text', '--role', '--port', '--limit', '--timeout', '--out', '--sel',
+                                        '--control', '--json', '--profile', '--binary', '--find', '--url',
+                                        '--gone'))]
+    on = f' on {page_label(url)}' if page_label(url) else ''
+    first = (words[0][:40] if words else '')
+    text = {
+        'open': lambda: f'Opened {page_label(normalize_url(words[0])) if words else "a page"}',
+        'press': lambda: (f"Filled '{first}'" if '--text' in flags else f"Pressed '{first}'") + on,
+        'fill': lambda: 'Filled ' + ', '.join(f"'{w.split('=', 1)[0][:30]}'" for w in words[:6]) + on,
+        'type': lambda: 'Typed into the page' + on,
+        'key': lambda: 'Pressed ' + ' '.join(w[:20] for w in words[:4]) + on,
+        'upload': lambda: f'Attached {len(words) - (0 if "--sel" in args else 1)} file(s)' + on,
+        'hover': lambda: f"Hovered '{first}'" + on,
+        'drag': lambda: f"Dragged '{first}' onto '{words[1][:40] if len(words) > 1 else ''}'" + on,
+        'wait': lambda: 'Waited for the page' + on,
+        'read': lambda: 'Read the page' + on,
+        'controls': lambda: 'Listed the controls' + on,
+        'shot': lambda: 'Took a page screenshot' + on,
+        'report': lambda: 'Wrote a QA report' + on,
+        'links': lambda: ('Checked links' if '--check' in flags else 'Listed links') + on,
+        'console': lambda: 'Read the page console' + on,
+        'storage': lambda: ('Cleared stored site data' if words[:1] == ['clear'] else 'Listed stored site data') + on,
+        'viewport': lambda: 'Reset the viewport' if first == 'reset' else f'Set the viewport to {first}' if first
+        else 'Read the viewport size',
+        'js': lambda: 'Ran a page script' + on,
+        'start': lambda: 'Started the browser',
+        'stop': lambda: 'Stopped the browser',
+    }.get(verb)
+    return re.sub(r'\s+', ' ', text() if text else f'Used the browser ({verb})')[:100]
+
+
 def normalize_url(raw):
     """What a person typing into the address bar means: a scheme is kept, a
     path is a file, a local, single-label or private host is plain http (dev
@@ -1584,7 +1633,7 @@ def run(argv, runtime, request, ask):
         return 0
     # The supervisor refuses while the person has control (paused) or another
     # agent holds the claim, as it does for every input command.
-    request('browser', [verb])
+    request('browser', [verb, describe(verb, args, b.state.get('url'))])
     if verb == 'start':
         print(b.start(take(args, '--profile', True), take(args, '--binary', True), take(args, '--plain'),
                       args[0] if args else 'about:blank'))

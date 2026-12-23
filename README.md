@@ -226,6 +226,11 @@ that cost time:
   `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS`, and that lets any local process on the
   Marionette port run code as the user.
 
+Each verb's history line comes from the helper, built from the command line
+alone: "Pressed 'Save' on localhost:3000/settings", "Filled 'Name', 'Email'
+on signup.html". Typed text, field values, script source and query strings
+never appear; the supervisor strips control characters and caps it at 100.
+
 `agent-desk ask MESSAGE [--wait]` sends a critical notification with View and
 Take control buttons; with `--wait` it blocks until Resume.
 

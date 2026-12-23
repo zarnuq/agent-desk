@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
 from browser import (Usage, drag_steps, format_console, normalize_url, parse_fill, parse_storage,  # noqa: E402
-                     render_report, upload_files)
+                     describe, render_report, upload_files)
 
 CASES = {
     'localhost': 'http://localhost',
@@ -150,4 +150,19 @@ if clean[2] != 'PASS' or clean.count('(none)') != 2 or not bad.split('\n')[2].st
     failed += 1
     print(f'FAIL render_report: {bad!r}')
 print('report render checked')
+
+for verb, args, url, want in [
+        ('press', ['Name', '--text', 'hunter2'], 'https://x.org/login?next=1', "Filled 'Name' on x.org/login"),
+        ('fill', ['Name=Ada', 'Card=4111'], 'file:///tmp/f.html', "Filled 'Name', 'Card' on f.html"),
+        ('type', ['my secret'], None, 'Typed into the page'),
+        ('open', ['localhost:3000/a?token=abc#x'], None, 'Opened localhost:3000/a'),
+        ('press', ['Save'], None, "Pressed 'Save'"),
+        ('viewport', ['reset'], None, 'Reset the viewport'),
+        ('js', ['return document.cookie'], 'http://h/p', 'Ran a page script on h/p'),
+        ('wait', ['--text', 'Welcome back Ada'], None, 'Waited for the page')]:
+    got = describe(verb, args, url)
+    if got != want:
+        failed += 1
+        print(f'FAIL describe {verb} {args}: {got!r} != {want!r}')
+print('describe checked')
 sys.exit(1 if failed else 0)
