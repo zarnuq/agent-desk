@@ -155,14 +155,19 @@ that cost time:
   `--json FILE|-`) resolves and checks every field before typing any, so a
   secret field or a bad value leaves the form untouched; each field is read
   back and a value a mask rewrote is a `MISMATCH` row and exit 1, with the
-  rest still filled. It never submits: `press` the button, which keeps the
+  rest still filled. Selects without the option, read-only fields and file
+  choosers are refused up front too, as is changing a check box named like
+  Delete or Pay without `--confirmed`. It never submits: `press` the button, which keeps the
   destructive-button guard in one place.
 - `browser upload N|NAME|--sel CSS PATH…` sets files on an `<input type=file>`
   through `ElementSendKeys` (the native dialog can't be driven), also through
   a button or label that is the input's own label, and reads `files` back.
-  A path outside `/tmp`, the working directory (unless that is `~` or `/`) and
-  `~/Downloads/agent-desk`, after resolving symlinks, needs `--confirmed`
-  (exit 4): it sends a local file to the page. `fill`/`press --text` refuse a
+  A path outside `/tmp`, `~/Downloads/agent-desk` and a working directory
+  inside `~` or `/tmp` (not `~` itself), or with a dot component (`.ssh`,
+  `.env`), needs `--confirmed` (exit 4): it sends a local file to the page.
+  Symlinks are resolved and the resolved path is what is sent; `TMPDIR` and
+  the runtime dir don't count; a path with a newline is refused, because
+  Marionette would split it into two files. `fill`/`press --text` refuse a
   file chooser.
 - `browser hover N|NAME` moves the Marionette pointer onto a control and
   reports what appeared (menus, tooltips); it lasts until the next pointer

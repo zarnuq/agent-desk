@@ -147,6 +147,7 @@ pub struct Desktop {
     last_move: Option<Vec<String>>, // pointer target the next click's activity line names
     last_shot_logged: f64,
     last_windows: Value, // the last window list reach gave, reused while a `list` fails
+    list_retry: f64,     // monotonic time before which a failed reach isn't asked again
 }
 
 struct Claim {
@@ -186,6 +187,7 @@ impl Desktop {
             last_move: None,
             last_shot_logged: 0.0,
             last_windows: json!([]),
+            list_retry: 0.0,
         }
     }
 
@@ -468,11 +470,20 @@ impl Desktop {
     pub fn status(&mut self) -> Result<Value> {
         // A `list` that fails (reach busy or mid-reload, 5 s timeout) keeps the last
         // window list and says so; a dead reach is `healthy()`'s and river's to catch.
+        // After a failure, wait 10 s before asking again: each attempt at a hung reach
+        // costs the 5 s socket timeout, and the loop refreshes every second.
         let mut stale = Value::Null;
         if !self.env.is_empty() {
-            match reach_request(&self.env, "list") {
-                Ok(list) => self.last_windows = list["windows"].clone(),
-                Err(e) => stale = Value::from(format!("window list from before: {e}")),
+            if monotonic() < self.list_retry {
+                stale = Value::from("window list from before: reach did not answer");
+            } else {
+                match reach_request(&self.env, "list") {
+                    Ok(list) => self.last_windows = list["windows"].clone(),
+                    Err(e) => {
+                        self.list_retry = monotonic() + 10.0;
+                        stale = Value::from(format!("window list from before: {e}"));
+                    }
+                }
             }
         }
         let windows = self.last_windows.clone();
@@ -1457,11 +1468,19 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
             if let Some(rfb) = desktop.rfb.as_mut() {
                 if (!rfb.keys.is_empty() || rfb.buttons != 0) && monotonic() - rfb.last_input > 5.0 {
                     if let Err(e) = rfb.release() {
-                        // Not worth the session: the next input command reports the broken
-                        // socket. Forget the held state so this doesn't retry every tick.
+                        // Not worth the session. A timeout may leave the keys down on a live
+                        // socket, so keep them held and try again in 5 s; any other error is a
+                        // dead socket, where there is nothing left to release.
                         eprintln!("agent-desk supervisor: releasing held input failed: {e}");
-                        rfb.keys.clear();
-                        rfb.buttons = 0;
+                        let timed_out = e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                            matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                        });
+                        if timed_out {
+                            rfb.last_input = monotonic();
+                        } else {
+                            rfb.keys.clear();
+                            rfb.buttons = 0;
+                        }
                     }
                 }
             }

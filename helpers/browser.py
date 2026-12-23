@@ -35,7 +35,7 @@ SECRET_RE = (r'(^|[^a-z0-9])(pass(word|code|phrase)?|pwd|pin|otp|one ?time|2fa|t
 # A press on one of these needs --confirmed: it can lose data or spend money.
 DESTRUCTIVE_RE = re.compile(r'\b(delete|remove|erase|purge|destroy|wipe|discard|permanently|empty trash|'
                             r'close account|deactivate|unsubscribe|cancel (subscription|plan|order)|'
-                            r'pay|purchase|buy|place order|checkout|confirm order|transfer|send money)\b', re.I)
+                            r'trash|recycle bin|pay|purchase|buy|place order|checkout|confirm order|transfer|send money)\b', re.I)
 KEYS = {'enter': '\ue007', 'return': '\ue006', 'tab': '\ue004', 'escape': '\ue00c', 'esc': '\ue00c',
         'backspace': '\ue003', 'delete': '\ue017', 'insert': '\ue016', 'space': ' ',
         'up': '\ue013', 'down': '\ue015', 'left': '\ue012', 'right': '\ue014',
@@ -253,12 +253,13 @@ return e.value;
 """
 
 CHOOSE_JS = DEEP + r"""
-const e = byRef(arguments[0]); const want = arguments[1].toLowerCase().trim();
+const e = byRef(arguments[0]); const want = arguments[1].toLowerCase().trim(); const dry = arguments[2];
 const opts = [...e.options];
 let hit = opts.filter(o => o.text.trim().toLowerCase() === want);
 if (!hit.length) hit = opts.filter(o => o.text.toLowerCase().includes(want) || o.value.toLowerCase() === want);
 if (hit.length !== 1) return {error: hit.length ? 'several options match' : 'no option matches',
                               options: (hit.length ? hit : opts).map(o => o.text.trim()).slice(0, 20)};
+if (dry) return {chose: hit[0].text.trim()};
 e.value = hit[0].value;
 e.dispatchEvent(new Event('input', {bubbles: true}));
 e.dispatchEvent(new Event('change', {bubbles: true}));
@@ -657,12 +658,15 @@ class Browser:
             on = ON_OFF.get(text.strip().lower())
             if on is None:
                 raise Usage(f'{item["role"]} {n} takes on or off, not {text!r}')
-            if self.m.js(DEEP + 'return !!byRef(arguments[0]).checked', n) != on:
+            state = lambda: self.m.js(DEEP + CHECKED_JS, n)  # noqa: E731
+            if state() != on:
                 self.click(self.element(n))
-            return ('on' if self.m.js(DEEP + 'return !!byRef(arguments[0]).checked', n) else 'off'), \
-                ('on' if on else 'off')
+                end = time.monotonic() + 1  # an app may set aria-checked after the click
+                while state() != on and time.monotonic() < end:
+                    time.sleep(.1)
+            return ('on' if state() else 'off'), ('on' if on else 'off')
         if item['role'] in ('combo box', 'list box') and self.m.js(DEEP + 'return byRef(arguments[0]).tagName', n) == 'SELECT':
-            got = self.m.js(CHOOSE_JS, n, text)
+            got = self.m.js(CHOOSE_JS, n, text, False)
             if 'error' in got:
                 raise Stale(f"{got['error']} {text!r}; options: " + ', '.join(got['options']))
             want = got['chose']
@@ -679,18 +683,11 @@ class Browser:
         """Set files on an <input type=file> without its native dialog (which
         nothing on the agent desktop can operate). Files outside the scratch
         places go to a web page only with --confirmed: this reads local files."""
-        files = [Path(p).expanduser().absolute() for p in paths]
-        for f in files:
-            if not f.is_file():
-                raise Usage(f'not a file: {f}')
-        cwd = Path.cwd()
-        roots = [Path('/tmp'), Path(os.environ.get('TMPDIR', '/tmp')), self.runtime, DOWNLOADS] + \
-            ([cwd] if cwd not in (Path.home(), Path('/')) else [])
-        outside = [f for f in files if not any(f.resolve().is_relative_to(r.resolve()) for r in roots)]
+        files, outside = upload_files(paths, Path.cwd(), Path.home())
         if outside and not confirmed:
-            raise Refused(f'{outside[0]} is outside /tmp, the working directory and ~/Downloads/agent-desk; '
-                          'uploading sends it to the page. Tell the person which file goes where, and repeat '
-                          'with --confirmed only after they agree.')
+            raise Refused(f'{outside[0]} is outside /tmp, the working directory and ~/Downloads/agent-desk, or '
+                          'hidden (a dot path); uploading sends it to the page. Tell the person which file goes '
+                          'where, and repeat with --confirmed only after they agree.')
         if sel is not None:
             found = self.m.js(DEEP + "return deepAll(arguments[0]).find(e => e.type === 'file') || null;", sel)
             if not found:
@@ -728,7 +725,10 @@ class Browser:
             self.m.cmd('WebDriver:PerformActions', {'actions': [
                 {'type': 'pointer', 'id': 'agent-desk', 'parameters': {'pointerType': 'mouse'}, 'actions': steps}]})
         finally:
-            self.m.cmd('WebDriver:ReleaseActions')
+            try:
+                self.m.cmd('WebDriver:ReleaseActions')
+            except RuntimeError:
+                pass  # the action's own error is the one to report
 
     def hover(self, ref, role=None):
         item = self.target(ref, role)
@@ -748,10 +748,14 @@ class Browser:
                           'lost; drag again with --confirmed only after they confirm.')
         before, url_before, lines = self.snapshot(), self.url() or '', self.page_lines()
         ea, eb = self.element(a['n']), self.element(b['n'])
-        self.m.js('arguments[0].scrollIntoView({block: "center"})', {ELEM: ea})
+        # Both ends must be in the viewport for element-relative pointer moves.
+        self.m.js('arguments[0].scrollIntoView({block: "center"}); arguments[1].scrollIntoView({block: "nearest"})',
+                  {ELEM: ea}, {ELEM: eb})
         # Marionette's pointer actions never start an HTML5 drag (draggable=true):
         # those get the drag events a browser would send, sharing one DataTransfer.
-        how = 'HTML5 drag events' if self.m.js(HTML5_DRAG_JS, {ELEM: ea}, {ELEM: eb}) else 'pointer'
+        html5 = self.m.js(HTML5_DRAG_JS, {ELEM: ea}, {ELEM: eb})
+        how = ('pointer' if html5 is None else 'HTML5 drag events' if html5 else
+               'HTML5 drag events; the target did not accept the drop')
         if how == 'pointer':
             self.pointer(drag_steps({ELEM: ea}, {ELEM: eb}))
         return f'dragged {a["n"]} {a["name"]!r} onto {b["n"]} {b["name"]!r} ({how})\n' + \
@@ -802,14 +806,34 @@ class Browser:
                         'site that does not use it (e.g. a 404 path) and run `storage clear --idb` there')
         return '\n'.join(rows) + '\n(values are not shown; other domains\' cookies and service workers are untouched)'
 
-    def fill(self, pairs):
+    def check_value(self, item, value, confirmed):
+        """What set_value would refuse, found without changing the page."""
+        n, label = str(item['n']), f'{item["role"]} {item["n"]} {item["name"]!r}'
+        if item['role'] == 'file chooser':
+            raise Usage(f'{n} is a file chooser: use `browser upload {n} PATH`')
+        if 'read-only' in item['states']:
+            raise Stale(f'{label} is read-only')
+        if item['role'] in ('check box', 'radio button'):
+            if value.strip().lower() not in ON_OFF:
+                raise Usage(f'{label} takes on or off, not {value!r}')
+            if not confirmed and DESTRUCTIVE_RE.search(item['name']) and \
+                    self.m.js(DEEP + CHECKED_JS, n) != ON_OFF[value.strip().lower()]:
+                raise Refused(f'{label} can delete data or spend money when changed. Tell the person; repeat with '
+                              '--confirmed only after they confirm.')
+        if item['role'] in ('combo box', 'list box') and self.m.js(DEEP + 'return byRef(arguments[0]).tagName', n) == 'SELECT':
+            got = self.m.js(CHOOSE_JS, n, value, True)
+            if 'error' in got:
+                raise Stale(f"{label}: {got['error']} {value!r}; options: " + ', '.join(got['options']))
+
+    def fill(self, pairs, confirmed=False):
         """Several fields in one call. Every field is resolved and checked
         before anything is typed, so a refusal leaves the form untouched; a
         field that doesn't take its value is reported and the rest still filled."""
         items = [(self.target(ref, text=value), value) for ref, value in pairs]
-        for item, value in items:
-            if item['role'] in ('check box', 'radio button') and value.strip().lower() not in ON_OFF:
-                raise Usage(f'{item["role"]} {item["n"]} {item["name"]!r} takes on or off, not {value!r}')
+        if len({i['n'] for i, _ in items}) != len(items):
+            raise Usage('two of those names are the same control; name each field once')
+        for item, value in items:  # everything that can refuse, before anything is typed
+            self.check_value(item, value, confirmed)
         before, url_before, lines = self.snapshot(), self.url() or '', self.page_lines()
         rows, bad = [], 0
         for item, value in items:
@@ -827,6 +851,8 @@ class Browser:
     def press(self, ref, text=None, enter=False, role=None, confirmed=False):
         item = self.target(ref, role, text)
         n = str(item['n'])
+        if text is not None:
+            self.check_value(item, text, confirmed)
         if text is None and not confirmed and DESTRUCTIVE_RE.search(item['name']):
             raise Refused(f'{item["role"]} {item["name"]!r} can delete data or spend money. Tell the person what it '
                           'does and what would be lost; press again with --confirmed only after they confirm.')
@@ -1109,13 +1135,14 @@ def normalize_url(raw):
     return ('http://' if local else 'https://') + raw
 
 
+CHECKED_JS = "const e = byRef(arguments[0]); return !!(e && (e.checked || e.getAttribute('aria-checked') === 'true'));"
 ON_OFF = {'on': True, 'true': True, 'yes': True, 'checked': True, '1': True,
           'off': False, 'false': False, 'no': False, 'unchecked': False, '0': False}
 
 
 HTML5_DRAG_JS = r"""
 const src = arguments[0].closest('[draggable="true"]'), dst = arguments[1];
-if (!src) return false;
+if (!src) return null;
 const dt = new DataTransfer();
 const at = (e) => { const r = e.getBoundingClientRect(); return {clientX: r.x + r.width / 2, clientY: r.y + r.height / 2}; };
 const fire = (e, type) => e.dispatchEvent(new DragEvent(type, {bubbles: true, cancelable: true, composed: true,
@@ -1125,7 +1152,7 @@ fire(dst, 'dragenter');
 const accepted = !fire(dst, 'dragover');  // a drop target cancels dragover
 if (accepted) fire(dst, 'drop');
 fire(src, 'dragend');
-return true;
+return accepted;
 """
 
 
@@ -1142,6 +1169,29 @@ def parse_storage(args):
     if args[0] != 'clear' or any(a not in STORAGE_KINDS for a in args[1:]):
         raise Usage('storage [list] | storage clear [--cookies] [--local] [--session] [--idb] --confirmed')
     return {STORAGE_KINDS[a] for a in args[1:]} or set(STORAGE_KINDS.values()), confirmed
+
+
+def upload_files(paths, cwd, home):
+    """The files to send (symlinks resolved: what was checked is what is sent)
+    and those that need --confirmed: outside /tmp, ~/Downloads/agent-desk and
+    a working directory inside home or /tmp (not home itself), or with a dot
+    component (.ssh, .env). Only fixed places count, never ones the caller's
+    environment names (TMPDIR=/ would open everything)."""
+    files = []
+    for p in paths:
+        if re.search(r'[\r\n]', p) or PRIVATE_USE.search(p):  # Marionette splits on newlines
+            raise Usage(f'refusing a path with a newline or key code: {p!r}')
+        f = Path(p).expanduser().absolute().resolve()
+        if not f.is_file():
+            raise Usage(f'not a file: {p}')
+        files.append(f)
+    cwd, home = cwd.resolve(), home.resolve()
+    roots = [Path('/tmp'), DOWNLOADS.resolve()]
+    if cwd != home and (cwd.is_relative_to(home) or cwd.is_relative_to('/tmp')):
+        roots.append(cwd)
+    outside = [f for f in files if any(part.startswith('.') for part in f.parts)
+               or not any(f.is_relative_to(r) for r in roots)]
+    return files, outside
 
 
 def drag_steps(src, dst):
@@ -1165,6 +1215,8 @@ def parse_fill(args):
             raise Usage(f'--json: {error}') from None
         if not isinstance(data, dict):
             raise Usage('--json needs an object of {"field": "value"}')
+        if any(not isinstance(v, (str, int, float, bool)) for v in data.values()):
+            raise Usage('--json values must be strings, numbers or true/false (true/false only for check boxes)')
         pairs = [(str(k), ('on' if v else 'off') if isinstance(v, bool) else str(v)) for k, v in data.items()]
     else:
         if not args or any('=' not in a for a in args):
@@ -1222,7 +1274,7 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   open URL [--new-tab]                 go there (localhost:3000, /path, example.com); lists controls
   controls [--all] [--find T] [--role R] [--limit N]
   press N|NAME [--text T] [--enter] [--role R] [--confirmed]
-  fill N|NAME=VALUE … | --json FILE|-  several fields, all checked before any is typed; read back
+  fill N|NAME=VALUE … | --json FILE|- [--confirmed]  several fields, all checked before any is typed; read back
                                        (check boxes: on/off; <select>: option text). Submit with press
   storage [list] | storage clear [--cookies --local --session --idb] --confirmed
                                        this origin's stored state, names only; clear for a clean test run
@@ -1347,7 +1399,8 @@ def dispatch(b, verb, args):
             raise Usage('drag FROM TO [--confirmed]   (control numbers or names)')
         return b.drag(args[0], args[1], confirmed)
     if verb == 'fill':
-        return b.fill(parse_fill(args))
+        confirmed = take(args, '--confirmed')
+        return b.fill(parse_fill(args), confirmed)
     if verb == 'type':
         editor, clear = take(args, '--editor'), take(args, '--clear')
         if len(args) != 1:

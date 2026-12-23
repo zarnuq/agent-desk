@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
-from browser import Usage, drag_steps, normalize_url, parse_fill, parse_storage  # noqa: E402
+from browser import Usage, drag_steps, normalize_url, parse_fill, parse_storage, upload_files  # noqa: E402
 
 CASES = {
     'localhost': 'http://localhost',
@@ -97,4 +97,38 @@ for args, want in [([], (None, False)), (['list'], (None, False)), (['clear', '-
         failed += 1
         print(f'FAIL storage {args!r}: {got!r} != {want!r}')
 print('storage parse checked')
+
+import os, tempfile  # noqa: E401,E402
+home, repo = Path.home(), Path(__file__).resolve().parent.parent
+with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+    tmp = Path(tmp)
+    (tmp / 'ok.txt').write_text('x')
+    (tmp / '.hidden').mkdir()
+    (tmp / '.hidden' / 'k').write_text('x')
+    (tmp / 'link').symlink_to(repo / 'README.md')
+    def outside(paths, cwd=tmp):
+        return [str(f) for f in upload_files(paths, cwd, home)[1]]
+    checks = {
+        'tmp file allowed': outside([str(tmp / 'ok.txt')]) == [],
+        'dot path needs confirm': outside([str(tmp / '.hidden' / 'k')]) != [],
+        'symlink out of tmp needs confirm and is sent resolved':
+            upload_files([str(tmp / 'link')], tmp, home)[0] == [repo / 'README.md'] and outside([str(tmp / 'link')]) != [],
+        'cwd project file allowed': outside([str(repo / 'README.md')], cwd=repo) == [],
+        'home as cwd opens nothing': outside([str(repo / 'README.md')], cwd=home) != [],
+        'cwd outside home and tmp ignored': outside(['/etc/hostname'] if Path('/etc/hostname').exists() else [], cwd=Path('/etc'))
+            == (['/etc/hostname'] if Path('/etc/hostname').exists() else []),
+    }
+    os.environ['TMPDIR'] = '/'
+    checks['TMPDIR does not widen'] = outside([str(repo / 'README.md')], cwd=home) != []
+    for name, bad in [('newline', str(tmp / 'ok.txt') + '\n/etc/passwd'), ('missing', str(tmp / 'nope'))]:
+        try:
+            upload_files([bad], tmp, home)
+            checks[f'{name} refused'] = False
+        except Usage:
+            checks[f'{name} refused'] = True
+for name, ok in checks.items():
+    if not ok:
+        failed += 1
+        print(f'FAIL upload: {name}')
+print(f'{len(checks)} upload policy cases run')
 sys.exit(1 if failed else 0)
