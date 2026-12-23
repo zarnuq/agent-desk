@@ -146,6 +146,7 @@ pub struct Desktop {
     reach_sha256: String,
     last_move: Option<Vec<String>>, // pointer target the next click's activity line names
     last_shot_logged: f64,
+    last_windows: Value, // the last window list reach gave, reused while a `list` fails
 }
 
 struct Claim {
@@ -184,6 +185,7 @@ impl Desktop {
             reach_sha256: String::new(),
             last_move: None,
             last_shot_logged: 0.0,
+            last_windows: json!([]),
         }
     }
 
@@ -464,7 +466,16 @@ impl Desktop {
     }
 
     pub fn status(&mut self) -> Result<Value> {
-        let windows = if self.env.is_empty() { json!([]) } else { reach_request(&self.env, "list")?["windows"].clone() };
+        // A `list` that fails (reach busy or mid-reload, 5 s timeout) keeps the last
+        // window list and says so; a dead reach is `healthy()`'s and river's to catch.
+        let mut stale = Value::Null;
+        if !self.env.is_empty() {
+            match reach_request(&self.env, "list") {
+                Ok(list) => self.last_windows = list["windows"].clone(),
+                Err(e) => stale = Value::from(format!("window list from before: {e}")),
+            }
+        }
+        let windows = self.last_windows.clone();
         let running = self.healthy();
         let claim = self.claim_info();
         let recorder = self.recorder;
@@ -483,7 +494,7 @@ impl Desktop {
             "width": self.width, "height": self.height, "reach": self.reach.display().to_string(),
             "reach_pid": self.reach_pid, "reach_starttime": self.reach_identity, "reach_sha256": self.reach_sha256,
             "real_config": self.real_config, "claim": claim, "recording": recording,
-            "processes": processes, "viewer": pane_running(&self.root),
+            "processes": processes, "viewer": pane_running(&self.root), "stale": stale,
         }))
     }
 
@@ -1446,7 +1457,13 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
             }
             if let Some(rfb) = desktop.rfb.as_mut() {
                 if (!rfb.keys.is_empty() || rfb.buttons != 0) && monotonic() - rfb.last_input > 5.0 {
-                    rfb.release()?;
+                    if let Err(e) = rfb.release() {
+                        // Not worth the session: the next input command reports the broken
+                        // socket. Forget the held state so this doesn't retry every tick.
+                        eprintln!("agent-desk supervisor: releasing held input failed: {e}");
+                        rfb.keys.clear();
+                        rfb.buttons = 0;
+                    }
                 }
             }
             let Some(mut conn) = accept_within(&listener, 250)? else {

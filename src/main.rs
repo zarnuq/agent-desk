@@ -317,7 +317,8 @@ fn print_status(result: &Value) {
         } else {
             "agent input enabled"
         };
-        println!("running {}x{} \u{b7} {state}", result["width"], result["height"]);
+        let stale = if result["stale"].is_string() { " \u{b7} reach not answering (window list is old)" } else { "" };
+        println!("running {}x{} \u{b7} {state}{stale}", result["width"], result["height"]);
     } else {
         println!("stopped");
     }
