@@ -236,7 +236,7 @@ def part_steps(tmp, reach):
     steps = tmp / 'steps'
     steps.write_text("# type into a terminal\nrun --wait-window kitty -- " + ' '.join(KITTY) + f" sh -c 'cat > {tmp}/typed'\ntype -- \"it's # one, two\"\nkey Return\n")
     desk(*s, 'do', '--file', steps)
-    until('steps from a file are carried out', lambda: (tmp / 'typed').read_text() == "it's # one, two\n")
+    until('steps from a file are carried out', lambda: (tmp / 'typed').exists() and (tmp / 'typed').read_text() == "it's # one, two\n")
     c, said = code(*s, 'do', '--file', '-', stdin='type -- again\nkey Return\n')
     check('and from stdin', c == 0)
     until('in order', lambda: (tmp / 'typed').read_text().endswith('again\n'))

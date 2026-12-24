@@ -125,9 +125,11 @@ shows as "you".
 
 ## Input
 
-- ASCII goes as keysyms over RFB, other text through `wtype`, since WayVNC drops keysyms outside
-  its US keymap. X11 windows get real US-layout keys: Xwayland reads `wtype`'s made-up keycodes in
-  the layout it started with, and they arrive as digits.
+- Text that a US keyboard has goes as real keys over RFB, a millisecond apart (3 ms for X11
+  windows). Any other text goes through `wtype`, since WayVNC drops keysyms outside its US keymap,
+  and on its standard input, since `/proc` shows arguments to every user. X11 windows get no such
+  text: Xwayland reads `wtype`'s made-up keycodes in the layout it started with, and they arrive as
+  digits.
 - `key` sends the shifted keysym for Shift chords (`Shift+q` → `Q`, `Shift+Tab` →
   `ISO_Left_Tab`). WayVNC's `send_key_with_level` otherwise rewrites the modifiers to the keysym's
   own level, so `Super+Shift+q` arrived as a bare `q`.
@@ -258,6 +260,13 @@ The per-device config override (localStorage `<vaultId>-config` = `.obsidian-age
 - Before a launch with no private Obsidian running, the real `.obsidian` is copied without
   `workspace*.json` or sync conflicts, with symlinked plugins as files. `plugin-build.json` records
   the plugin's source, version, vault and hashes.
+- The client talks to the CLI socket itself, once the supervisor has allowed it and said where
+  (`ask_allowed`). In the supervisor a slow plugin held up a pause for 15 s.
+- The CLI is given the vault's id (`vault=ID`; a path is not accepted). By its working directory
+  Obsidian takes the first vault that holds it, which for a vault above the scratch one was the real
+  one, without the override.
+- Only a process the `obsidian` command started is the private one (`Proc::obsidian`). By name, an
+  Obsidian from `run` made the next launch skip the preparation.
 - The CLI socket must belong to a live Obsidian process group this supervisor started. Electron
   rewrites its environment and title memory, so `/proc/PID/environ` can't identify it.
 - Electron registered no AT-SPI app here, even with renderer accessibility on. Assert through the

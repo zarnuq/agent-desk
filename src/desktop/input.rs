@@ -21,14 +21,42 @@ pub(super) fn typed_parts(text: &str) -> Vec<&str> {
     parts
 }
 
-/// --hold/--delay in ms (delay defaults to 15). zq: a long sequence blocks the
+/// Type TEXT with a keyboard made for it. It goes in on standard input: /proc shows arguments to
+/// every user. The unheld Escape release takes wtype's first key code, which Chromium would
+/// otherwise discard a leading space on.
+fn wtype(env: &Env, text: &str) -> Result<()> {
+    let mut cmd = Command::new("wtype");
+    cmd.args(["-p", "Escape", "-d", "2", "-"]).env_clear().envs(env).env("LC_ALL", "C.UTF-8");
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| anyhow!("wtype: {e}"))?;
+    let sent = child.stdin.take().map_or(Ok(()), |mut pipe| pipe.write_all(text.as_bytes()));
+    let until = monotonic() + 20.0;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if monotonic() > until => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("wtype did not finish; part of the text may be there");
+            }
+            None => sleep(0.005),
+        }
+    };
+    let mut why = String::new();
+    let _ = child.stderr.take().map(|mut e| e.read_to_string(&mut why));
+    if !status.success() {
+        bail!("wtype {status}: {}", why.trim());
+    }
+    Ok(sent?)
+}
+
+/// --hold/--delay in ms, DELAY if not said. zq: a long sequence blocks the
 /// single-threaded supervisor (pause/stop wait for it) and the client's 90 s socket
 /// timeout, so one call is capped at 60 s; a cancellable worker thread would lift that.
-pub(super) fn timing(opts: &BTreeMap<String, String>, count: usize) -> Result<(f64, f64)> {
+pub(super) fn timing(opts: &BTreeMap<String, String>, count: usize, delay: f64) -> Result<(f64, f64)> {
     let ms = |name: &str, default: f64| -> Result<f64> {
         opts.get(name).map(|v| v.parse::<f64>().map_err(|_| anyhow!("{name} needs a number"))).transpose().map(|v| v.unwrap_or(default) / 1000.0)
     };
-    let (hold, delay) = (ms("--hold", 0.0)?, ms("--delay", 15.0)?);
+    let (hold, delay) = (ms("--hold", 0.0)?, ms("--delay", delay)?);
     if !((0.0..=2.0).contains(&hold) && (0.0..=2.0).contains(&delay)) {
         bail!("--hold and --delay must be 0..2000 ms");
     }
@@ -61,14 +89,20 @@ impl Desktop {
                 if !rfb.keys.is_empty() || rfb.buttons != 0 {
                     bail!("release held input before typing text");
                 }
-                let x11 = !opts.contains_key("--keycodes") && crate::x11::focused(&display);
-                if x11 && rest[0].chars().any(|c| us_chord(c).is_err()) {
+                let keycodes = opts.contains_key("--keycodes");
+                let x11 = !keycodes && crate::x11::focused(&display);
+                // Real keys are quicker, and unlike wtype's they are the ones on a keyboard.
+                let plain = rest[0].chars().all(|c| us_chord(c).is_ok());
+                if x11 && !plain {
                     bail!("this X11 window takes only characters on a US keyboard from type; use `clip set` and `key Ctrl+v`");
                 }
-                if x11 || opts.contains_key("--keycodes") {
+                if !opts.is_empty() && !keycodes {
+                    bail!("--hold/--delay apply to type --keycodes only");
+                }
+                if x11 || keycodes || plain {
                     let chords: Vec<Vec<u32>> =
                         rest[0].chars().map(|c| us_chord(c).and_then(|ch| chord_symbols(&ch))).collect::<Result<_>>()?; // all checked before any key
-                    let (hold, delay) = timing(&opts, chords.len())?;
+                    let (hold, delay) = timing(&opts, chords.len(), if keycodes { 15.0 } else if x11 { 3.0 } else { 1.0 })?;
                     if x11 {
                         // The first key after another keyboard's loses its Shift there.
                         press(rfb, &chord_symbols("Shift_L")?, hold)?;
@@ -80,17 +114,7 @@ impl Desktop {
                     }
                     return Ok(());
                 }
-                if !opts.is_empty() {
-                    bail!("--hold/--delay apply to type --keycodes only");
-                }
-                // Seed an unheld Escape release so Chromium doesn't discard a leading
-                // space assigned to wtype's first generated keycode.
-                for part in typed_parts(&rest[0]) {
-                    run_checked(
-                        Command::new("wtype").args(["-p", "Escape", "-d", "2", "--", part]).env_clear().envs(&self.env),
-                        Duration::from_secs(20),
-                    )?;
-                }
+                typed_parts(&rest[0]).into_iter().try_for_each(|part| wtype(&self.env, part))?;
             }
             "key" => {
                 let (opts, rest) = leading_options(args, &["--down", "--up"], &["--hold", "--delay", "--repeat"])?;
@@ -114,7 +138,7 @@ impl Desktop {
                         rfb.key(s, false)?;
                     }
                 } else {
-                    let (hold, delay) = timing(&opts, chords.len())?;
+                    let (hold, delay) = timing(&opts, chords.len(), 15.0)?;
                     for (i, symbols) in chords.iter().enumerate() {
                         press(rfb, symbols, hold)?;
                         if i + 1 < chords.len() {

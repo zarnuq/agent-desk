@@ -200,7 +200,7 @@ their own sandbox and are refused in both.
 | `click [BUTTON] --text TEXT [--window ID] [--timeout S]` | Find it by OCR and click it; refuses, with their places, when there are several |
 | `scroll up\|down\|left\|right [COUNT] [--at X Y]` | Scroll where the pointer is, or at X Y |
 | `drag X1 Y1 X2 Y2` | Left-button drag |
-| `type -- TEXT` | Literal multiline/Unicode keyboard input through wtype. An X11 window gets real US-layout keys instead, and refuses other characters: `clip set` and `key Ctrl+v` |
+| `type -- TEXT` | Literal text, lines and Unicode included, up to 4000 characters. An X11 window takes only what a US keyboard has, and Chromium cuts emoji: use `clip set` and `key Ctrl+v` there |
 | `type --keycodes [--hold MS] [--delay MS] -- TEXT` | ASCII as US-layout keys with real Shift, for remote consoles that read keycodes |
 | `key [--repeat N] [--hold MS] [--delay MS] CHORD …` / `key --down KEY` / `key --up KEY` | XKB key names/chords, several per call |
 | `release` | Release held agent keys/buttons |
