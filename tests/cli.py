@@ -8,7 +8,9 @@ Same rules as sessions.py: private sessions only, never a running desktop.
 """
 import json
 import os
+from pathlib import Path
 import re
+import socket
 import subprocess
 import time
 
@@ -40,18 +42,24 @@ def part_usage(tmp, reach):
         (['stop', 'fix-42'], '-s fix-42 stop'), (['stop', '--now'], '--now'), (['status', 'x'], 'takes nothing'), (['release', 'x'], 'takes nothing'),
         (['wndows'], 'windows'), (['screenshot'], 'shot'), (['shot', '--windw', '1'], '--window'), (['shot', 'a', 'b'], 'not "b"'),
         (['click', 'left', 'right'], 'click takes'), (['click', '--double', '--triple'], 'combined'), (['move', '1'], 'X Y'), (['type'], 'TEXT'),
-        (['ask', 'x', '--wait', '--timeout', '-1'], 'seconds'), (['wait-idle', '--timeout', 'nan'], 'seconds'), (['wait', 'forever'], 'wait takes'),
+        (['ask', 'x', '--wait', '--timeout', '-1'], 'seconds'), (['ask', ''], 'some text'), (['mouse', '1', '1'], 'move'), (['open', 'https://x.test'], 'browser open'), (['status', '--session', 'x'], '--session NAME status'), (['wait-idle', '--timeout', 'nan'], 'seconds'), (['wait', 'forever'], 'wait takes'), (['wait', 'idle'], 'wait-idle'), (['click', 'Save'], '--text Save'), (['key', 'ctrl', 'c'], 'ctrl+c'), (['key', 'ctrl-c'], 'ctrl+c'), (['shot', 'x.webp'], '.png'), (['look', 'x'], '.png'),
+        (['shot', '--desktop', 'x'], 'whole number'), (['focus', 'kitty'], 'whole number'), (['compare', 'a', 'b', '--level', '300'], '255'), (['do', 'move', '1', '1', ',', 'click', 'Save'], 'nothing was run'),
         (['shot', '--window', '1', '--region', '0', '0', '1', '1', 'x.png'], 'combined'), (['do'], 'lone comma'), (['do', 'move', '1', '1', ',', 'tpye'], 'type'),
         (['clip', 'set'], 'clip takes'), (['clip', 'get', '--file', 'x'], 'clip takes'), (['record', 'x.mp4'], 'record takes'), (['logs', 'x'], 'PID'),
         (['--as', 'Bad Name', 'click', '1', '1'], '--as takes'), (['-s', 'a,a', 'status'], 'twice'), (['completions', 'fish'], 'zsh'), (['_serve'], 'own'),
         (['history', '-3'], 'number'), (['diff', 'a', 'a'], 'different'), (['run', '--timeout', '3', '--', 'x'], '--wait-window'),
     ):
         c, said = code(*args)
-        if c != (1 if 'twice' in hint else 2) or hint not in said:
+        if c != 2 or hint not in said:
             raise AssertionError(f'{args}: exit {c}, wanted {hint!r}\n{said}')
     print('ok a command typed wrong is refused with a hint, exit 2')
-    check('a stopped desktop says how to start it', all('agent-desk start' in code(*a)[1] for a in (['windows'], ['click', '1', '1'], ['text'])))
+    check('a stopped desktop says how to start it', all('agent-desk start' in code(*a)[1] for a in (['windows'], ['click', '1', '1'], ['text'], ['ocr'], ['find-text', 'x'], ['wait-idle'], ['look'], ['wait', 'text', 'x'])))
+    c, said = code('do', 'move', '1', '1')
+    check('and `do` says so once', c == 1 and said.count('stopped; run') == 1)
     check('and the named one by name', f'-s {A} start' in code('-s', A, 'windows')[1])
+    check('help browser lists its verbs', 'viewport' in desk('help', 'browser'))
+    readme = (Path(__file__).parent.parent / 'README.md').read_text()
+    check('the README has every command', not (missing := [n for n in names if not re.search(rf'^\| [^|]*\b{n}\b', readme, re.M)]) or print(missing))
     check('--version names the build', re.fullmatch(r'agent-desk [\d.]+ \(build [0-9a-f]{12}\)\n', desk('--version')))
     zsh = subprocess.run(['zsh', '-fc', 'autoload -Uz compinit; compinit -D; eval "$(cat)"; whence -w _agent-desk'], input=desk('completions', 'zsh'), capture_output=True, text=True)
     check('zsh accepts the completions', 'function' in zsh.stdout and not zsh.stderr)
@@ -59,6 +67,18 @@ def part_usage(tmp, reach):
     check('doctor names what is missing or passes', (c == 0) == ('MISSING' not in said) and 'river' in said and 'tesseract' in said)
 
 
+# F6 opens a second field, but only after a while, as LibreOffice and VS Code do.
+LATE = '''import gi, sys
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib, Gdk
+w = Gtk.Window(title='late'); box = Gtk.VBox(); first = Gtk.Entry(); w.add(box); box.add(first)
+def save(e): open(sys.argv[1] + ('.first' if e is first else '.second'), 'w').write(e.get_text())
+def second():
+    e = Gtk.Entry(); e.set_size_request(300, 300); e.connect('changed', save); box.add(e); e.show(); e.grab_focus()
+first.connect('changed', save)
+w.connect('key-press-event', lambda _, ev: ev.keyval == Gdk.KEY_F6 and bool(GLib.timeout_add(250, second)))
+w.connect('destroy', Gtk.main_quit); w.show_all(); Gtk.main()
+'''
 KEYS = '''import os, sys, tty
 tty.setraw(0); os.write(1, b'\\x1b[>1u')
 with open(sys.argv[1], 'wb', buffering=0) as f:
@@ -70,9 +90,18 @@ from gi.repository import Gtk, Gdk
 out = open(sys.argv[1], 'w', buffering=1)
 w = Gtk.Window(title='mouse'); e = Gtk.EventBox(); w.add(e); e.add_events(Gdk.EventMask.ALL_EVENTS_MASK)
 kinds = {Gdk.EventType.BUTTON_PRESS: 'press', Gdk.EventType._2BUTTON_PRESS: 'double', Gdk.EventType._3BUTTON_PRESS: 'triple'}
-def on(_, ev): out.write(f"{kinds[ev.type]} {ev.button} {Gtk.accelerator_get_label(0, ev.state & Gtk.accelerator_get_default_mod_mask())}\\n")
+def on(_, ev): open(sys.argv[1] + '.at', 'w').write(f'{round(ev.x)} {round(ev.y)}'); out.write(f"{kinds[ev.type]} {ev.button} {Gtk.accelerator_get_label(0, ev.state & Gtk.accelerator_get_default_mod_mask())}\\n")
 e.connect('button-press-event', on); w.connect('destroy', Gtk.main_quit); w.show_all(); Gtk.main()
 '''
+
+
+def move_as_person(x, y):
+    with socket.socket(socket.AF_UNIX) as c:
+        c.connect(str(BASE / 'sessions' / A / 'view.vnc'))
+        for reads, says in ((12, b'RFB 003.008\n'), (2, b'\x01'), (4, b'\x01'), (24, bytes([5, 0, *x.to_bytes(2, 'big'), *y.to_bytes(2, 'big')]))):
+            c.recv(reads)
+            c.sendall(says)
+        time.sleep(.3)
 
 
 def part_input(tmp, reach):
@@ -89,6 +118,7 @@ def part_input(tmp, reach):
         before = seen.stat().st_size
         desk(*s, 'key', chord)
         until(f'{chord} arrives as such', lambda: seen.read_bytes()[before:].decode() == want + '\n')
+    before = seen.stat().st_size
     for bad, why in (('é', 'use `type`'), ('Ctrl+', 'plus key'), ('Foo', 'unknown key')):
         check(f'key {bad} says what is wrong', why in desk(*s, 'key', bad, ok=False))
     desk(*s, 'close', status(A)['windows'][0]['id'])
@@ -105,8 +135,17 @@ def part_input(tmp, reach):
             until(f'click {" ".join(args)}', lambda: said.read_text().splitlines()[-1:] == [want])
         except AssertionError as e:
             raise AssertionError(f'{e}: got {said.read_text().splitlines()}') from None
+    # Where the agent last was is not where the pointer is, once a person used the view.
+    at = tmp / 'mouse.at'
+    desk(*s, 'click', 700, 300)
+    until('a click says where', at.exists)
+    place = at.read_text()
+    at.unlink()
+    move_as_person(200, 200)
+    desk(*s, 'click', 700, 300, '--force')
+    until('one after a person moved the pointer lands there too', lambda: at.exists() and at.read_text() == place)
     check('no key stays held after --with', raw(A, 'status')['ok'] and 'press 1 ' == (desk(*s, 'click', 410, 310), time.sleep(.1), said.read_text().splitlines()[-1])[2])
-    for args, why in ((['geometry', 1, 0, 0, 5, 5], 'smaller'), (['focus', 99], 'no window 99'), (['close', 'x'], 'WINDOW_ID'), (['desktop', 12], '1 to 9'), (['send', 1, 0], '1 to 9')):
+    for args, why in ((['geometry', 1, 0, 0, 5, 5], 'smaller'), (['focus', 99], 'no window 99'), (['close', 'x'], 'whole number'), (['desktop', 12], '1 to 9'), (['send', 1, 0], '1 to 9')):
         check(f'{args[0]} names the mistake', why in desk(*s, *args, ok=False))
 
 
@@ -203,7 +242,7 @@ def part_history(tmp, reach):
     said = desk(*s, 'history', 50)
     check('it still says what was done', all(x in said for x in ('Typed 7 characters', 'Pressed 6 keys', 'true https://h.test/page', 'Clicked left at 10, 10', 'Filled Password')))
     check('history N is the last N', len(desk(*s, 'history', 2).splitlines()) == 2 and all(json.loads(x)['t'] for x in desk(*s, 'history', '--json').splitlines()))
-    desk(*s, 'key', 'NoSuchKey', ok=False)
+    raw(A, 'key', 'NoSuchKey')
     check('a failure carries its reason', 'failed: ' in desk(*s, 'history', 1))
 
 
@@ -243,6 +282,18 @@ def part_steps(tmp, reach):
     c, said = code(*s, 'do', 'key', 'x', ',', 'key', 'Return', ',', 'shot', '--windw', 1)
     time.sleep(.2)
     check('a typo in the last step runs none', c == 2 and 'step 3' in said and 'nothing was run' in said and 'x' not in (tmp / 'typed').read_text())
+    c, said = code(*s, 'do', 'key', 'Return', ',', 'wait', 'text', 'nowhere at all', '--timeout', '.1', ',', 'key', 'x')
+    check('the first that fails ends it, and says what was left', c == 1 and 'stopped at step 2 of 3' in said and 'not run: key x' in said)
+    check('`wait SECONDS` just waits', code(*s, 'wait', '.1')[0] == 0)
+    (tmp / 'late.py').write_text(LATE)
+    desk(*s, 'run', '--wait-window', 'late', '--', '/usr/bin/python3', tmp / 'late.py', tmp / 'field')
+    desk(*s, 'wait-idle')
+    desk(*s, 'do', 'key', 'F6', ',', 'type', '--', 'hello, you')
+    until('what is typed waits for the field a key opens', lambda: (tmp / 'field.second').exists() and (tmp / 'field.second').read_text() == 'hello, you')
+    check('and none of it went to the old one', not (tmp / 'field.first').exists())
+    began = time.monotonic()
+    desk(*s, 'do', *('key a , ' * 20).split(), 'type', '--', 'x')
+    check('that costs little', time.monotonic() - began < 2)
     check('a missing file is named', 'nope' in desk(*s, 'do', '--file', tmp / 'nope', ok=False))
 
 

@@ -97,10 +97,10 @@ agent-desk -s fix-42 stop; agent-desk -s fix-42 remove   # remove drops its logs
 - **Files are shared:** two sessions editing one file race like any two programs.
 - **Claims:** `-s a,b claim NAME` prints one `AGENT_DESK_CLAIM` that holds both tokens.
 
-`diff A B` compares pixels and window lists (app, title, geometry, desktop). Its
-tolerance is 0: one machine renders both, and a whole extra line of terminal text is
-under 0.1% of the screen. `--mask X Y W H` (repeatable) blanks a clock, `--timeout S`
-waits for the slower side, `--text` also compares OCR text.
+`diff A B` compares pixels and window lists (app, title, geometry, desktop). Its tolerance is 0: one
+machine renders both, and a whole extra line of terminal text is under 0.1% of the screen. `--mask X
+Y W H` (repeatable) blanks a clock, `--timeout S` waits for the slower side, `--text` also compares
+OCR text. The pointer counts, so put it in the same place in both.
 
 **Sessions or desktops?** A session has one keyboard focus, one pointer and one visible
 desktop, so use a session per task, agent or variant. Desktops 1-9 inside a session keep
@@ -143,10 +143,12 @@ and change its colours or corner radius. An open pane follows the file live. Onl
 | `pause` / `resume` / `stop` | Hold the agent's input, give it back, close the desktop and its apps |
 | `view [--control] [--no-open]` | Open the pane; `--control` also pauses the agent and gives you mouse and keyboard |
 | `pane` | The viewer and control window |
+| `sessions [--json]` / `-s NAME remove [--profiles]` / `diff A B` | See [Sessions](#sessions) |
 | `claim NAME [IDLE_S]` / `unclaim` | Exclusive input lease; prints `export AGENT_DESK_CLAIM=…` |
 | `--as NAME COMMAND …` | Act under the claim NAME, taking it when it is free. Nothing to export, so it works when each command runs in a new shell |
 | `history [N] [--json]` | The last N (20) things the agent, you and the system did here |
 | `doctor` | What agent-desk needs from this machine, and what is missing |
+| `help [COMMAND]` / `completions zsh` | The list of commands, or one's options / completions for zsh |
 | `ask MESSAGE [--wait] [--timeout S]` | Send you a critical notification with View and Take control buttons; `--wait` blocks until Resume |
 
 **Claims.** `eval "$(agent-desk claim my-task 120)"` makes input, app and window commands
@@ -196,9 +198,9 @@ a grabbit environment (Chromium, Nemo) set up their own sandbox and are refused 
 
 | Command | Purpose |
 | --- | --- |
-| `do STEP , STEP , …` / `do --file PATH` | Several commands in one call, separated by a lone comma, or one per line in a file (`-` is stdin). Stops at the first that fails, says which did not run, and ends with a `look` |
+| `do STEP , STEP , …` / `do --file PATH` | Several commands in one call, separated by a lone comma, or one per line in a file (`-` is stdin). How all of them are typed is checked before the first one runs. Stops at the first that fails, says which did not run, and ends with a `look`. A `type` after another step waits for the screen to settle, so it lands in the field or dialog that step opened. `'\,'` is a comma that separates nothing |
 | `look [PATH] [--full] [--text] [--scale F] [--timeout S]` | What an action did, in one call: waits until the screen settles (120 ms still), writes only the part that changed since the last look and where it is, and lists the windows. `--text` adds its OCR text. An app that takes longer than 0.4 s to react needs a `wait` first |
-| `wait window TEXT` / `gone TEXT\|ID` / `exit PID` / `text TEXT` / `unclaimed` / `resumed` `[--timeout S] [--exact]` | Return the moment it is so (`exit` prints the code, `text` reads the screen by OCR and prints X Y); on timeout exit 1 and say how things stand |
+| `wait window TEXT` / `gone TEXT\|ID` / `exit PID` / `text TEXT` / `unclaimed` / `resumed` / `SECONDS` `[--timeout S] [--exact]` | Return the moment it is so (`exit` prints the code, `text` reads the screen by OCR and prints X Y); on timeout exit 1 and say how things stand |
 | `wait-window TEXT [--timeout S] [--exact]` | Print the id of a window whose appId or title contains TEXT |
 | `wait-idle [--timeout S] [--quiet S] [--threshold F] [--window ID \| --region X Y W H]` | Until frames stop changing (a caret blink is under the threshold) |
 
@@ -209,7 +211,7 @@ a grabbit environment (Chromium, Nemo) set up their own sandbox and are refused 
 | `move X Y` / `click [left\|middle\|right]` | Absolute pointer and buttons |
 | `click … [--double \| --triple] [--with KEYS]` | Several clicks, or one with `Ctrl` or `Ctrl+Shift` held |
 | `click [BUTTON] X Y [--force]` | Refuses (exit 3) when that spot changed since the last `look`, unless `--force` |
-| `click [BUTTON] --text TEXT [--window ID] [--timeout S]` | Find it by OCR and click it; refuses, with their places, when there are several |
+| `click [BUTTON] --text TEXT [--window ID] [--timeout S]` | Find it by OCR and click it, as whole words if it is there as such (`OK`, not `BOOK`); refuses, with their places, when there are several |
 | `scroll up\|down\|left\|right [COUNT] [--at X Y]` | Scroll where the pointer is, or at X Y |
 | `drag X1 Y1 X2 Y2` | Left-button drag |
 | `type -- TEXT` | Literal text, lines and Unicode included, up to 4000 characters. An X11 window takes only what a US keyboard has, and Chromium cuts emoji: use `clip set` and `key Ctrl+v` there |
@@ -224,10 +226,10 @@ Held keys and buttons are released after five seconds without input.
 
 | Command | Purpose |
 | --- | --- |
-| `shot [--cursor] [--scale F] [--desktop N] [--window ID \| --region X Y W H] PATH` | Screenshot of the screen, one visible window or a region. `--desktop N` shows that desktop for a moment, then comes back |
+| `shot [--cursor] [--scale F] [--desktop N] [--window ID \| --region X Y W H] PATH` | Screenshot of the screen, one visible window or a region. `--desktop N` shows that desktop for a moment, then comes back. The pointer is in it, as this kind of output has no layer for it: `move 0 0` first when it is in the way |
 | `record start PATH` / `record stop` | wf-recorder video of the output |
-| `compare A B [--tolerance F] [--level N] [--diff OUT]` | Pixel diff of two images; exit 1 above the tolerance (0.002 of the pixels); `--diff` paints the changes red |
-| `find-text TEXT [--window ID] [--all] [--timeout S]` | OCR: the screen `X Y` of a phrase |
+| `compare A B [--tolerance F] [--level N] [--mask X Y W H] [--diff OUT]` | Pixel diff of two images, and where they differ; exit 1 above the tolerance (0.002 of the pixels); `--mask` (repeatable) blanks a clock, `--diff` paints the changes red |
+| `find-text TEXT [--window ID] [--all] [--timeout S]` | OCR: the screen `X Y` of a phrase; exit 3 when it isn't there |
 | `ocr [--window ID \| --region X Y W H] [--psm N]` | OCR: print the text, spacing kept |
 
 ### Native apps

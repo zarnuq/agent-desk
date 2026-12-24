@@ -32,7 +32,7 @@ fn windows_of(state: &Value) -> impl Iterator<Item = &Value> {
 
 /// `3 chromium "Neovim - Wikipedia", 4 kitty "nvim"`
 pub fn window_list(state: &Value) -> String {
-    let all: Vec<String> = windows_of(state).map(|w| format!("{} {} {:?}", w["id"], get_str(w, "appId"), get_str(w, "title"))).collect();
+    let all: Vec<String> = windows_of(state).map(|w| format!("{} {} {:?}", w["id"], shown(get_str(w, "appId")), get_str(w, "title"))).collect();
     if all.is_empty() { "no windows".into() } else { all.join(", ") }
 }
 
@@ -81,7 +81,6 @@ pub fn wait_window(text: &str, exact: bool, timeout: f64, pid: Option<i64>, skip
     })
 }
 
-/// The exit code of an app this session started (negative: a signal), None while it runs.
 /// "exited 1 WHEN; app-7.log ends: …"
 fn how_it_ended(pid: i64, code: i64, when: &str) -> String {
     let log = fs::read(runtime().join(format!("app-{pid}.log"))).unwrap_or_default();
@@ -101,19 +100,38 @@ pub fn check_started(pid: i64) -> Result<()> {
     }
 }
 
+/// The exit code of an app this session started (negative: a signal), None while it runs.
 fn exit_code(state: &Value, pid: i64) -> Result<Option<i64>> {
     let mut all = state["processes"].as_array().into_iter().flatten();
     let p = all.find(|p| p["pid"].as_i64() == Some(pid)).ok_or_else(|| anyhow!("{pid} is not a process this session started"))?;
     Ok(p["exit"].as_i64())
 }
 
-/// `wait CONDITION`: exit 0 once it holds, 1 with how things stand when time is up.
-pub fn wait(p: &Parsed) -> Result<i32> {
-    let (exact, timeout) = (p.flag("--exact"), p.seconds("--timeout", 20.0)?);
+pub fn check(p: &Parsed) -> Result<()> {
     let words: Vec<&str> = p.rest.iter().map(String::as_str).collect();
-    if exact && !matches!(words.first(), Some(&("window" | "gone"))) {
+    if p.flag("--exact") && !matches!(words.first(), Some(&("window" | "gone"))) {
         return usage("--exact goes with wait window and wait gone");
     }
+    match words[..] {
+        ["window" | "gone" | "text", text] if !text.trim().is_empty() => Ok(()),
+        ["unclaimed" | "resumed"] => Ok(()),
+        ["exit", pid] if pid.parse::<u32>().is_ok() => Ok(()),
+        ["exit", pid] => usage(format!("wait exit requires PID (the number `run` printed), not {pid:?}")),
+        [n] if seconds(n).is_some() => Ok(()),
+        ["idle"] => usage("for a screen that stops changing: wait-idle"),
+        _ => usage("wait takes window TEXT, gone TEXT|ID, exit PID, text TEXT, unclaimed, resumed or a number of seconds"),
+    }
+}
+
+fn seconds(word: &str) -> Option<f64> {
+    word.parse().ok().filter(|n| (0.0..=3600.0).contains(n))
+}
+
+/// `wait CONDITION`: exit 0 once it holds, 1 with how things stand when time is up.
+pub fn wait(p: &Parsed) -> Result<i32> {
+    check(p)?;
+    let (exact, timeout) = (p.flag("--exact"), p.seconds("--timeout", 20.0)?);
+    let words: Vec<&str> = p.rest.iter().map(String::as_str).collect();
     let late = |what: String| anyhow!("{what} after {timeout} s");
     match words[..] {
         ["window", text] => println!("{}", wait_window(text, exact, timeout, None, &[])?["id"]),
@@ -127,19 +145,21 @@ pub fn wait(p: &Parsed) -> Result<i32> {
                 .map_err(|s| late(format!("still open: {}", window_list(&json!({"windows": windows_of(&s).filter(|w| is(w)).collect::<Vec<_>>()})))))?;
         }
         ["exit", pid] => {
-            let pid: i64 = pid.parse().map_err(|_| anyhow!("wait exit requires PID (the number `run` printed), not {pid:?}"))?;
+            let pid: i64 = pid.parse()?;
             println!("{}", wait_state(timeout, |s| exit_code(s, pid))?.map_err(|_| late(format!("{pid} is still running")))?);
         }
         ["text", text] => {
-            for (x, y) in vision::find_text(text, None, false, timeout)? {
-                println!("{x} {y}");
+            // Not there is this command's "no", so exit 1.
+            for at in vision::find_text(text, None, false, timeout).map_err(|e| anyhow!("{e}"))? {
+                println!("{} {}", at.x, at.y);
             }
         }
+        [n] if seconds(n).is_some() => sleep(seconds(n).unwrap_or_default()),
         ["unclaimed"] => wait_state(timeout, |s| Ok(s["claim"].is_null().then_some(())))?
             .map_err(|s| late(format!("still claimed by {} (lapses in {} s idle)", get_str(&s["claim"], "name"), s["claim"]["expires_in"])))?,
         ["resumed"] => wait_state(timeout, |s| Ok((s["paused"].as_bool() == Some(false)).then_some(())))?
             .map_err(|s| late(format!("still {}", state_word(&s))))?,
-        _ => return usage("wait takes window TEXT, gone TEXT|ID, exit PID, text TEXT, unclaimed or resumed"),
+        _ => unreachable!("checked above"),
     }
     Ok(0)
 }
@@ -174,7 +194,7 @@ pub fn watch(json_out: bool) -> Result<i32> {
         let now: Vec<i64> = done.clone().filter_map(|p| p["pid"].as_i64()).collect();
         if let Some(before) = &exited {
             for p in done.filter(|p| !p["pid"].as_i64().is_some_and(|pid| before.contains(&pid))) {
-                println!("{} ({}) exited {}", p["pid"], get_str(p, "command"), p["exit"]);
+                println!("{} ({}) exited {}", p["pid"], shown(get_str(p, "command")), p["exit"]);
             }
         }
         exited = Some(now);
@@ -242,7 +262,7 @@ pub fn ps(json_out: bool) -> Result<i32> {
             Some(code) if code < 0 => format!("killed by signal {}", -code),
             Some(code) => format!("exited {code}"),
         };
-        println!("{:>8} {:<18} {state}", p["pid"], get_str(p, "command"));
+        println!("{:>8} {:<18} {state}", p["pid"], shown(get_str(p, "command")));
     }
     if apps.is_empty() {
         println!("no apps were started here");

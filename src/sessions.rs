@@ -45,7 +45,7 @@ pub fn take_sessions(argv: &mut Vec<String>) -> Result<Option<(Vec<String>, bool
     for name in spec.split(',') {
         check_name(name)?;
         if names.iter().any(|n| n == name) {
-            bail!("session {name} is named twice");
+            return usage(format!("session {name} is named twice"));
         }
         names.push(name.to_owned());
     }

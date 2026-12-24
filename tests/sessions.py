@@ -104,6 +104,7 @@ def check_look(name, kitty, tmp):
     """`look` against `shot`: the same pixels, only sooner and smaller."""
     s = ('-s', name)
     window = desk(*s, 'run', '--wait-window', 'looked-at', '--', *kitty, '--title', 'looked-at', 'cat').split()
+    desk(*s, 'wait-idle')  # on a busy machine it draws late
     whole, part, shot = tmp / 'whole.png', tmp / 'part.png', tmp / 'shot.png'
     first = desk(*s, 'look', whole)
     check('look shows the screen and the windows', 'settled' in first and 'looked-at' in first and whole.exists())
@@ -888,7 +889,8 @@ def part_environment(tmp, reach):
         desk(*s, 'wait', 'exit', pid)
         check(f'settings saved by an app go to the {"throwaway home" if how else "session"}', f'XDG_CONFIG_HOME={where} XDG_RUNTIME_DIR={root}/session' in desk(*s, 'logs', pid))
 
-    for keys in (['hunter2'], ['h'], ['u'], ['Shift+h', 'Shift+u'], ['KP_1', 'KP_2'], ['Ctrl+s', 'Return']):
+    raw(A, 'key', 'hunter2')
+    for keys in (['h'], ['u'], ['Shift+h', 'Shift+u'], ['KP_1', 'KP_2'], ['Ctrl+s', 'Return']):
         desk(*s, 'key', *keys, ok=None)
     said = desk(*s, 'history', 6)
     check('history names no key that writes', 'hunter2' not in said and 'Shift+' not in said and 'KP_' not in said and said.count('Pressed a key') == 3 and 'Pressed Ctrl+s Return' in said)

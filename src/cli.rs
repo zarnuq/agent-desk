@@ -23,16 +23,43 @@ pub fn usage<T>(text: impl Into<String>) -> Result<T> {
     Err(Usage(text.into()).into())
 }
 
+/// What was asked for isn't there, or is there more than once: exit 3.
+#[derive(Debug)]
+pub struct Missing(pub String);
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Missing {}
+
+pub fn missing<T>(text: impl Into<String>) -> Result<T> {
+    Err(Missing(text.into()).into())
+}
+
+pub fn exit_code(e: &anyhow::Error) -> i32 {
+    if e.is::<Usage>() { 2 } else if e.is::<Missing>() { 3 } else { 1 }
+}
+
 pub struct Opt {
     pub name: &'static str,
     /// Its values' names, separated by spaces; "" for a flag.
     pub values: &'static str,
     pub help: &'static str,
+    /// Smallest and largest number it takes.
+    range: Option<(f64, f64)>,
 }
 
 impl Opt {
     fn count(&self) -> usize {
         self.values.split_whitespace().count()
+    }
+
+    pub const fn within(mut self, least: f64, most: f64) -> Self {
+        self.range = Some((least, most));
+        self
     }
 }
 
@@ -51,7 +78,7 @@ pub struct Command {
 pub const ANY: usize = usize::MAX;
 
 pub const fn o(name: &'static str, values: &'static str, help: &'static str) -> Opt {
-    Opt { name, values, help }
+    Opt { name, values, help, range: None }
 }
 
 pub const fn c(name: &'static str, operands: &'static str, takes: (usize, usize), about: &'static str, options: &'static [Opt]) -> Command {
@@ -73,8 +100,8 @@ const JSON: Opt = o("--json", "", "print JSON");
 const WINDOW: Opt = o("--window", "ID", "only this window");
 const REGION: Opt = o("--region", "X Y W H", "only this part of the screen");
 const EXACT: Opt = o("--exact", "", "TEXT is the whole app id, not part of it or the title");
-const TOLERANCE: Opt = o("--tolerance", "F", "share of pixels that may differ (0..1)");
-const LEVEL: Opt = o("--level", "N", "smallest change of a colour channel that counts (default 24)");
+const TOLERANCE: Opt = o("--tolerance", "F", "share of pixels that may differ (0..1)").within(0.0, 1.0);
+const LEVEL: Opt = o("--level", "N", "a colour channel may change this much (default 24)").within(0.0, 255.0);
 const PLUGIN: Opt = o("--plugin-dir", "P", "a built plugin to install in the private vault config");
 
 pub const GROUPS: &[(&str, &[Command])] = &[
@@ -91,7 +118,7 @@ pub const GROUPS: &[(&str, &[Command])] = &[
     ]),
     ("Lifecycle", &[
         c("start", "", (0, 0), "start the desktop, or report the one running", &[
-            o("--width", "N", "default 1920"), o("--height", "N", "default 1200"),
+            o("--width", "N", "default 1920").within(320.0, 7680.0), o("--height", "N", "default 1200").within(240.0, 4320.0),
             o("--real-config", "", "your Reach config instead of the built-in one"),
             o("--reach", "PATH", "another Reach"), o("--wayvnc", "PATH", "another private WayVNC"),
         ]),
@@ -110,10 +137,10 @@ pub const GROUPS: &[(&str, &[Command])] = &[
     ("Steps", &[
         c("do", "STEP , STEP , ...", (0, ANY), "commands in one call; stops at the first that fails, then looks", &[
             o("--file", "PATH", "read the steps from a file, one per line (- is stdin)"),
-        ]).literal().more("Example: agent-desk do click 300 400 , type -- 'some text' , key Return"),
+        ]).literal().more("Example: agent-desk do click 300 400 , type -- 'some text' , key Return\nA comma that is no separator: '\\,'. Before a `type` that follows another step, the screen settles first."),
         c("look", "[PATH]", (0, 1), "what changed since the last look, once the screen settles", &[
             o("--full", "", "the whole screen"), o("--text", "", "also read the text in it"),
-            o("--scale", "F", "0.05..1"), o("--timeout", "S", "longest wait for it to settle (default 3)"),
+            o("--scale", "F", "0.05..1").within(0.05, 1.0), o("--timeout", "S", "longest wait for it to settle (default 3)"),
         ]),
         c("ask", "MESSAGE", (1, 1), "notify the user, with buttons that open the desktop", &[
             o("--wait", "", "block until they are done"), o("--timeout", "S", "longest wait (default 1800)"),
@@ -128,7 +155,7 @@ pub const GROUPS: &[(&str, &[Command])] = &[
         ]).literal(),
         c("ps", "", (0, 0), "the apps started here, running and exited", &[JSON]),
         c("logs", "[PID]", (0, 1), "what an app printed (the newest without PID)", &[
-            o("--tail", "N", "lines (default 40)"), o("--follow", "", "keep printing until it exits"),
+            o("--tail", "N", "lines (default 40)").within(1.0, 1e9), o("--follow", "", "keep printing until it exits"),
         ]),
         c("kill", "PID", (1, 1), "end an app and its children", &[]),
         c("changes", "PID", (1, 1), "what a --throwaway app wrote", &[]),
@@ -139,9 +166,9 @@ pub const GROUPS: &[(&str, &[Command])] = &[
         c("geometry", "ID X Y W H", (5, 5), "float a window at this place and size", &[]),
         c("desktop", "N", (1, 1), "show desktop N", &[]),
         c("send", "ID N", (2, 2), "move a window to desktop N", &[]),
-        c("wait", "CONDITION", (1, ANY), "wait for something, exit 1 if it doesn't happen", &[
+        c("wait", "CONDITION|SECONDS", (1, ANY), "wait for something, exit 1 if it doesn't happen", &[
             o("--timeout", "S", "longest wait (default 20)"), EXACT,
-        ]).more("Conditions:\n  window TEXT    a window whose app id or title contains TEXT; prints its id\n  gone TEXT|ID   no such window is left\n  exit PID       an app ends; prints its exit code\n  text TEXT      TEXT can be read on the screen; prints X Y\n  unclaimed      no agent holds the desktop\n  resumed        the desktop isn't paused"),
+        ]).more("Conditions:\n  window TEXT    a window whose app id or title contains TEXT; prints its id\n  gone TEXT|ID   no such window is left\n  exit PID       an app ends; prints its exit code\n  text TEXT      TEXT can be read on the screen; prints X Y\n  SECONDS        nothing: just wait\n  unclaimed      no agent holds the desktop\n  resumed        the desktop isn't paused"),
         c("wait-window", "TEXT", (1, 1), "same as `wait window TEXT`", &[o("--timeout", "S", "default 20"), EXACT]),
         c("text", "[PID]", (0, 1), "a kitty's text, exactly", &[
             o("--all", "", "with the scrollback"), o("--wait", "TEXT", "wait until it contains TEXT"),
@@ -177,24 +204,24 @@ pub const GROUPS: &[(&str, &[Command])] = &[
             o("--keycodes", "", "US-layout keys, for remote consoles and VMs"), o("--hold", "MS", "with --keycodes"), o("--delay", "MS", "with --keycodes"),
         ]).literal(),
         c("key", "CHORD...", (1, ANY), "press keys: Return, Ctrl+Shift+p, Ctrl++, F5", &[
-            o("--repeat", "N", "1..100 times"), o("--hold", "MS", "keep each down"), o("--delay", "MS", "between keys (default 15)"),
+            o("--repeat", "N", "1..100 times").within(1.0, 100.0), o("--hold", "MS", "keep each down"), o("--delay", "MS", "between keys (default 15)"),
             o("--down", "", "press and don't let go (released after 5 s)"), o("--up", "", "let go"),
         ]).literal(),
         c("release", "", (0, 0), "let go of every key and button", &[]),
     ]),
     ("Screen", &[
         c("shot", "[PATH]", (0, 1), "screenshot (.png, .jpg or .ppm); prints the path", &[
-            WINDOW, REGION, o("--desktop", "N", "of another desktop, without staying there"), o("--scale", "F", "0.05..4"), o("--cursor", "", "with the pointer"),
+            WINDOW, REGION, o("--desktop", "N", "of another desktop, without staying there"), o("--scale", "F", "0.05..4").within(0.05, 4.0), o("--cursor", "", "changes nothing: the pointer is always in it"),
         ]),
-        c("ocr", "", (0, 0), "read the text on screen", &[WINDOW, REGION, o("--psm", "N", "tesseract's page mode (default 6)")]),
+        c("ocr", "", (0, 0), "read the text on screen", &[WINDOW, REGION, o("--psm", "N", "tesseract's page mode (default 6)").within(3.0, 13.0)]),
         c("find-text", "TEXT", (1, 1), "X Y of TEXT on screen", &[
             WINDOW, o("--all", "", "every place"), o("--timeout", "S", "keep looking this long"),
         ]),
         c("wait-idle", "", (0, 0), "until the screen stops changing", &[
-            o("--timeout", "S", "default 15"), o("--quiet", "S", "still for this long (default 0.5)"), o("--threshold", "F", "share of pixels that may change"), WINDOW, REGION,
+            o("--timeout", "S", "default 15"), o("--quiet", "S", "still for this long (default 0.5)"), o("--threshold", "F", "share of pixels that may change").within(0.0, 1.0), WINDOW, REGION,
         ]),
         c("compare", "A B", (2, 2), "do two images show the same? exit 1 if not", &[
-            TOLERANCE, LEVEL, o("--diff", "OUT", "write an image with the changes in red"),
+            TOLERANCE, LEVEL, o("--diff", "OUT", "write an image with the changes in red"), o("--mask", "X Y W H", "ignore this part (repeatable)"),
         ]),
         c("record", "start PATH | stop", (1, 2), "record a video", &[]),
     ]),
@@ -317,7 +344,12 @@ const OTHER_NAMES: &[(&str, &str)] = &[
     ("rightclick", "click right"), ("right-click", "click right"), ("copy", "clip set"), ("paste", "clip get"), ("clipboard", "clip"),
     ("write", "type"), ("keys", "key"), ("hotkey", "key"), ("sleep", "wait"), ("log", "logs"), ("processes", "ps"), ("apps", "ps"),
     ("activity", "history"), ("check", "doctor"), ("batch", "do"), ("steps", "do"), ("read", "ocr"), ("video", "record"), ("restart", "stop` and `start"),
-    ("rm", "remove"), ("delete", "remove"), ("session", "sessions"), ("firefox", "browser start"), ("chromium", "browser start --binary chromium"), ("goto", "browser open"),
+    ("mouse", "move"), ("mousemove", "move"), ("hover", "move"), ("swipe", "drag"), ("state", "status"), ("info", "status"), ("resize", "geometry"),
+    ("move-window", "geometry"), ("maximize", "geometry"), ("fullscreen", "key Super+Shift+f"), ("list-windows", "windows"), ("tree", "controls"),
+    ("elements", "controls"), ("ui", "controls"), ("inspect", "controls"), ("dump", "controls"), ("snapshot", "look"), ("observe", "look"), ("see", "look"),
+    ("describe", "look"), ("image", "shot"), ("find", "find-text"), ("read-text", "ocr"), ("get-text", "ocr"), ("keypress", "key"), ("press-key", "key"),
+    ("send-keys", "key"), ("enter", "key Return"), ("input", "type"), ("wait-for", "wait"), ("wait-text", "wait text"), ("new", "start"), ("create", "start"),
+    ("notify", "ask"), ("rm", "remove"), ("delete", "remove"), ("session", "sessions"), ("firefox", "browser start"), ("chromium", "browser start --binary chromium"), ("goto", "browser open"),
 ];
 
 /// "; did you mean `shot`?", or nothing when nothing comes close.
@@ -349,8 +381,13 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-pub fn unknown_command<T>(name: &str) -> Result<T> {
-    let hint = suggestion(name, commands().map(|c| c.name)).map(|s| format!("; did you mean `{s}`?")).unwrap_or_default();
+pub fn unknown_command<T>(name: &str, args: &[String]) -> Result<T> {
+    let browser = |a: &String| a.contains("://") || a.starts_with("www.") || matches!(a.as_str(), "firefox" | "chromium" | "browser");
+    let hint = match args.first() {
+        Some(a) if matches!(name, "open" | "launch" | "goto" | "start-app") && browser(a) => Some("browser start [URL]` or `browser open URL".to_owned()),
+        _ => suggestion(name, commands().map(|c| c.name)),
+    };
+    let hint = hint.map(|s| format!("; did you mean `{s}`?")).unwrap_or_default();
     usage(format!("unknown command {name:?}{hint} (`agent-desk --help` lists them)"))
 }
 
@@ -421,6 +458,24 @@ fn number(v: &str) -> Option<f64> {
     v.parse().ok().filter(|n: &f64| n.abs() < 1e9) // `inf` would panic as a duration
 }
 
+/// Why VALUE can't be what the table calls WHAT, None if it can.
+fn misfit(what: &str, value: &str, range: Option<(f64, f64)>) -> Option<String> {
+    let inside = |n: f64| range.is_none_or(|(least, most)| (least..=most).contains(&n));
+    let span = range.map(|(a, b)| if b < 1e9 { format!(" from {a} to {b}") } else { format!(" from {a} up") }).unwrap_or_default();
+    let whole = |least: i64| value.parse::<i64>().is_ok_and(|n| n >= least && inside(n as f64));
+    let (fits, wanted) = match what {
+        "N" | "ID" | "PID" | "MS" => (whole(0), format!("a whole number{span}")),
+        "W" | "H" => (whole(1), format!("a whole number{span}")),
+        "X" | "Y" | "X1" | "Y1" | "X2" | "Y2" => (whole(i64::MIN), "a whole number".into()),
+        "F" => (number(value).is_some_and(inside), format!("a number{span}")),
+        "S" | "IDLE_S" => (number(value).is_some_and(|n| (0.0..=1e7).contains(&n)), "a number of seconds".into()),
+        "TEXT" | "NAME" | "NAME|N" | "PATH" | "OUT" | "P" | "KEYS" | "MIME" | "MESSAGE" | "CHORD" | "A" | "B" => (!value.trim().is_empty(), "some text".into()),
+        _ if what.contains('|') && what.bytes().all(|b| b.is_ascii_lowercase() || b == b'|') => (what.split('|').any(|w| w == value), what.replace('|', ", ")),
+        _ => return None,
+    };
+    (!fits).then_some(wanted)
+}
+
 impl Command {
     /// Is this a request for the command's help? In a literal command only before its
     /// operands: `type -- --help` types it.
@@ -459,11 +514,19 @@ impl Command {
                     return usage(format!("{name} needs {}", opt.values));
                 }
                 values.extend_from_slice(&args[i + 1..i + 1 + more]);
+                let bad = opt.values.split_whitespace().zip(&values).find_map(|(what, v)| Some((what, v, misfit(what, v, opt.range)?)));
+                if let Some((what, v, wanted)) = bad {
+                    let which = if n > 1 { format!("{}, {what} being", opt.values) } else { String::new() };
+                    return usage(format!("{name} needs {which}{}{wanted}, not {v:?}", if n > 1 { " " } else { "" }));
+                }
                 p.opts.entry(opt.name).or_default().push(values);
                 i += 1 + more;
                 continue;
             }
             if a.starts_with("--") {
+                if let Some(hint) = self.goes_first(name) {
+                    return usage(format!("{} has no option {name}; {hint}", self.name));
+                }
                 let hint = suggestion(name, self.options.iter().map(|o| o.name)).filter(|s| s.starts_with("--"));
                 let hint = hint.map(|s| format!("; did you mean {s}?")).unwrap_or_default();
                 let hint = if hint.is_empty() && self.takes.1 > 0 { " (words that start with -- go after a lone --)".into() } else { hint };
@@ -480,10 +543,39 @@ impl Command {
             let extra = &p.rest[most];
             // `stop fix-42` once stopped main.
             let session = most == 0 && crate::util::check_name(extra).is_ok();
-            let hint = if session { format!("; for a session of that name: agent-desk -s {extra} {}", self.name) } else { String::new() };
+            let hint = match self.goes_first(extra) {
+                Some(hint) => format!("; {hint}"),
+                None if session => format!("; for a session called that: agent-desk -s {extra} {}", self.name),
+                None => String::new(),
+            };
             return usage(format!("{} takes {}, so not {extra:?}{hint}", self.name, if most == 0 { "nothing" } else { self.operands }));
         }
+        if !self.literal || self.name == "key" {
+            self.check_operands(&p.rest)?;
+        }
         Ok(p)
+    }
+
+    /// Options of agent-desk itself, given after the command.
+    fn goes_first(&self, option: &str) -> Option<String> {
+        matches!(option, "-s" | "--session" | "--as").then(|| format!("it goes before the command: agent-desk {option} NAME {}", self.name))
+    }
+
+    /// As far as the table says what they are: one name per operand, the last for all that follow.
+    /// Those with forms to choose from are read by the command.
+    fn check_operands(&self, given: &[String]) -> Result<()> {
+        let names: Vec<&str> = self.operands.split_whitespace().map(|n| n.trim_matches(['[', ']']).trim_end_matches("...")).collect();
+        if names.contains(&"|") || matches!(self.name, "click" | "wait") {
+            return Ok(());
+        }
+        for (i, v) in given.iter().enumerate() {
+            let Some(what) = names.get(i).or(names.last()) else { break };
+            if let Some(wanted) = misfit(what, v, None) {
+                let which = if names.len() > 1 { format!("{}, {what} being ", self.operands) } else { format!("{what}, ") };
+                return usage(format!("{} needs {which}{wanted}, not {v:?}", self.name));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -598,9 +690,32 @@ mod tests {
         assert_eq!(p.all::<4>("--mask").unwrap(), [[1, 2, 3, 4], [5, 6, 7, 8]]);
         assert_eq!(p.seconds("--timeout", 0.0).unwrap(), 2.0);
         for bad in ["-1", "inf", "nan", "x"] {
-            assert!(parse(&["wait-idle", "--timeout", bad]).unwrap().seconds("--timeout", 1.0).is_err(), "{bad}");
+            assert!(parse(&["wait-idle", "--timeout", bad]).is_err(), "{bad}");
         }
-        assert!(parse(&["shot", "--region", "a", "0", "1", "1"]).unwrap().all::<4>("--region").is_err());
+    }
+
+    #[test]
+    fn values_are_checked_by_what_the_table_calls_them() {
+        for (bad, says) in [
+            (&["shot", "--region", "a", "0", "1", "1"][..], "X being a whole number"), (&["shot", "--region", "0", "0", "0", "1"], "W being"),
+            (&["shot", "--scale", "9"], "from 0.05 to 4"), (&["compare", "a", "b", "--tolerance", "2"], "from 0 to 1"), (&["logs", "--tail", "0"], "from 1 up"),
+            (&["run", "--wait-window", "", "x"], "some text"), (&["wait-window", " "], "some text"), (&["move", "1", "y"], "Y being a whole number"),
+            (&["geometry", "1", "2", "3", "4", "x"], "H being"), (&["focus", "kitty"], "a whole number"), (&["key", "a", ""], "some text"),
+            (&["scroll", "sideways"], "up, down, left, right"), (&["a11y", "nodes"], "apps, tree"), (&["claim", "me", "soon"], "seconds"), (&["press", ""], "some text"),
+            (&["status", "-s", "x"], "before the command"), (&["status", "--session", "x"], "before the command"), (&["start", "--as", "x"], "before the command"),
+        ] {
+            let e = parse(bad).expect_err(&format!("{bad:?}"));
+            assert!(e.is::<Usage>() && e.to_string().contains(says), "{bad:?}: {e}");
+        }
+        for good in [&["geometry", "1", "-5", "0", "9", "9"][..], &["scroll", "down"], &["type", ""], &["press", "7"], &["run", ""], &["claim", "me", "1.5"], &["diff", "a", "b", "--level", "0"]] {
+            assert!(parse(good).is_ok(), "{good:?}: {:?}", parse(good).err());
+        }
+    }
+
+    #[test]
+    fn opening_a_page_is_the_browsers() {
+        let said = |line: &str| unknown_command::<()>("open", &split_words(line).unwrap()).unwrap_err().to_string();
+        assert!(said("https://x.test").contains("browser open URL") && said("firefox").contains("browser start") && said("gimp").contains("`run`"));
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub fn check_name(name: &str) -> Result<()> {
         && !name.starts_with('-')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
     if !ok || name == "all" {
-        bail!("bad session name {name:?}: 1..24 of a-z 0-9 - _, not starting with -, and not \"all\"");
+        return crate::cli::usage(format!("bad session name {name:?}: 1..24 of a-z 0-9 - _, not starting with -, and not \"all\""));
     }
     Ok(())
 }

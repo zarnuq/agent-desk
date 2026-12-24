@@ -12,7 +12,8 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 use serde_json::Value;
 
-use crate::util::{get_str, request, request_at, run_checked, runtime, which};
+use crate::cli::{missing, usage};
+use crate::util::{absolute, connected, get_str, request, request_at, run_checked, runtime, shown, which};
 
 pub enum Where {
     Screen,
@@ -30,7 +31,7 @@ pub fn capture(at: &Where) -> Result<(RgbImage, (i64, i64))> {
         Where::Region(r) => std::iter::once("--region".to_owned()).chain(r.iter().map(|v| v.to_string())).collect(),
     };
     args.push(path.display().to_string());
-    let image = request("shot", &args).and_then(|_| Ok(image::open(&path)?.to_rgb8()));
+    let image = connected(request("shot", &args)).and_then(|_| Ok(image::open(&path)?.to_rgb8()));
     let _ = std::fs::remove_file(&path);
     let image = image?;
     let offset = match at {
@@ -61,27 +62,35 @@ pub fn changed_fraction(a: &RgbImage, b: &RgbImage, level: u8) -> f64 {
     changed as f64 / (a.width() as f64 * a.height() as f64)
 }
 
+/// PATH as an absolute one, if its ending names a kind of image that can be written.
+pub fn image_path(path: &str) -> Result<String> {
+    let kind = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(kind.as_str(), "png" | "jpg" | "jpeg" | "ppm") {
+        return usage(format!("an image's name must end in .png, .jpg or .ppm, unlike {path:?}"));
+    }
+    absolute(path)
+}
+
 /// Until the screen has stopped changing for `quiet` seconds. A caret blink
 /// changes a few hundred pixels, so a small threshold of change counts as still.
 pub fn wait_idle(at: &Where, timeout: f64, quiet: f64, threshold: f64) -> Result<String> {
     let start = crate::util::monotonic();
-    let mut previous: Option<RgbImage> = None;
-    let mut still_since: Option<f64> = None;
+    // The frame it has been still since: a slow fade differs little from one frame to the next.
+    let mut still: Option<(RgbImage, f64)> = None;
     loop {
         let (frame, _) = capture(at)?;
         let now = crate::util::monotonic();
-        if previous.as_ref().is_some_and(|p| changed_fraction(p, &frame, 0) <= threshold) {
-            let since = *still_since.get_or_insert(now);
-            if now - since >= quiet {
-                return Ok(format!("idle after {:.1} s", now - start));
+        match &still {
+            Some((first, since)) if changed_fraction(first, &frame, 0) <= threshold => {
+                if now - since >= quiet {
+                    return Ok(format!("idle after {:.1} s", now - start));
+                }
             }
-        } else {
-            still_since = None;
+            _ => still = Some((frame, now)),
         }
         if now - start > timeout {
             bail!("screen still changing after {} s", crate::util::py_float(timeout).trim_end_matches(".0"));
         }
-        previous = Some(frame);
         crate::util::sleep(0.1);
     }
 }
@@ -89,21 +98,22 @@ pub fn wait_idle(at: &Where, timeout: f64, quiet: f64, threshold: f64) -> Result
 /// Visual regression check: fraction of pixels that differ by more than `level`
 /// (per channel; absorbs antialiasing noise). Writes a diff image (changes in red
 /// over a dimmed copy of A) when asked. Returns (report, over tolerance).
-pub fn compare(a: &str, b: &str, tolerance: f64, level: u8, diff: Option<&str>) -> Result<(String, bool)> {
-    let read = |path: &str| Ok::<_, anyhow::Error>(image::open(path).map_err(|e| anyhow!("{path}: {e}"))?.to_rgb8());
+pub fn compare(a: &str, b: &str, tolerance: f64, level: u8, masks: &[[i64; 4]], diff: Option<&str>) -> Result<(String, bool)> {
+    let read = |path: &str| {
+        let mut image = image::open(path).map_err(|e| anyhow!("{path}: {e}"))?.to_rgb8();
+        masks.iter().for_each(|m| blank(&mut image, m));
+        Ok::<_, anyhow::Error>(image)
+    };
     let (a, b) = (read(a)?, read(b)?);
     let fraction = changed_fraction(&a, &b, level);
-    if let Some(out) = diff {
-        if a.dimensions() == b.dimensions() {
-            write(&diff_image(&a, &b, level)?, out)?;
-        }
+    if a.dimensions() != b.dimensions() {
+        return Ok((format!("sizes differ: {:?} vs {:?}", a.dimensions(), b.dimensions()), true));
     }
-    let note = if a.dimensions() == b.dimensions() {
-        String::new()
-    } else {
-        format!(" (sizes differ: {:?} vs {:?})", a.dimensions(), b.dimensions())
-    };
-    Ok((format!("{fraction:.5} of pixels differ{note}"), fraction > tolerance))
+    if let Some(out) = diff {
+        write(&diff_image(&a, &b, level)?, out)?;
+    }
+    let count = (fraction * a.pixels().len() as f64).round();
+    Ok((format!("{fraction:.5} of pixels differ ({count}){}", places(&a, &b, level)), fraction > tolerance))
 }
 
 /// Save an image, naming the path when that fails.
@@ -152,7 +162,7 @@ pub fn snapshot(root: &Path) -> Result<Snapshot> {
 }
 
 fn describe_window(w: &Value) -> String {
-    format!("{} \"{}\" {}x{} at {},{} on desktop {}", get_str(w, "appId"), get_str(w, "title"), w["width"], w["height"], w["x"], w["y"], w["desktop"])
+    format!("{} {:?} {}x{} at {},{} on desktop {}", shown(get_str(w, "appId")), get_str(w, "title"), w["width"], w["height"], w["x"], w["y"], w["desktop"])
 }
 
 /// What only one of two lists holds, counting repeats: `- ` for a's, `+ ` for b's.
@@ -167,6 +177,55 @@ fn only_in_one(a: &[String], b: &[String]) -> Vec<String> {
     }
     out.extend(rest.into_iter().map(|r| format!("+ {r}")));
     out
+}
+
+/// Boxes around what differs, one for each group of changes at least a tile apart, top to bottom.
+fn changed_boxes(a: &RgbImage, b: &RgbImage, level: u8) -> Vec<[u32; 4]> {
+    const TILE: u32 = 24;
+    let (columns, rows) = (a.width().div_ceil(TILE) as usize, a.height().div_ceil(TILE) as usize);
+    let mut tiles: Vec<Option<[u32; 4]>> = vec![None; columns * rows];
+    let join = |into: &mut Option<[u32; 4]>, [x0, y0, x1, y1]: [u32; 4]| {
+        let f = into.get_or_insert([x0, y0, x1, y1]);
+        *f = [f[0].min(x0), f[1].min(y0), f[2].max(x1), f[3].max(y1)];
+    };
+    for ((x, y, p), q) in a.enumerate_pixels().zip(b.pixels()) {
+        if differs(p, q, level) {
+            join(&mut tiles[(y / TILE) as usize * columns + (x / TILE) as usize], [x, y, x, y]);
+        }
+    }
+    let mut boxes = Vec::new();
+    for start in 0..tiles.len() {
+        let (mut group, mut todo) = (None, vec![start]);
+        while let Some(at) = todo.pop() {
+            let Some(found) = tiles[at].take() else { continue };
+            join(&mut group, found);
+            let (x, y) = (at % columns, at / columns);
+            for ny in y.saturating_sub(1)..(y + 2).min(rows) {
+                todo.extend((x.saturating_sub(1)..(x + 2).min(columns)).map(|nx| ny * columns + nx));
+            }
+        }
+        boxes.extend(group.map(|[x0, y0, x1, y1]| [x0, y0, x1 - x0 + 1, y1 - y0 + 1]));
+    }
+    boxes
+}
+
+/// ", inside X Y W H", or the largest of several places.
+fn places(a: &RgbImage, b: &RgbImage, level: u8) -> String {
+    const SHOWN: usize = 6;
+    let mut boxes = changed_boxes(a, b, level);
+    let said = |[x, y, w, h]: &[u32; 4]| format!("{x} {y} {w} {h}");
+    match boxes.as_slice() {
+        [] => String::new(),
+        [one] => format!(", inside {}", said(one)),
+        all => {
+            let n = all.len();
+            boxes.sort_by_key(|[_, _, w, h]| std::cmp::Reverse(w * h));
+            boxes.truncate(SHOWN);
+            boxes.sort_by_key(|[x, y, ..]| (*y, *x));
+            let which = if n > SHOWN { ", the largest" } else { "" };
+            format!(", in {n} places{which} inside {}", boxes.iter().map(said).collect::<Vec<_>>().join(" \u{b7} "))
+        }
+    }
 }
 
 /// The box around every differing pixel: x, y, width, height.
@@ -192,8 +251,7 @@ pub fn diff(name_a: &str, a: &Snapshot, name_b: &str, b: &Snapshot, tolerance: f
     let mut lines = vec![if !sized {
         format!("screen: sizes differ, {:?} vs {:?}", a.image.dimensions(), b.image.dimensions())
     } else {
-        let at = changed_box(&a.image, &b.image, level).map(|[x, y, w, h]| format!(", inside {x} {y} {w} {h}")).unwrap_or_default();
-        format!("screen: {:.3}% of pixels differ{at}", fraction * 100.0)
+        format!("screen: {:.3}% of pixels differ{}", fraction * 100.0, places(&a.image, &b.image, level))
     }];
     let mut same = sized && fraction <= tolerance;
     let mut list = |what: &str, a: &[String], b: &[String]| {
@@ -231,7 +289,12 @@ fn tesseract(image: &RgbImage, options: &[&str]) -> Result<String> {
         imageops::invert(&mut gray);
     }
     let big = imageops::resize(&gray, gray.width() * OCR_SCALE, gray.height() * OCR_SCALE, imageops::FilterType::CatmullRom);
-    let mut padded = GrayImage::from_pixel(big.width() + 2 * OCR_PAD, big.height() + 2 * OCR_PAD, Luma([255]));
+    // In the background's own shade: tesseract picks one threshold for all, and in a low strip a white
+    // frame outweighs what is in it.
+    let mut shades = [0u32; 256];
+    big.pixels().for_each(|p| shades[p[0] as usize] += 1);
+    let background = (0..=255u8).max_by_key(|s| shades[*s as usize]).unwrap_or(255);
+    let mut padded = GrayImage::from_pixel(big.width() + 2 * OCR_PAD, big.height() + 2 * OCR_PAD, Luma([background]));
     imageops::overlay(&mut padded, &big, OCR_PAD as i64, OCR_PAD as i64);
     static READS: AtomicU32 = AtomicU32::new(0); // several run at once
     let path: PathBuf = runtime().join(format!("ocr-{}-{}.pgm", std::process::id(), READS.fetch_add(1, Ordering::Relaxed)));
@@ -287,8 +350,9 @@ fn words(tsv: &str, top: u32) -> Vec<(String, Area)> {
     words
 }
 
-/// Where the WANTED words follow each other.
-fn phrases(words: &[(String, Area)], wanted: &[String]) -> Vec<Area> {
+/// Where the WANTED words follow each other, and whether they are whole words there.
+fn phrases(words: &[(String, Area)], wanted: &[String]) -> Vec<(Area, bool)> {
+    let bare = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_owned();
     let mut matches = Vec::new();
     for i in 0..words.len() {
         let run = &words[i..(i + wanted.len()).min(words.len())];
@@ -308,7 +372,8 @@ fn phrases(words: &[(String, Area)], wanted: &[String]) -> Vec<Area> {
             let top = run.iter().map(|w| w.1[1]).min().unwrap();
             let right = run.iter().map(|w| w.1[0] + w.1[2]).max().unwrap();
             let bottom = run.iter().map(|w| w.1[1] + w.1[3]).max().unwrap();
-            matches.push([left, top, right - left, bottom - top]);
+            let word = wanted.iter().zip(run).all(|(want, w)| bare(&fold(&w.0)) == bare(want));
+            matches.push(([left, top, right - left, bottom - top], word));
         }
     }
     matches
@@ -324,33 +389,42 @@ fn owns(band: &Range<u32>, height: u32, [_, y, _, h]: Area) -> bool {
 }
 
 /// Add a match unless it is one we have, seen by another band or pass.
-fn add(found: &mut Vec<Area>, new: Area) {
+fn add(found: &mut Vec<(Area, bool)>, (new, word): (Area, bool)) {
     let shared = |a: &Area, i: usize| ((a[i] + a[i + 2]).min(new[i] + new[i + 2]) - a[i].max(new[i])).max(0);
-    if !found.iter().any(|a| 2 * shared(a, 0) * shared(a, 1) > (a[2] * a[3]).min(new[2] * new[3])) {
-        found.push(new);
+    match found.iter_mut().find(|(a, _)| 2 * shared(a, 0) * shared(a, 1) > (a[2] * a[3]).min(new[2] * new[3])) {
+        Some(have) => have.1 |= word,
+        None => found.push((new, word)),
     }
 }
 
 /// Top to bottom, and left to right on a line.
-fn reading_order(found: &mut [Area]) {
-    let mid = |a: &Area| 2 * a[1] + a[3];
+fn reading_order(found: &mut [(Area, bool)]) {
+    let mid = |(a, _): &(Area, bool)| 2 * a[1] + a[3];
     found.sort_by_key(mid);
     let mut rest = found;
     while let Some(first) = rest.first().copied() {
-        let line = rest.iter().take_while(|a| mid(a) - mid(&first) <= first[3]).count();
-        rest[..line].sort_by_key(|a| a[0]);
+        let line = rest.iter().take_while(|a| mid(a) - mid(&first) <= first.0[3]).count();
+        rest[..line].sort_by_key(|(a, _)| a[0]);
         rest = &mut rest[line..];
     }
 }
 
-/// Screen X Y of TEXT in a capture, found by OCR; empty when not found.
+/// Text on the screen: its middle, and whether it is there as whole words, not as a part of one.
+#[derive(Clone, Copy)]
+pub struct Found {
+    pub x: i64,
+    pub y: i64,
+    pub word: bool,
+}
+
+/// TEXT in a capture, found by OCR; empty when not found.
 ///
 /// tesseract is single-threaded here, so the bands are read in parallel. It picks
 /// one black/white threshold per image, which in a band can suit the text worse
 /// than on the whole screen; the local threshold (Sauvola) finds what that loses.
 /// ALL always reads both ways, or a missed second match would look unique. Text
 /// too tall for a band needs the frame read WHOLE instead, which is slow.
-fn find_in(image: &RgbImage, (ox, oy): (i64, i64), text: &str, all: bool, whole: bool) -> Result<Vec<(i64, i64)>> {
+fn find_in(image: &RgbImage, (ox, oy): (i64, i64), text: &str, all: bool, whole: bool) -> Result<Vec<Found>> {
     let wanted: Vec<String> = fold(text).split_whitespace().map(str::to_owned).collect();
     let (width, height) = image.dimensions();
     let cut = if whole { vec![0..height] } else { bands(height) };
@@ -358,38 +432,40 @@ fn find_in(image: &RgbImage, (ox, oy): (i64, i64), text: &str, all: bool, whole:
     let passes = [plain, &["--psm", "11", "-c", "thresholding_method=2", "tsv"]];
     let mut found = Vec::new();
     for (i, options) in passes.into_iter().enumerate() {
-        let read = |band: &Range<u32>| -> Result<Vec<Area>> {
+        let read = |band: &Range<u32>| -> Result<Vec<(Area, bool)>> {
             let strip = imageops::crop_imm(image, 0, band.start, width, band.end - band.start).to_image();
             let mut areas = phrases(&words(&tesseract(&strip, options)?, band.start), &wanted);
-            areas.retain(|a| owns(band, height, *a));
+            areas.retain(|(a, _)| owns(band, height, *a));
             Ok(areas)
         };
         let read = &read;
-        let areas: Vec<Result<Vec<Area>>> = std::thread::scope(|s| {
+        let areas: Vec<Result<Vec<(Area, bool)>>> = std::thread::scope(|s| {
             let threads: Vec<_> = cut.iter().map(|b| s.spawn(move || read(b))).collect();
             threads.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(anyhow!("OCR thread panicked")))).collect()
         });
         for areas in areas {
             areas?.into_iter().for_each(|a| add(&mut found, a));
         }
-        if whole || !found.is_empty() && (i > 0 || !all) {
+        if whole || !found.is_empty() && (i > 0 || !all && found.iter().any(|(_, word)| *word)) {
             break;
         }
     }
     reading_order(&mut found);
     if !all {
-        found.truncate(1);
+        let first = found.iter().position(|(_, word)| *word).unwrap_or(0);
+        found = found.into_iter().skip(first).take(1).collect();
     }
     let scale = 2 * OCR_SCALE as i64;
-    Ok(found.into_iter().map(|[x, y, w, h]| (ox + (2 * x + w).div_euclid(scale), oy + (2 * y + h).div_euclid(scale))).collect())
+    let middle = |([x, y, w, h], word): (Area, bool)| Found { x: ox + (2 * x + w).div_euclid(scale), y: oy + (2 * y + h).div_euclid(scale), word };
+    Ok(found.into_iter().map(middle).collect())
 }
 
 /// A blinking caret beside a word can garble it; four shots 0.35 s apart span a
 /// whole blink cycle (GTK/Chromium: ~1.2 s). `timeout` keeps trying longer, for
 /// content wait-idle can't see coming (network loads).
-pub fn find_text(text: &str, window: Option<i64>, all: bool, timeout: f64) -> Result<Vec<(i64, i64)>> {
+pub fn find_text(text: &str, window: Option<i64>, all: bool, timeout: f64) -> Result<Vec<Found>> {
     if fold(text).trim().is_empty() {
-        bail!("there is no text to look for");
+        return usage("there is no text to look for");
     }
     let deadline = crate::util::monotonic() + timeout;
     let at = window.map(Where::Window).unwrap_or(Where::Screen);
@@ -411,7 +487,7 @@ pub fn find_text(text: &str, window: Option<i64>, all: bool, timeout: f64) -> Re
             return Ok(found);
         }
         if last {
-            bail!("text {text:?} not found on screen");
+            return missing(format!("text {text:?} not found on screen"));
         }
         read = Some(image);
         crate::util::sleep(0.35);
@@ -444,6 +520,25 @@ mod tests {
     }
 
     #[test]
+    fn changes_apart_get_a_box_each() {
+        let (a, mut b) = (RgbImage::new(400, 200), RgbImage::new(400, 200));
+        assert_eq!(places(&a, &b, 0), "");
+        let mut fill = |x0: u32, y0: u32, w: u32, h: u32| (x0..x0 + w).for_each(|x| (y0..y0 + h).for_each(|y| b.put_pixel(x, y, Rgb([9, 9, 9]))));
+        fill(300, 10, 40, 5);
+        fill(5, 150, 60, 30); // over several tiles
+        assert_eq!(changed_boxes(&a, &b, 0), [[300, 10, 40, 5], [5, 150, 60, 30]]);
+        assert_eq!(places(&a, &b, 0), ", in 2 places inside 300 10 40 5 \u{b7} 5 150 60 30");
+        assert_eq!(places(&a, &b, 9), "", "below the level");
+    }
+
+    #[test]
+    fn a_whole_word_is_told_from_a_part() {
+        let word = |t: &str, x: i64| (t.to_owned(), [x, 0, 40, 20]);
+        let found = phrases(&[word("BOOK", 0), word("OK.", 100), word("Look", 200)], &["ok".into()]);
+        assert_eq!(found.iter().map(|(a, word)| (a[0], *word)).collect::<Vec<_>>(), [(0, false), (100, true), (200, false)]);
+    }
+
+    #[test]
     fn bands_cover_the_screen_and_report_a_word_once() {
         assert_eq!(bands(200), [0..200], "too low to cut");
         for height in [300, 1080, 1200, 2160] {
@@ -464,10 +559,12 @@ mod tests {
     fn matches_merge_in_reading_order() {
         let mut found = Vec::new();
         for area in [[500, 101, 80, 20], [20, 300, 80, 20], [20, 100, 80, 24], [499, 100, 80, 21], [585, 100, 80, 20]] {
-            add(&mut found, area);
+            add(&mut found, (area, area[0] == 499));
         }
         assert_eq!(found.len(), 4, "one word seen by two bands: {found:?}");
         reading_order(&mut found);
+        assert!(found[1].1, "a whole word to one band is one");
+        let found: Vec<Area> = found.into_iter().map(|(a, _)| a).collect();
         assert_eq!(found, [[20, 100, 80, 24], [500, 101, 80, 20], [585, 100, 80, 20], [20, 300, 80, 20]]);
     }
 }

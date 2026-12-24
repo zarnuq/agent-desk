@@ -46,7 +46,7 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("agent-desk: {e}");
-            std::process::exit(if e.is::<Usage>() { 2 } else { 1 });
+            std::process::exit(cli::exit_code(&e));
         }
     }
 }
@@ -98,19 +98,20 @@ pub fn run(mut argv: Vec<String>) -> Result<i32> {
             println!("{}", cli::help());
             return Ok(0);
         }
-        ("-V" | "--version", _) => {
+        ("-V" | "-v" | "--version" | "version", _) => {
             println!("agent-desk {} (build {})", env!("CARGO_PKG_VERSION"), build_of(std::process::id() as i64)?);
             return Ok(0);
         }
         _ => {}
     }
-    let Some(command) = cli::find(&name) else { return cli::unknown_command(&name) };
+    let Some(command) = cli::find(&name) else { return cli::unknown_command(&name, args) };
     if name != "browser" && command.wants_help(args) {
         print!("{}", command.help(""));
         return Ok(0);
     }
     // The browser helper parses its own verbs.
     let p = if name == "browser" { Parsed::default() } else { command.parse(args)? };
+    check(&name, &p)?;
     if let Some(agent) = std::env::var("AGENT_DESK_AS").ok().filter(|v| !v.is_empty()) {
         check_name(&agent).map_err(|_| Usage(format!("--as takes 1..24 of a-z 0-9 - _, not {agent:?}")))?;
         let acts = desktop::is_mutation(&name) || name == "record" || (name == "shot" && p.flag("--desktop"));
@@ -121,15 +122,32 @@ pub fn run(mut argv: Vec<String>) -> Result<i32> {
     carry_out(&name, &p, args)
 }
 
+/// What a command can refuse before anything is done, besides what the table says. `do` asks this of
+/// all its steps first.
+fn check(name: &str, p: &Parsed) -> Result<()> {
+    match name {
+        "click" => steps::check_click(p),
+        "clip" => steps::check_clip(p),
+        "wait" => waits::check(p),
+        "look" => p.rest.first().map_or(Ok(()), |path| vision::image_path(path).map(drop)),
+        "wait-idle" | "ocr" => where_of(p).map(drop),
+        "run" | "obsidian" if p.flag("--timeout") && !p.flag("--wait-window") => usage("--timeout goes with --wait-window"),
+        "text" if p.flag("--timeout") && !p.flag("--wait") => usage("--timeout goes with --wait"),
+        "completions" if p.rest[0] != "zsh" => usage("completions are for zsh only"),
+        "shot" | "key" | "type" | "record" => request_args(name, p).map(drop),
+        _ => Ok(()),
+    }
+}
+
 fn carry_out(name: &str, p: &Parsed, args: &[String]) -> Result<i32> {
     let operand = |i: usize| p.rest.get(i).map(String::as_str).unwrap_or_default();
     match name {
+        "help" if operand(0) == "browser" => return Ok(browser::run(&strings(&["--help"]))),
         "help" => match cli::find(operand(0)) {
             Some(c) => print!("{}", c.help("")),
-            None => return cli::unknown_command(operand(0)),
+            None => return cli::unknown_command(operand(0), &[]),
         },
-        "completions" if operand(0) == "zsh" => print!("{}", cli::completions_zsh()),
-        "completions" => return usage("completions are for zsh only"),
+        "completions" => print!("{}", cli::completions_zsh()),
         "sessions" => sessions::print_sessions(p.flag("--json"))?,
         "remove" => sessions::remove(p.flag("--profiles"))?,
         "doctor" => return doctor::run(),
@@ -171,13 +189,13 @@ fn carry_out(name: &str, p: &Parsed, args: &[String]) -> Result<i32> {
         }
         "ocr" => println!("{}", vision::ocr(&where_of(p)?, p.i64("--psm")?.unwrap_or(6))?),
         "find-text" => {
-            for (x, y) in vision::find_text(operand(0), p.i64("--window")?, p.flag("--all"), p.seconds("--timeout", 0.0)?)? {
-                println!("{x} {y}");
+            for at in vision::find_text(operand(0), p.i64("--window")?, p.flag("--all"), p.seconds("--timeout", 0.0)?)? {
+                println!("{} {}", at.x, at.y);
             }
         }
         "compare" => {
-            let level = p.i64("--level")?.unwrap_or(24).clamp(0, 255) as u8;
-            let (report, over) = vision::compare(operand(0), operand(1), p.f64("--tolerance", 0.002)?, level, p.value("--diff"))?;
+            let level = p.i64("--level")?.unwrap_or(24) as u8;
+            let (report, over) = vision::compare(operand(0), operand(1), p.f64("--tolerance", 0.002)?, level, &p.all::<4>("--mask")?, p.value("--diff"))?;
             println!("{report}");
             return Ok(over as i32);
         }
@@ -186,7 +204,6 @@ fn carry_out(name: &str, p: &Parsed, args: &[String]) -> Result<i32> {
             let args = forward(p, &["--all"], &[]);
             match p.value("--wait") {
                 Some(text) => print!("{}", waits::wait_output(&args, text, p.seconds("--timeout", 20.0)?)?),
-                None if p.flag("--timeout") => return usage("--timeout goes with --wait"),
                 None => print!("{}", get_str(&connected(request("text", &args))?, "output")),
             }
         }
@@ -248,9 +265,6 @@ fn status(json_out: bool) -> Result<i32> {
 /// code and log tail) if the app dies first.
 fn launch(name: &str, p: &Parsed) -> Result<()> {
     let wait = p.value("--wait-window");
-    if wait.is_none() && p.flag("--timeout") {
-        return usage("--timeout goes with --wait-window");
-    }
     let timeout = p.seconds("--timeout", 20.0)?;
     // `run` waits for a NEW window: one already open (another kitty) isn't the
     // one it launched. obsidian matches any, since a running one takes the launch.
@@ -310,15 +324,24 @@ fn supervisor_command(name: &str, p: &Parsed) -> Result<i32> {
                     "{:>3} {} {} \u{b7} {} (desktop {})",
                     w["id"],
                     if w["focused"].as_bool() == Some(true) { "*" } else { " " },
-                    get_str(w, "appId"),
-                    get_str(w, "title"),
+                    shown(get_str(w, "appId")),
+                    shown(get_str(w, "title")),
                     w["desktop"]
                 );
             }
         }
         "controls" | "press" | "fill" => {
-            print!("{}", get_str(&result, "output"));
-            return Ok(result["code"].as_i64().unwrap_or(1) as i32);
+            let (said, code) = (get_str(&result, "output"), result["code"].as_i64().unwrap_or(1) as i32);
+            if code == 0 || name == "controls" {
+                print!("{said}");
+            } else {
+                eprint!("{said}");
+            }
+            let key = p.rest.first().filter(|n| name == "press" && code == 3 && n.chars().count() > 1 && keys::chord_symbols(n).is_ok());
+            if let Some(key) = key {
+                eprintln!("for the key: agent-desk key {key}");
+            }
+            return Ok(code);
         }
         // Keep what is held elsewhere: `eval` replaces the variable.
         "claim" => println!("export AGENT_DESK_CLAIM={}", sessions::add_token(get_str(&result, "token"))),
@@ -328,6 +351,22 @@ fn supervisor_command(name: &str, p: &Parsed) -> Result<i32> {
         _ => {}
     }
     Ok(0)
+}
+
+/// Every key must have a name, and a modifier alone before another key was meant to be held.
+fn check_chords(chords: &[String], held: bool) -> Result<()> {
+    for (i, chord) in chords.iter().enumerate() {
+        if let Err(e) = keys::chord_symbols(chord) {
+            let joined = chord.replace('-', "+");
+            let hint = if joined != *chord && keys::chord_symbols(&joined).is_ok() { format!("; did you mean {joined}?") } else { String::new() };
+            return usage(format!("{e}{hint}"));
+        }
+        let modifier = matches!(chord.to_lowercase().as_str(), "ctrl" | "control" | "alt" | "shift" | "super");
+        if let Some(next) = chords.get(i + 1).filter(|_| modifier && !held) {
+            return usage(format!("{chord} is let go before {next}; keys held together are one word: {chord}+{next}"));
+        }
+    }
+    Ok(())
 }
 
 /// The request's arguments, in the order supervisors from before an update expect.
@@ -353,7 +392,7 @@ fn request_args(name: &str, p: &Parsed) -> Result<Vec<String>> {
                 }
             }
             v.push(match p.rest.first() {
-                Some(path) => absolute(path)?,
+                Some(path) => vision::image_path(path)?,
                 None => runtime().join("shot.png").display().to_string(),
             });
             v
@@ -365,6 +404,9 @@ fn request_args(name: &str, p: &Parsed) -> Result<Vec<String>> {
                 if let Some(n) = p.i64(option)? {
                     v.extend([s(option), n.to_string()]);
                 }
+            }
+            if name == "key" {
+                check_chords(&p.rest, p.flag("--down") || p.flag("--up"))?;
             }
             v.extend(["--down", "--up", "--keycodes"].iter().filter(|f| p.flag(f)).map(|f| s(f)));
             if name == "type" {
