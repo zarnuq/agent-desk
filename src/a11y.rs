@@ -117,6 +117,8 @@ type Id = (i64, Node);
 struct Control {
     id: Id,
     app: String,
+    /// The title of the window it is in, and whether that is the one in front.
+    window: (String, bool),
     role: String,
     name: String,
     value: Option<String>,
@@ -127,6 +129,10 @@ struct Control {
 impl Control {
     fn is(&self, state: &str) -> bool {
         self.states.contains(&state)
+    }
+
+    fn takes_a_value(&self) -> bool {
+        self.is("editable") || CHECKS.contains(&self.role.as_str()) || matches!(self.role.as_str(), "spin button" | "slider")
     }
 
     fn label(&self) -> String {
@@ -162,6 +168,11 @@ impl Seen {
         self.states >> state as u64 & 1 == 1
     }
 
+    /// On screen. Nemo's icons claim no state at all; they count while their view is there.
+    fn is_shown(&self) -> bool {
+        self.states == 0 || self.is(State::Showing)
+    }
+
     fn has(&self, interface: &str) -> bool {
         self.interfaces.iter().any(|i| i == interface)
     }
@@ -183,6 +194,8 @@ struct Desk {
     silent: Vec<(i64, String)>,
     /// Something was left out: too many controls, or too slow an app.
     cut: bool,
+    /// The windows the last `controls` saw: title, in front.
+    windows: Vec<(String, bool)>,
     until: f64,
 }
 
@@ -192,7 +205,7 @@ fn number_text(n: f64) -> String {
 
 impl Desk {
     fn open(address: &str) -> Result<Desk> {
-        let mut d = Desk { bus: Bus::connect(address)?, apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, until: 0.0 };
+        let mut d = Desk { bus: Bus::connect(address)?, apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], until: 0.0 };
         d.find_apps()?;
         Ok(d)
     }
@@ -277,9 +290,12 @@ impl Desk {
                 let children = next().and_then(|c| c.as_i64()).unwrap_or(0);
                 let role = ROLES.get(role).unwrap_or(&"unknown").to_string();
                 let seen = Seen { node, parent, states, role, name, interfaces, children, control: None };
-                if hidden || at < 2 || seen.is(State::Showing) {
+                if hidden || at < 2 || seen.is_shown() {
                     all.push(seen);
                 }
+            }
+            if controls {
+                self.drop_flat(&mut all, first)?;
             }
             if controls && at > 0 && !self.controls_of(app, &mut all[first..])? {
                 return Ok(all);
@@ -315,6 +331,18 @@ impl Desk {
             s.parent = order.get(s.parent).copied().unwrap_or(usize::MAX);
             s
         }).collect())
+    }
+
+    /// Leave out menu bars with no height. LibreOffice keeps a second, empty one with the same menus.
+    fn drop_flat(&mut self, all: &mut Vec<Seen>, first: usize) -> Result<()> {
+        let bars: Vec<usize> = (first..all.len()).filter(|&i| all[i].role == "menu bar" && all[i].has(COMPONENT)).collect();
+        let calls: Vec<Call> = bars.iter().map(|&i| all[i].node.call(COMPONENT, "GetExtents", vec![Arg::U(1)])).collect();
+        for (reply, i) in self.ask(&calls)?.into_iter().zip(bars).rev() {
+            if reply.value().is_some_and(|at| at[3] == 0) {
+                all.remove(i);
+            }
+        }
+        Ok(())
     }
 
     /// The children of these, each with its parent's index (FIRST is that of the first). None
@@ -356,7 +384,7 @@ impl Desk {
             asked.extend([ask(ACTION, "NActions"), ask(VALUE, "CurrentValue"), ask(TEXT, "CharacterCount"), Some(s.node.get(ACCESSIBLE, "Description"))]);
         }
         let mut first = self.ask_some(asked)?.into_iter();
-        let (mut calls, mut plan) = (Vec::new(), Vec::new());
+        let (mut calls, mut plan, mut unnamed) = (Vec::new(), Vec::new(), Vec::new());
         for &i in &usable {
             let got: Vec<Reply> = first.by_ref().take(4).collect();
             if got.iter().any(|r| *r == Reply::Silence) {
@@ -375,8 +403,13 @@ impl Desk {
             if reads {
                 calls.push(s.node.call(TEXT, "GetText", vec![Arg::I(0), Arg::I(got[2].as_i64().unwrap_or(0).min(200) as i32)]));
             }
-            plan.push((i, actions as usize, number.then(|| got[1].as_f64()).flatten(), reads, got[3].as_str().unwrap_or_default().to_owned()));
+            let description = got[3].as_str().unwrap_or_default().to_owned();
+            if s.name.is_empty() && description.is_empty() {
+                unnamed.push(i);
+            }
+            plan.push((i, actions as usize, number.then(|| got[1].as_f64()).flatten(), reads, description));
         }
+        let mut labels = self.labels(seen, &unnamed)?;
         let mut more = self.ask(&calls)?.into_iter().map(|r| r.value().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default());
         for (i, actions, number, reads, description) in plan {
             let actions: Vec<String> = more.by_ref().take(actions).collect();
@@ -384,28 +417,64 @@ impl Desk {
             let s = &seen[i];
             let on = CHECKS.contains(&s.role.as_str()) && (s.is(State::Checked) || s.is(State::Pressed));
             let mut states = vec![];
-            for (state, holds) in [("focused", s.is(State::Focused)), ("disabled", !s.is(State::Sensitive)), ("on", on), ("selected", s.is(State::Selected)),
+            for (state, holds) in [("focused", s.is(State::Focused)), ("disabled", s.states != 0 && !s.is(State::Sensitive)), ("on", on), ("selected", s.is(State::Selected)),
                                    ("editable", s.is(State::Editable)), ("secret", s.role == "password text")] {
                 states.extend(holds.then_some(state));
             }
-            let name = squeeze(if s.name.is_empty() { &description } else { &s.name });
+            let label = labels.remove(&i).unwrap_or_default();
+            let name = squeeze([&s.name, &description, &label].into_iter().find(|n| !n.is_empty()).unwrap_or(&label));
             let value = number.map(number_text).or(text);
             let id = (app.pid, s.node.clone());
-            seen[i].control = Some(Control { id, app: app.name.clone(), role: seen[i].role.clone(), name, value, states, actions });
+            seen[i].control = Some(Control { id, app: app.name.clone(), window: Default::default(), role: seen[i].role.clone(), name, value, states, actions });
         }
         Ok(true)
     }
 
-    /// What can be used in every app, or in those whose name contains APP.
+    /// The text of the labels that belong to these, for the ones without a name of their own: most
+    /// entries in a GTK dialog.
+    fn labels(&mut self, seen: &[Seen], unnamed: &[usize]) -> Result<HashMap<usize, String>> {
+        const LABELLED_BY: u64 = 2;
+        let calls: Vec<Call> = unnamed.iter().map(|&i| seen[i].node.call(ACCESSIBLE, "GetRelationSet", vec![])).collect();
+        let (mut names, mut of) = (Vec::new(), Vec::new());
+        for (reply, &i) in self.ask(&calls)?.into_iter().zip(unnamed) {
+            let relations = reply.value().unwrap_or_default();
+            let by = relations.as_array().into_iter().flatten().find(|r| r[0] == LABELLED_BY);
+            if let Some(label) = by.and_then(|r| Node::read(&r[1][0])) {
+                names.push(label.get(ACCESSIBLE, "Name"));
+                of.push(i);
+            }
+        }
+        let names = self.ask(&names)?.into_iter().map(|r| r.value().and_then(|n| n.as_str().map(str::to_owned)).unwrap_or_default());
+        Ok(of.into_iter().zip(names).collect())
+    }
+
+    /// What can be used in every app, or in those whose name contains APP. The window in front
+    /// comes first.
     fn controls(&mut self, app: Option<&str>) -> Result<Vec<Control>> {
         let mut found = Vec::new();
         (self.cut, self.until) = (false, monotonic() + 10.0);
+        self.windows.clear();
         let mut left = MAX_NODES;
         for a in std::mem::take(&mut self.apps) {
             if app.is_none_or(|want| a.name.to_lowercase().contains(&want.to_lowercase())) && left > 0 {
                 let seen = self.walk(&a, true, MAX_DEPTH, false, left)?;
                 left -= seen.len();
-                found.extend(seen.into_iter().filter_map(|s| s.control));
+                let mut window: Vec<usize> = Vec::with_capacity(seen.len()); // of each: the child of the app it is under
+                for (i, s) in seen.iter().enumerate() {
+                    window.push(match s.parent {
+                        usize::MAX | 0 => i,
+                        parent => window[parent],
+                    });
+                }
+                self.windows.extend(seen.iter().filter(|s| s.parent == 0).map(|s| (squeeze(&s.name), s.is(State::Active))));
+                let windows: Vec<(String, bool)> = window.iter().map(|&w| (squeeze(&seen[w].name), seen[w].is(State::Active))).collect();
+                let mut here = Vec::new();
+                for (mut s, window) in seen.into_iter().zip(windows) {
+                    here.extend(s.control.take().map(|c| Control { window, ..c }));
+                }
+                here.sort_by_key(|c: &Control| !c.window.1);
+                let front = here.first().is_some_and(|c| c.window.1);
+                found.splice(if front { 0..0 } else { found.len()..found.len() }, here);
             }
             self.apps.push(a);
         }
@@ -485,15 +554,23 @@ struct Session<'a> {
 
 /// `controls`, `press` and `fill` on the bus at ADDRESS: what to print and the exit code. ROOT is
 /// the session's runtime dir.
-pub fn command(address: &str, root: &Path, name: &str, p: &Parsed) -> Result<(String, i32)> {
+/// FRONT is the app id and title of the window in front.
+pub fn command(address: &str, root: &Path, front: Option<(String, String)>, name: &str, p: &Parsed) -> Result<(String, i32)> {
     let file = root.join("controls.json");
     let (app, confirmed) = (p.value("--app"), p.flag("--confirmed"));
     let mut s = Session { desk: Desk::open(address)?, numbers: Numbers::load(&file), app, confirmed, out: String::new() };
     let found = s.desk.controls(app)?;
     let done = match name {
-        "press" => s.pick(&p.rest[0], &found).and_then(|c| s.press(&c, p.value("--action"))).and_then(|()| s.report(&found)),
+        "press" => s.pick(&p.rest[0], &found, |c| !c.actions.is_empty()).and_then(|c| s.press(&c, p.value("--action"))).and_then(|()| s.report(&found)),
         "fill" => s.fill_all(&p.rest, &found),
-        _ => s.show(&found, p.value("--find"), p.flag("--all")),
+        _ => {
+            // An app that shows no controls would go unnoticed behind the ones that do.
+            let mute = front.filter(|(_, title)| app.is_none() && !s.desk.windows.iter().any(|w| w.1 || w.0 == squeeze(title)));
+            if let Some((id, title)) = mute.filter(|_| !found.is_empty()) {
+                s.say(format!("{id} {}, the window in front, shows none: use look. Behind it:", quote(&title)));
+            }
+            s.show(&found, p.value("--find"), p.flag("--all"))
+        }
     };
     match done.map_err(|e| e.downcast::<Stop>()) {
         Ok(()) => Ok((s.out, 0)),
@@ -517,11 +594,12 @@ impl Session<'_> {
             .collect();
         let shown = &wanted[..if all { wanted.len() } else { wanted.len().min(LIMIT) }];
         let numbers = self.numbers.give(shown, &self.desk.alive)?;
-        let mut app = None;
+        let mut last = None;
         for (n, c) in numbers.iter().zip(shown) {
-            if app != Some((&c.app, c.id.0)) {
-                app = Some((&c.app, c.id.0));
-                self.say(format!("{}:", c.app));
+            if last != Some((c.id.0, &c.window)) {
+                last = Some((c.id.0, &c.window));
+                let several = wanted.iter().any(|w| w.id.0 == c.id.0 && w.window != c.window);
+                self.say(if several { format!("{} {}:", c.app, quote(&c.window.0)) } else { format!("{}:", c.app) });
             }
             self.say(c.line(n));
         }
@@ -531,6 +609,7 @@ impl Session<'_> {
         if shown.is_empty() && self.desk.silent.is_empty() {
             self.say(match find {
                 Some(text) => format!("no controls matching {}", quote(text)),
+                None if !found.is_empty() => format!("only {} without a name or disabled: --all", found.len()),
                 None => "no controls; the app may not support accessibility: use look".into(),
             });
         }
@@ -540,8 +619,8 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// The control a number or a name means.
-    fn pick(&mut self, what: &str, found: &[Control]) -> Result<Control> {
+    /// The control a number or a name means. Of several with the name, those that fit the command.
+    fn pick(&mut self, what: &str, found: &[Control], fits: fn(&Control) -> bool) -> Result<Control> {
         if let Ok(n) = what.parse::<u64>() {
             let Some((_, id, role, name)) = self.numbers.refs.iter().find(|r| r.0 == n) else { return stop(3, format!("no control {n}; run controls")) };
             let was = format!("{role} {}", quote(name));
@@ -557,7 +636,14 @@ impl Session<'_> {
             some = found.iter().filter(|c| c.name.to_lowercase().contains(&what.to_lowercase())).collect();
         }
         let enabled: Vec<&Control> = some.iter().copied().filter(|c| !c.is("disabled")).collect();
-        let usable = if enabled.is_empty() { some } else { enabled };
+        let mut usable = if enabled.is_empty() { some } else { enabled };
+        if usable.iter().any(|c| fits(c)) {
+            usable.retain(|c| fits(c));
+        }
+        // Save in the dialog, not the Save in the tool bar behind it.
+        if usable.iter().filter(|c| c.window.1).count() == 1 {
+            usable.retain(|c| c.window.1);
+        }
         match usable.as_slice() {
             [] => stop(3, format!("no control named {}; run controls", quote(what))),
             [one] => Ok((*one).clone()),
@@ -647,7 +733,7 @@ impl Session<'_> {
         let mut todo = Vec::new();
         for word in words {
             let Some((name, value)) = word.split_once('=').filter(|(name, _)| !name.is_empty()) else { return stop(2, "fill takes NAME=VALUE …") };
-            todo.push((self.pick(name, found)?, value)); // all found before any is changed
+            todo.push((self.pick(name, found, Control::takes_a_value)?, value)); // all found before any is changed
         }
         todo.iter().try_for_each(|(c, value)| self.fill(c, value))
     }
@@ -758,7 +844,7 @@ mod tests {
 
     fn control(name: &str, n: u8) -> Control {
         let id = (7, Node { bus: ":1.5".into(), path: format!("/{n}") });
-        Control { id, app: "app".into(), role: "button".into(), name: name.into(), value: None, states: vec![], actions: vec!["click".into()] }
+        Control { id, app: "app".into(), window: ("w".into(), true), role: "button".into(), name: name.into(), value: None, states: vec![], actions: vec!["click".into()] }
     }
 
     #[test]
@@ -777,7 +863,7 @@ mod tests {
 
     #[test]
     fn a_press_nobody_answered_may_have_happened() {
-        let desk = Desk { bus: Bus::deaf(), apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, until: 0.0 };
+        let desk = Desk { bus: Bus::deaf(), apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], until: 0.0 };
         let numbers = Numbers { file: Path::new("/dev/null"), last: 0, refs: vec![] };
         let mut s = Session { desk, numbers, app: None, confirmed: false, out: String::new() };
         s.press(&control("Send", 1), None).unwrap();

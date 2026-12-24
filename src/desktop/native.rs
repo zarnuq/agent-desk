@@ -6,7 +6,9 @@ use super::*;
 impl Desktop {
     pub(super) fn controls(&mut self, command: &str, args: &[String]) -> Result<Value> {
         let Some(spec) = crate::cli::find(command) else { bail!("unknown command {command}") };
-        let (text, code) = crate::a11y::command(self.a11y_bus()?, &self.root, command, &spec.parse(args)?)?;
+        let list = reach_request(&self.env, "list").unwrap_or_default();
+        let front = list["windows"].as_array().into_iter().flatten().find(|w| w["focused"] == true).map(|w| (get_str(w, "appId").to_owned(), get_str(w, "title").to_owned()));
+        let (text, code) = crate::a11y::command(self.a11y_bus()?, &self.root, front, command, &spec.parse(args)?)?;
         Ok(json!({"ok": true, "output": text, "code": code}))
     }
 

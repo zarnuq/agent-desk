@@ -62,7 +62,15 @@ pub(super) fn handle_connection(desktop: &mut Desktop, conn: &mut UnixStream, wa
     let value = match result {
         Ok((value, entry)) => {
             if let Some((who, text, by)) = entry {
-                let error = if value["ok"].as_bool() == Some(true) { None } else { value["error"].as_str() };
+                // What `press` and `fill` print can hold a field's value; the history must not.
+                let error = match (value["ok"].as_bool(), value["code"].as_i64()) {
+                    (Some(true), None | Some(0)) => None,
+                    (Some(true), Some(2)) => Some("typed wrong"),
+                    (Some(true), Some(3)) => Some("not found, ambiguous or changed"),
+                    (Some(true), Some(4)) => Some("refused by a guard"),
+                    (Some(true), _) => Some("it did not take"),
+                    _ => value["error"].as_str(),
+                };
                 let _ = desktop.log_activity(&who, &text, by.as_deref(), error);
             }
             value
