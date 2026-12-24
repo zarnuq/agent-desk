@@ -36,12 +36,12 @@ mod serve;
 mod windows;
 
 pub use boot::{host_env, init};
-pub use obsidian::{prepare, preparing, PREPARE};
+pub use obsidian::{ask_allowed, prepare, preparing, PREPARE};
 pub use serve::serve;
 
 use claim::Claim;
 use opening::{opener_env, shim_dir};
-use procs::{Proc, Procs};
+use procs::Procs;
 use windows::current_desktop;
 
 pub const MUTATIONS: [&str; 20] = [
@@ -293,13 +293,7 @@ impl Desktop {
             "windows" => reach_request(&self.env, "list"),
             "focus" | "desktop" | "send" | "geometry" | "close" => self.window_command(command, args),
             "obsidian-reload" => self.reload_plugin(args),
-            "obsidian-cli" => {
-                if args.is_empty() {
-                    bail!("obsidian-cli requires a command");
-                }
-                let owners = self.loaded_obsidian()?;
-                Ok(json!({"ok": true, "output": self.obsidian_cli(args, &owners)?}))
-            }
+            "obsidian-cli" => self.obsidian_cli(args),
             "controls" | "press" | "fill" => self.controls(command, args),
             "text" => self.terminal_text(args),
             "a11y" => self.a11y(args),

@@ -11,6 +11,7 @@ pub(super) struct Proc {
     exited: Option<OwnedFd>,          // a pidfd: readable once it exits, dropped once that is seen
     pub(super) app: bool,             // started by run/obsidian: the only ones `kill` may end
     pub(super) kitty: Option<String>, // its control socket, for `text`
+    pub(super) obsidian: bool,        // the private one, on the vault; not just any Obsidian from `run`
 }
 
 impl Proc {
@@ -154,7 +155,7 @@ impl Desktop {
             _ => anyhow!("{}: {e}", args[0]),
         })?;
         let exited = pidfd(child.id());
-        Ok(self.procs.add(Proc { child, program: args[0].clone(), exited, app: false, kitty: None }))
+        Ok(self.procs.add(Proc { child, program: args[0].clone(), exited, app: false, kitty: None, obsidian: false }))
     }
 
     pub(super) fn wait_file(&mut self, path: &Path, id: usize, timeout: f64) -> Result<()> {
@@ -182,7 +183,7 @@ mod tests {
         new_session(cmd.arg("30"));
         let child = cmd.spawn().unwrap();
         let exited = pidfd(child.id());
-        Proc { child, program: program.into(), exited, app, kitty: None }
+        Proc { child, program: program.into(), exited, app, kitty: None, obsidian: false }
     }
 
     #[test]

@@ -47,11 +47,21 @@ pub(super) fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
         }
         let from = entry.path();
         let to = dst.join(&name);
+        unlink(&to)?;
         match fs::metadata(&from) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // a link to a plugin build that is gone
             Ok(m) if m.is_dir() => copy_tree(&from, &to)?,
             _ => _ = fs::copy(&from, &to).map_err(|e| anyhow!("{}: {e}", from.display()))?,
         }
+    }
+    Ok(())
+}
+
+/// Remove a link, never what it points to. Copying through one into a plugin's own source would
+/// empty the file being copied.
+fn unlink(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        fs::remove_file(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -85,11 +95,13 @@ pub(super) fn install_plugin(plugin: &Path, config: &Path, state: &Path, notes: 
         bail!("invalid plugin id {plugin_id:?} in {}", plugin.join("manifest.json").display());
     }
     let target = config.join("plugins").join(&plugin_id);
+    unlink(&target)?;
     fs::create_dir_all(&target)?;
     let mut hashes = serde_json::Map::new();
     for name in ["main.js", "manifest.json", "styles.css"] {
         match fs::read(plugin.join(name)) {
             Ok(data) => {
+                unlink(&target.join(name))?;
                 fs::write(target.join(name), &data)?;
                 hashes.insert(name.into(), hex(&Sha256::digest(&data)).into());
             }
@@ -116,8 +128,7 @@ pub(super) fn install_plugin(plugin: &Path, config: &Path, state: &Path, notes: 
 
 impl Desktop {
     pub(super) fn owned_obsidian(&mut self) -> Vec<i32> {
-        let ours = |p: &Proc| p.app && Path::new(&p.program).file_name().is_some_and(|n| n == "obsidian");
-        self.procs.iter_mut().filter(|p| ours(p)).filter_map(|p| p.alive().then(|| p.pid())).collect()
+        self.procs.iter_mut().filter(|p| p.obsidian).filter_map(|p| p.alive().then(|| p.pid())).collect()
     }
 
     /// The private Obsidian, ready to be asked.
@@ -132,8 +143,20 @@ impl Desktop {
         Ok(owners)
     }
 
-    pub(super) fn obsidian_cli(&mut self, args: &[String], owners: &[i32]) -> Result<String> {
-        ask_obsidian(Path::new(self.env.get("XDG_RUNTIME_DIR").map_or("", String::as_str)), args, &notes(), owners)
+    /// Where the client asks it. Asking from here would hold up every other request, a pause
+    /// included, for as long as a plugin takes.
+    fn obsidian_at(&self, owners: Vec<i32>) -> Value {
+        json!({"runtime": self.env.get("XDG_RUNTIME_DIR"), "vault": notes().display().to_string(), "owners": owners})
+    }
+
+    pub(super) fn obsidian_cli(&mut self, args: &[String]) -> Result<Value> {
+        match args.first() {
+            None => bail!("obsidian-cli requires a command"),
+            Some(a) if a.starts_with("vault=") => bail!("the private Obsidian has one vault, {}: leave vault= out", notes().display()),
+            Some(_) => {}
+        }
+        let owners = self.loaded_obsidian()?;
+        Ok(json!({"ok": true, "ask": self.obsidian_at(owners)}))
     }
 
     /// The command that opens the vault: Obsidian itself if one runs already, else `prepare`.
@@ -165,17 +188,28 @@ impl Desktop {
         let plugin =
             plugin_dir(args, "obsidian-reload", &session_state(&self.root))?.ok_or_else(|| anyhow!("no plugin to reload; pass --plugin-dir PATH"))?;
         let build = install_plugin(&plugin, &notes().join(agent_config(&self.root)), &session_state(&self.root), &notes())?;
-        let id = get_str(&build, "id").to_owned();
-        let code = format!(
-            "(async () => {{ const p = app.plugins; await p.disablePlugin({id:?}); await p.loadManifests(); await p.enablePlugin({id:?}); \
-             return p.plugins[{id:?}] ? 'loaded ' + p.plugins[{id:?}].manifest.version : 'not loaded'; }})()"
-        );
-        let output = self.obsidian_cli(&["eval".into(), format!("code={code}")], &owners)?;
-        if !output.contains("loaded ") || output.contains("not loaded") {
-            bail!("{id} did not load after the reload: {}", output.trim());
-        }
-        Ok(json!({"ok": true, "id": id, "output": format!("reloaded {id}: {}\n", output.trim().trim_start_matches("=> "))}))
+        Ok(json!({"ok": true, "id": build["id"], "ask": self.obsidian_at(owners)}))
     }
+}
+
+/// `obsidian-cli ARGS` and `obsidian-reload`, once the supervisor has allowed them with REPLY.
+pub fn ask_allowed(reply: &Value, args: &[String]) -> Result<String> {
+    let at = &reply["ask"];
+    if at.is_null() {
+        return Ok(get_str(reply, "output").to_owned()); // a supervisor from before an update did it itself
+    }
+    let owners: Vec<i32> = at["owners"].as_array().into_iter().flatten().filter_map(|p| p.as_i64().map(|p| p as i32)).collect();
+    let ask = |args: &[String]| ask_obsidian(Path::new(get_str(at, "runtime")), args, Path::new(get_str(at, "vault")), &owners);
+    let Some(id) = reply["id"].as_str() else { return ask(args) };
+    let code = format!(
+        "(async () => {{ const p = app.plugins; await p.disablePlugin({id:?}); await p.loadManifests(); await p.enablePlugin({id:?}); \
+         return p.plugins[{id:?}] ? 'loaded ' + p.plugins[{id:?}].manifest.version : 'not loaded'; }})()"
+    );
+    let output = ask(&["eval".into(), format!("code={code}")])?;
+    if !output.contains("loaded ") || output.contains("not loaded") {
+        bail!("{id} did not load after the reload: {}", output.trim());
+    }
+    Ok(format!("reloaded {id}: {}\n", output.trim().trim_start_matches("=> ")))
 }
 
 /// What `obsidian` starts as: bring the profile, the vault's own config folder and the plugin up to
@@ -200,10 +234,9 @@ pub fn prepare(argv: &[String]) -> Result<()> {
     if !settings.is_object() {
         settings = json!({});
     }
-    let id = |vault: &Path| hex(&Sha256::digest(vault.display().to_string().as_bytes()))[..16].to_owned();
     if let Some(vaults) = settings.as_object_mut().unwrap().entry("vaults").or_insert_with(|| json!({})).as_object_mut() {
         for vault in [scratch.as_path(), notes] {
-            vaults.entry(id(vault)).or_insert_with(|| json!({"path": vault.display().to_string(), "ts": (epoch() * 1000.0) as i64}));
+            vaults.entry(vault_id(vault)).or_insert_with(|| json!({"path": vault.display().to_string(), "ts": (epoch() * 1000.0) as i64}));
         }
     }
     settings["cli"] = true.into();
@@ -219,9 +252,14 @@ pub fn prepare(argv: &[String]) -> Result<()> {
     if !plugin.is_empty() {
         install_plugin(Path::new(plugin), &config, state, notes)?;
     }
-    override_config(&profile, &scratch, &id(notes), &agent_config(root))?;
+    override_config(&profile, &scratch, &vault_id(notes), &agent_config(root))?;
     let args = obsidian_args(&profile, notes);
     Err(Command::new(&args[0]).args(&args[1..]).exec().into())
+}
+
+/// What the profile's obsidian.json calls a vault.
+fn vault_id(vault: &Path) -> String {
+    hex(&Sha256::digest(vault.display().to_string().as_bytes()))[..16].to_owned()
 }
 
 fn obsidian_args(profile: &Path, vault: &Path) -> Vec<String> {
@@ -285,11 +323,14 @@ fn override_config(profile: &Path, scratch: &Path, notes_id: &str, config: &str)
     Ok(())
 }
 
-/// One command to the CLI of an Obsidian whose process group is one of OWNERS.
-fn ask_obsidian(runtime: &Path, args: &[String], cwd: &Path, owners: &[i32]) -> Result<String> {
+/// One command to the CLI of an Obsidian whose process group is one of OWNERS, for this VAULT. It
+/// goes by its id, since by the working directory Obsidian takes the first vault that holds it: with
+/// a vault above the scratch one, that is the real one, before it has its override.
+fn ask_obsidian(runtime: &Path, args: &[String], vault: &Path, owners: &[i32]) -> Result<String> {
+    const PATIENCE: u64 = 60;
     let mut cli =
         UnixStream::connect(runtime.join(".obsidian-cli.sock")).map_err(|e| anyhow!("the private Obsidian doesn't answer its CLI yet: {e}"))?;
-    cli.set_read_timeout(Some(Duration::from_secs(15)))?;
+    cli.set_read_timeout(Some(Duration::from_secs(PATIENCE)))?;
     cli.set_write_timeout(Some(Duration::from_secs(15)))?;
     let (peer, uid) = peer_cred(cli.as_raw_fd())?;
     // Electron rewrites its process title/environment memory, so /proc/PID/environ
@@ -297,11 +338,15 @@ fn ask_obsidian(runtime: &Path, args: &[String], cwd: &Path, owners: &[i32]) -> 
     if uid != unsafe { libc::getuid() } || !owners.contains(&unsafe { libc::getpgid(peer) }) {
         bail!("Obsidian CLI peer is not an owned private-session process");
     }
-    let msg = json!({"argv": args, "tty": false, "cwd": cwd.display().to_string()});
+    let argv: Vec<String> = [format!("vault={}", vault_id(vault))].into_iter().chain(args.iter().cloned()).collect();
+    let msg = json!({"argv": argv, "tty": false, "cwd": vault.display().to_string()});
     cli.write_all(format!("{msg}\n").as_bytes())?;
     const MOST: u64 = 1024 * 1024;
     let mut output = Vec::new();
-    cli.take(MOST + 1).read_to_end(&mut output)?;
+    cli.take(MOST + 1).read_to_end(&mut output).map_err(|e| match e.kind() {
+        std::io::ErrorKind::WouldBlock => anyhow!("Obsidian gave no answer within {PATIENCE} s; it may still be at it"),
+        _ => e.into(),
+    })?;
     if output.len() as u64 > MOST {
         bail!("Obsidian CLI output exceeds 1 MiB");
     }
@@ -345,10 +390,18 @@ mod tests {
         assert!(install_plugin(&plugin, &config, &state, &dir).is_err());
         assert!(plugin_dir(&["--plugin-dir".into(), dir.join("nope").display().to_string()], "obsidian", &state).is_err());
         assert!(plugin_dir(&["--plugin-dir".into(), config.display().to_string()], "obsidian", &state).is_err(), "no main.js");
+        // A plugin linked to its source from both config folders.
+        let copy = dir.join("copy/plugins");
+        fs::create_dir_all(&copy).unwrap();
+        for at in [config.join("plugins/linked"), copy.join("linked")] {
+            std::os::unix::fs::symlink(&plugin, at).unwrap();
+        }
         std::os::unix::fs::symlink("/nowhere", config.join("plugins/dangling")).unwrap();
         fs::write(config.join("workspace.json"), "{}").unwrap();
         copy_tree(&config, &dir.join("copy")).unwrap();
         assert!(dir.join("copy/plugins/doc-works/main.js").is_file() && !dir.join("copy/workspace.json").exists());
+        assert!(copy.join("linked/main.js").is_file() && !copy.join("linked").is_symlink());
+        assert_eq!(fs::read_to_string(plugin.join("main.js")).unwrap(), "module.exports = {}", "its source is left alone");
         assert!(copy_tree(&dir.join("gone"), &dir.join("copy")).unwrap_err().to_string().contains("gone"));
         let _ = fs::remove_dir_all(&dir);
     }

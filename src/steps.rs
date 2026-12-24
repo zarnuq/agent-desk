@@ -351,10 +351,11 @@ pub fn ask(message: &str, wait: bool, timeout: f64, control_only: bool) -> Resul
 
 /// A request to an Obsidian that may have started just now: its window is up seconds before its
 /// CLI answers, and that before it knows all of its commands.
-pub fn when_loaded(command: &str, args: &[String]) -> Result<Value> {
+pub fn when_loaded(command: &str, args: &[String]) -> Result<String> {
+    let ask = |command: &str, args: &[String]| crate::desktop::ask_allowed(&connected(request(command, args))?, args);
     let until = monotonic() + 10.0;
     loop {
-        let result = connected(request(command, args));
+        let result = ask(command, args);
         let Err(e) = &result else { return result };
         let e = e.to_string();
         let unknown = e.contains("Command \"") && e.contains("\" not found");
@@ -362,9 +363,9 @@ pub fn when_loaded(command: &str, args: &[String]) -> Result<Value> {
             return result;
         }
         if unknown {
-            let ready = request("obsidian-cli", &strings(&["eval", "code=app.workspace.layoutReady"]));
-            if ready.is_ok_and(|r| get_str(&r, "output").contains("true")) {
-                return connected(request(command, args)); // all there now: really unknown, or was just late
+            let ready = ask("obsidian-cli", &strings(&["eval", "code=app.workspace.layoutReady"]));
+            if ready.is_ok_and(|r| r.contains("true")) {
+                return ask(command, args); // all there now: really unknown, or was just late
             }
         }
         sleep(0.25);
@@ -386,8 +387,7 @@ pub fn obsidian_reveal(path: &str) -> Result<(i64, i64)> {
         Value::from(path)
     );
     let out = when_loaded("obsidian-cli", &strings(&["eval", &format!("code={code}")]))?;
-    let output = get_str(&out, "output");
-    let line = output.lines().find_map(|l| l.strip_prefix("=> ")).unwrap_or("null");
+    let line = out.lines().find_map(|l| l.strip_prefix("=> ")).unwrap_or("null");
     let mut point: Value = if ["null", "undefined", ""].contains(&line) { Value::Null } else { serde_json::from_str(line)? };
     if let Value::String(s) = &point {
         point = serde_json::from_str(s)?;

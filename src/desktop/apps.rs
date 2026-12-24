@@ -57,6 +57,7 @@ impl Desktop {
         let id = self.spawn_in(&argv, &env, "app-new", &cwd).inspect_err(|_| drop(fs::remove_file(&log)))?;
         let app = self.procs.get(id)?;
         (app.app, app.program, app.kitty) = (true, program, terminal);
+        app.obsidian = command == "obsidian";
         let pid = app.pid();
         if throwaway {
             throwaway::named(&self.root, &overlay, pid)?;

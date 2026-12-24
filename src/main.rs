@@ -304,7 +304,11 @@ fn plugin_dir(p: &Parsed) -> Result<Vec<String>> {
 /// Everything that is one request to the supervisor.
 fn supervisor_command(name: &str, p: &Parsed) -> Result<i32> {
     let args = request_args(name, p)?;
-    let result = if name.starts_with("obsidian-") { steps::when_loaded(name, &args)? } else { connected(request(name, &args))? };
+    if name.starts_with("obsidian-") {
+        print!("{}", steps::when_loaded(name, &args)?);
+        return Ok(0);
+    }
+    let result = connected(request(name, &args))?;
     match name {
         "windows" if p.flag("--json") => println!("{result}"),
         "windows" => {
@@ -323,7 +327,6 @@ fn supervisor_command(name: &str, p: &Parsed) -> Result<i32> {
             print!("{}", get_str(&result, "output"));
             return Ok(result["code"].as_i64().unwrap_or(1) as i32);
         }
-        "obsidian-cli" | "obsidian-reload" => print!("{}", get_str(&result, "output")),
         // Keep what is held elsewhere: `eval` replaces the variable.
         "claim" => println!("export AGENT_DESK_CLAIM={}", sessions::add_token(get_str(&result, "token"))),
         "record" | "shot" => println!("{}", get_str(&result, "path")),
