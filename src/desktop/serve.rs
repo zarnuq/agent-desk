@@ -148,7 +148,11 @@ struct Server<'a> {
 
 impl<'a> Server<'a> {
     fn new(desktop: &'a mut Desktop) -> Result<Self> {
-        let listener = UnixListener::bind(desktop.root.join("control.sock"))?;
+        // Under its name only once it listens: between the two, a client was refused.
+        let (new, path) = (desktop.root.join("control.new"), desktop.root.join("control.sock"));
+        let _ = fs::remove_file(&new);
+        let listener = UnixListener::bind(&new)?;
+        fs::rename(&new, &path)?;
         listener.set_nonblocking(true)?;
         let (now, reach) = (Instant::now(), reach_events(&desktop.root));
         Ok(Self {
