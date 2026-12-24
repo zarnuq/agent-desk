@@ -545,7 +545,7 @@ impl Browser {
     fn tab_index(&self, word: &str) -> Result<usize> {
         match word.parse::<usize>().ok().filter(|i| *i < self.handles.len()) {
             Some(i) => Ok(i),
-            None => usage(format!("no tab {word}; there are 0..{}", self.handles.len() - 1)),
+            None => usage(format!("no tab {word}; {}", numbered("tab", self.handles.len()))),
         }
     }
 
@@ -782,7 +782,7 @@ impl Browser {
             return Ok(all.iter().enumerate().map(line).collect::<Vec<_>>().join("\n"));
         }
         let Some(table) = all.get(which.unwrap_or(0)) else {
-            return stale(format!("no table {}; there are 0..{}", which.unwrap_or(0), all.len() - 1));
+            return stale(format!("no table {}; {}", which.unwrap_or(0), numbered("table", all.len())));
         };
         let rows = rows(table);
         let shown = &rows[..rows.len().min(limit)];
@@ -802,6 +802,15 @@ impl Browser {
             return refused("text holds WebDriver key codes (U+E000-U+F8FF); send keys with `key`");
         }
         Ok(())
+    }
+}
+
+/// What numbers there are of something counted from 0.
+fn numbered(what: &str, count: usize) -> String {
+    match count {
+        0 => format!("there is no {what}"),
+        1 => format!("the only {what} is 0"),
+        n => format!("{what}s are numbered 0 to {}", n - 1),
     }
 }
 
