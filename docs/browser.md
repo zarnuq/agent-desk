@@ -49,6 +49,17 @@ used; Firefox takes the next command once the load is over (30 s at most, then a
 `agent-desk key Escape` stops it. Commands on one browser wait for each other, so a long `wait`
 holds up the next.
 
+- **Moving on:** `back`, `forward` and `reload` work as in any browser.
+- **Tabs:** `tabs` numbers them from 0, with `*` at the one in use. `tab N` switches, `close [N]`
+  closes one, but never the last. When a press opens a tab the answer gives its number, and
+  commands stay where they were until `tab N`. `open --new-tab URL` opens one and goes there.
+- **Frames:** commands see one frame at a time, at first the page itself. `frames` lists the iframes,
+  `frame N` works inside one from then on (`N/M` for one inside another), and `frame top` goes back.
+  If the frame goes away, the next answer says that you are back in the page.
+- **Scrolling:** `scroll [down|up|top|bottom] [PAGES]` says how far it went, and whether the page
+  loaded more. `--control N` scrolls the list that control is in, and `--to TEXT` brings that text
+  into view.
+
 ## Using controls
 
 - **Numbers** stay with their control and are never reused for another. When a page gives a
@@ -63,6 +74,8 @@ holds up the next.
 - **`fill`** checks every field before typing any, so a bad value leaves the form untouched.
   Each field is read back; one that a mask rewrote is a `MISMATCH` and exit 1. It never
   submits: `press` the button. `--json FILE|-` takes the fields as JSON.
+- **`type`** goes into the field that has the focus. `--clear` replaces what it holds. Monaco, Ace and
+  CodeMirror need `--editor`, which pastes, because they add brackets of their own to typed text.
 - **`upload`** sets files on a file input, or on the button or label that belongs to it.
 - **`hover`** reports what appeared. It lasts until the next pointer action.
 - **`drag`** works for sliders, sortables and HTML5 drag and drop.
