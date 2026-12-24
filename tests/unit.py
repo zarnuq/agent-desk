@@ -1,10 +1,12 @@
 """Checks that need no desktop: python3 tests/unit.py"""
+import json
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
 from browser import (Usage, engine_of, unpacked_id, drag_steps, format_a11y, format_console, tab_stuck, format_net, format_responsive, parse_widths, normalize_url, parse_fill, parse_storage,  # noqa: E402
-                     describe, render_report, upload_files, default_profile, session_name)
+                     describe, render_report, upload_files, default_profile, session_name, Browser)
 
 CASES = {
     'localhost': 'http://localhost',
@@ -241,6 +243,34 @@ if [engine_of(b) for b in ('chromium', '/usr/bin/google-chrome-stable', 'firefox
     failed += 1
     print('FAIL engine_of')
 print('chromium helpers checked')
+
+# Which browser `start` picks: Firefox unless asked, never what a dead one left in browser.json
+with tempfile.TemporaryDirectory() as tmp:
+    def start_with(info, alive, stop_first=False, **kw):
+        (Path(tmp) / 'browser.json').write_text(json.dumps(info))
+        b = Browser(tmp, None, None, port=1)
+        b.running = lambda: alive and bool(b.info.get('pid'))
+        b.launch = lambda wanted, binary, *rest: (binary or b.info.get('binary') or 'firefox', b.info.get('profile'))
+        if stop_first:  # what `signin` does between its restarts
+            b.info = {k: v for k, v in b.info.items() if k != 'pid'}
+        try:
+            return b.start(**kw)
+        except RuntimeError as error:
+            return str(error)
+    old = {'pid': 1, 'port': 1, 'binary': 'chromium', 'engine': 'chromium', 'profile': '/p', 'plain': False}
+    for got, want in (
+            (start_with({}, False), ('firefox', None)),
+            (start_with(old, False), ('firefox', None)),
+            (start_with({**old, 'binary': 'zen-browser', 'engine': None}, False), ('firefox', None)),
+            (start_with(old, False, binary='chromium'), ('chromium', None)),
+            (start_with(old, False, stop_first=True), ('chromium', '/p')),
+            (start_with(old, True), 'running chromium pid 1 port 1'),
+            (start_with(old, True, binary='/usr/bin/chromium'), 'running chromium pid 1 port 1'),
+            (start_with(old, True, binary='firefox'), 'running chromium; `browser stop` first')):
+        if got != want:
+            failed += 1
+            print(f'FAIL browser choice: {got!r}, want {want!r}')
+print('browser choice checked')
 
 base = Path('/run/user/1/agent-desk')
 if session_name(base) or session_name(base / 'sessions' / 'x') != 'x' \

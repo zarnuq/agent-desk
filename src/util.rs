@@ -115,6 +115,11 @@ pub fn state_dir() -> PathBuf {
     env_dir("XDG_STATE_HOME", ".local/state").join("agent-desk")
 }
 
+/// `~/.config/agent-desk`: the pane's style.css.
+pub fn config_dir() -> PathBuf {
+    env_dir("XDG_CONFIG_HOME", ".config").join("agent-desk")
+}
+
 /// The host's config/cache dirs. Reach runs with private ones (its config),
 /// but apps must read the user's real GTK/dconf/fontconfig/app settings.
 pub fn app_dirs() -> [(&'static str, String); 2] {

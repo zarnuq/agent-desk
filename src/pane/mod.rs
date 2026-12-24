@@ -12,8 +12,10 @@
 mod apps;
 mod icons;
 pub mod rfb;
+mod theme;
 
 use crate::util::{base_of, check_name, home, runtime, session_names, session_of, session_root, supervisor_alive, MAIN};
+use theme::theme;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -34,24 +36,9 @@ use eframe::egui::{
 };
 use serde_json::Value;
 
-// Catppuccin Mocha, Mauve accent.
 /// Apps menu icons: drawn at ICON_SIZE points, rendered at twice that for HiDPI.
 const ICON_SIZE: f32 = 18.0;
 const ICON_PX: u32 = 36;
-const CRUST: Color32 = Color32::from_rgb(0x11, 0x11, 0x1b);
-const MANTLE: Color32 = Color32::from_rgb(0x18, 0x18, 0x25);
-const BASE: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x2e);
-const SURFACE0: Color32 = Color32::from_rgb(0x31, 0x32, 0x44);
-const SURFACE1: Color32 = Color32::from_rgb(0x45, 0x47, 0x5a);
-const OVERLAY0: Color32 = Color32::from_rgb(0x6c, 0x70, 0x86);
-const OVERLAY1: Color32 = Color32::from_rgb(0x7f, 0x84, 0x9c);
-const SUBTEXT0: Color32 = Color32::from_rgb(0xa6, 0xad, 0xc8);
-const TEXT: Color32 = Color32::from_rgb(0xcd, 0xd6, 0xf4);
-const MAUVE: Color32 = Color32::from_rgb(0xcb, 0xa6, 0xf7);
-const BLUE: Color32 = Color32::from_rgb(0x89, 0xb4, 0xfa);
-const GREEN: Color32 = Color32::from_rgb(0xa6, 0xe3, 0xa1);
-const PEACH: Color32 = Color32::from_rgb(0xfa, 0xb3, 0x87);
-const RED: Color32 = Color32::from_rgb(0xf3, 0x8b, 0xa8);
 
 const BUTTON_LEFT: u8 = 1;
 const BUTTON_MIDDLE: u8 = 2;
@@ -301,35 +288,35 @@ impl Session {
     /// The tab's dot: the headline's state in one colour.
     fn color(&self) -> Color32 {
         if !self.running {
-            OVERLAY0
+            theme().overlay0
         } else if self.manual {
-            MAUVE
+            theme().mauve
         } else if self.paused() {
-            PEACH
+            theme().peach
         } else if self.working() {
-            GREEN
+            theme().green
         } else {
-            BLUE
+            theme().blue
         }
     }
 
     fn headline(&self) -> (String, Color32) {
         if !self.running {
-            return ("Agent desktop is off".into(), OVERLAY1);
+            return ("Agent desktop is off".into(), theme().overlay1);
         }
         if self.manual {
-            return ("You have control".into(), MAUVE);
+            return ("You have control".into(), theme().mauve);
         }
         if self.paused() {
-            return (format!("{} is stopped", self.agent_name()), PEACH);
+            return (format!("{} is stopped", self.agent_name()), theme().peach);
         }
         match self.last_action() {
             Some(a) if self.working() => {
                 let who = clip(&a.by.clone().unwrap_or_else(|| self.agent_name()), 24);
-                (format!("{who} is working \u{b7} {}", clip(&a.text, 60)), GREEN)
+                (format!("{who} is working \u{b7} {}", clip(&a.text, 60)), theme().green)
             }
-            Some(a) => (format!("{} is idle \u{b7} {}: {}", self.agent_name(), ago(now_epoch() - a.t), clip(&a.text, 48)), TEXT),
-            None => (format!("{} is idle", self.agent_name()), TEXT),
+            Some(a) => (format!("{} is idle \u{b7} {}: {}", self.agent_name(), ago(now_epoch() - a.t), clip(&a.text, 48)), theme().text),
+            None => (format!("{} is idle", self.agent_name()), theme().text),
         }
     }
 
@@ -381,7 +368,7 @@ impl Session {
                     None => "Connecting to the agent desktop…".to_owned(),
                 }
             };
-            ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(15.0), OVERLAY1);
+            ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(15.0), theme().overlay1);
             return None;
         };
         let scale = (area.width() / size[0] as f32).min(area.height() / size[1] as f32).max(0.01);
@@ -454,6 +441,8 @@ struct App {
     /// Icon name -> texture (None: not found or unreadable), filled a few per frame.
     app_icons: HashMap<String, Option<egui::TextureHandle>>,
     icon_themes: Vec<String>,
+    /// The user's style.css as last applied.
+    css: Option<String>,
     /// Windows (session, id) whose close was asked, dimmed until they leave the list (or 5 s pass).
     closing: HashMap<(String, i64), Instant>,
     show_logs: bool,
@@ -480,8 +469,11 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, base: PathBuf, first: String) -> Self {
+        let css = theme::read_user();
+        theme::apply(css.as_deref());
         style(&cc.egui_ctx);
         Self {
+            css,
             sessions: vec![Session::new(&base, MAIN, &cc.egui_ctx)],
             base,
             cur: 0,
@@ -556,6 +548,7 @@ impl App {
         }
         self.next_poll = Instant::now() + Duration::from_millis(500);
         self.sync_sessions(ctx);
+        self.sync_style(ctx);
         let failed = self.action_error.lock().unwrap().is_some();
         for s in &mut self.sessions {
             s.poll(failed);
@@ -572,6 +565,17 @@ impl App {
         if let Some(i) = self.open_next.as_deref().and_then(|n| self.index_of(n)) {
             self.open_next = None;
             self.select(i);
+        }
+    }
+
+    /// The look follows style.css: edited, replaced or removed.
+    fn sync_style(&mut self, ctx: &egui::Context) {
+        let css = theme::read_user();
+        if css != self.css {
+            theme::apply(css.as_deref());
+            style(ctx);
+            self.difference = None; // its marks are painted in the old red
+            self.css = css;
         }
     }
 
@@ -916,7 +920,7 @@ impl App {
             (Mode::Compare, Some(other)) => self.compare(ui, other),
             (Mode::Compare, None) => {
                 let at = ui.available_rect_before_wrap().center();
-                ui.painter().text(at, egui::Align2::CENTER_CENTER, "Start a second session with + to compare it with this one.", FontId::proportional(15.0), OVERLAY1);
+                ui.painter().text(at, egui::Align2::CENTER_CENTER, "Start a second session with + to compare it with this one.", FontId::proportional(15.0), theme().overlay1);
             }
             (Mode::Single, _) => {
                 let area = ui.available_rect_before_wrap();
@@ -937,7 +941,7 @@ impl App {
         let (mut hovered, mut keys) = (false, false);
         for (i, s) in screens.iter().enumerate() {
             let response = ui.interact(s.rect, ui.scope_id().with(("screen", i)), Sense::click_and_drag());
-            ui.painter().rect_stroke(s.rect.expand(1.0), CornerRadius::ZERO, Stroke::new(2.0, MAUVE), egui::StrokeKind::Outside);
+            ui.painter().rect_stroke(s.rect.expand(1.0), CornerRadius::ZERO, Stroke::new(2.0, theme().mauve), egui::StrokeKind::Outside);
             // Keyboard focus goes to the view when it is pressed or nothing else holds it
             // (the runner field keeps its keys), Tab, arrows and Escape included.
             let pressed = response.is_pointer_button_down_on();
@@ -973,7 +977,7 @@ impl App {
         let live: Vec<usize> = (0..self.sessions.len()).filter(|&i| self.sessions[i].running).collect();
         let area = ui.available_rect_before_wrap();
         if live.is_empty() {
-            ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, "No session is running. Start one with +.", FontId::proportional(15.0), OVERLAY1);
+            ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, "No session is running. Start one with +.", FontId::proportional(15.0), theme().overlay1);
             return;
         }
         let columns = (live.len() as f32).sqrt().ceil() as usize;
@@ -985,12 +989,12 @@ impl App {
             let tile = Rect::from_min_size(at, cell).shrink(6.0);
             let response = ui.interact(tile, ui.scope_id().with(("tile", i)), Sense::click());
             let s = &mut self.sessions[i];
-            ui.painter().rect_filled(tile, CornerRadius::ZERO, MANTLE);
+            ui.painter().rect_filled(tile, CornerRadius::ZERO, theme().mantle);
             let (headline, _) = s.headline();
             let caption = Rect::from_min_size(tile.min, Vec2::new(tile.width(), CAPTION));
             caption_text(ui, caption, s.color(), &s.name, &headline);
             s.paint(ui, Rect::from_min_max(Pos2::new(tile.min.x, caption.max.y), tile.max).shrink(4.0));
-            let edge = if response.hovered() { MAUVE } else { SURFACE1 };
+            let edge = if response.hovered() { theme().mauve } else { theme().surface1 };
             ui.painter().rect_stroke(tile, CornerRadius::ZERO, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
             if response.clicked() {
                 open = Some(i);
@@ -1027,7 +1031,7 @@ impl App {
                     if let Some([x0, y0, x1, y1]) = d.bounds {
                         let at = |x: usize, y: usize| s.rect.min + Vec2::new(x as f32, y as f32) * s.scale;
                         let bounds = Rect::from_min_max(at(x0, y0), at(x1, y1)).expand(3.0);
-                        ui.painter().rect_stroke(bounds, CornerRadius::ZERO, Stroke::new(1.5, RED), egui::StrokeKind::Outside);
+                        ui.painter().rect_stroke(bounds, CornerRadius::ZERO, Stroke::new(1.5, theme().red), egui::StrokeKind::Outside);
                     }
                 }
             }
@@ -1076,7 +1080,7 @@ impl App {
     /// Compare's controls and verdict.
     fn compare_bar(&mut self, ui: &mut egui::Ui) {
         let Some(other) = self.other_index() else { return };
-        ui.label(RichText::new(format!("{} with", self.session().name)).color(SUBTEXT0));
+        ui.label(RichText::new(format!("{} with", self.session().name)).color(theme().subtext0));
         let mut chosen = self.sessions[other].name.clone();
         egui::ComboBox::from_id_salt("compare-with").selected_text(&chosen).show_ui(ui, |ui| {
             for (_, s) in self.sessions.iter().enumerate().filter(|(i, _)| *i != self.cur) {
@@ -1090,11 +1094,11 @@ impl App {
         ui.toggle_value(&mut self.mirror, "Drive both")
             .on_hover_text("Take over both sessions and send your mouse and keyboard to each");
         let verdict = match self.difference.as_ref() {
-            None => ("not connected".into(), OVERLAY1),
+            None => ("not connected".into(), theme().overlay1),
             Some(d) => match d.share {
-                None => ("different desktop sizes".into(), PEACH),
-                Some(0.0) => ("identical".into(), GREEN),
-                Some(x) => (format!("{} of pixels differ", percent(x)), RED),
+                None => ("different desktop sizes".into(), theme().peach),
+                Some(0.0) => ("identical".into(), theme().green),
+                Some(x) => (format!("{} of pixels differ", percent(x)), theme().red),
             },
         };
         ui.label(RichText::new(verdict.0).strong().color(verdict.1));
@@ -1105,18 +1109,18 @@ impl App {
         let (mut open, mut remove) = (None, None);
         for (i, s) in self.sessions.iter().enumerate() {
             let selected = i == self.cur && self.mode != Mode::Grid;
-            egui::Frame::new().fill(if selected { SURFACE1 } else { SURFACE0 }).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+            egui::Frame::new().fill(if selected { theme().surface1 } else { theme().surface0 }).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                 ui.painter().rect_filled(dot, CornerRadius::ZERO, s.color());
-                let color = if selected { TEXT } else if s.running { SUBTEXT0 } else { OVERLAY0 };
+                let color = if selected { theme().text } else if s.running { theme().subtext0 } else { theme().overlay0 };
                 let tab = ui.add(egui::Button::new(RichText::new(&s.name).color(color)).frame(false));
                 let key = if i < 9 { format!("\nCtrl+Alt+{}", i + 1) } else { String::new() };
                 if tab.on_hover_text(format!("{}{key}", s.headline().0)).clicked() {
                     open = Some(i);
                 }
                 if !s.running && s.name != MAIN {
-                    let gone = egui::Button::new(RichText::new("\u{d7}").color(OVERLAY1)).frame(false);
+                    let gone = egui::Button::new(RichText::new("\u{d7}").color(theme().overlay1)).frame(false);
                     if ui.add_enabled(!busy, gone).on_hover_text("Remove this stopped session and its logs (browser profiles stay)").clicked() {
                         remove = Some(s.name.clone());
                     }
@@ -1137,7 +1141,7 @@ impl App {
                 let name = self.new_name.trim().to_owned();
                 let problem = check_name(&name).err().map(|_| "a-z 0-9 - _, at most 24").or(self.index_of(&name).map(|_| "already there"));
                 if let Some(p) = problem.filter(|_| !name.is_empty()) {
-                    ui.label(RichText::new(p).color(PEACH));
+                    ui.label(RichText::new(p).color(theme().peach));
                 }
                 let go = ui.add_enabled(problem.is_none(), egui::Button::new("Start")).clicked();
                 if problem.is_none() && (go || ui.input(|i| i.key_pressed(Key::Enter))) {
@@ -1165,8 +1169,8 @@ impl App {
         let mut act = |parts: &[&str]| action = Some(parts.iter().map(|p| p.to_string()).collect());
         for desktop in desktops_shown(&windows, current) {
             let here = Some(desktop) == current;
-            let number = egui::Button::new(RichText::new(desktop.to_string()).strong().color(if here { BASE } else { SUBTEXT0 }))
-                .fill(if here { MAUVE } else { MANTLE })
+            let number = egui::Button::new(RichText::new(desktop.to_string()).strong().color(if here { theme().base } else { theme().subtext0 }))
+                .fill(if here { theme().mauve } else { theme().mantle })
                 .small();
             if ui.add_enabled(live, number).on_hover_text(format!("Show desktop {desktop}")).clicked() {
                 act(&["desktop", &desktop.to_string()]);
@@ -1174,9 +1178,9 @@ impl App {
             for w in windows.iter().filter(|w| w.desktop == desktop) {
                 let key = (name.clone(), w.id);
                 let closing = self.closing.contains_key(&key);
-                egui::Frame::new().fill(SURFACE0).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
+                egui::Frame::new().fill(theme().surface0).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let color = if closing || !here { OVERLAY1 } else if w.focused { MAUVE } else { SUBTEXT0 };
+                    let color = if closing || !here { theme().overlay1 } else if w.focused { theme().mauve } else { theme().subtext0 };
                     let title = if closing { format!("{} (closing…)", w.title) } else { w.title.clone() };
                     let label = ui.add_enabled(live, egui::Button::new(RichText::new(title).color(color)).frame(false));
                     label.context_menu(|ui| {
@@ -1190,7 +1194,7 @@ impl App {
                     if label.on_hover_text("Focus this window; right click to send it to another desktop").clicked() {
                         act(&["focus", &w.id.to_string()]);
                     }
-                    let close = egui::Button::new(RichText::new("\u{d7}").color(OVERLAY1)).frame(false);
+                    let close = egui::Button::new(RichText::new("\u{d7}").color(theme().overlay1)).frame(false);
                     if ui.add_enabled(live && !closing, close).on_hover_text("Close this window").clicked() {
                         self.closing.insert(key, Instant::now());
                         act(&["close", &w.id.to_string()]);
@@ -1209,26 +1213,26 @@ impl App {
         ui.label(RichText::new("What the agent did").strong().size(15.0));
         ui.add_space(6.0);
         if self.session().activity.is_empty() {
-            ui.label(RichText::new("Nothing yet.").color(OVERLAY1));
+            ui.label(RichText::new("Nothing yet.").color(theme().overlay1));
             return;
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let font = FontId::proportional(13.5);
             for a in self.session().activity.iter().rev() {
                 ui.horizontal_top(|ui| {
-                    ui.label(RichText::new(local_time(a.t)).monospace().color(OVERLAY1));
+                    ui.label(RichText::new(local_time(a.t)).monospace().color(theme().overlay1));
                     let mut job = LayoutJob::default();
                     let fmt = |color| TextFormat { font_id: font.clone(), color, ..Default::default() };
                     match a.who.as_str() {
                         "you" => {
-                            job.append("You ", 0.0, fmt(BLUE));
-                            job.append(&a.text, 0.0, fmt(TEXT));
+                            job.append("You ", 0.0, fmt(theme().blue));
+                            job.append(&a.text, 0.0, fmt(theme().text));
                         }
-                        "system" => job.append(&a.text, 0.0, fmt(OVERLAY1)),
-                        _ => job.append(&a.text, 0.0, fmt(TEXT)),
+                        "system" => job.append(&a.text, 0.0, fmt(theme().overlay1)),
+                        _ => job.append(&a.text, 0.0, fmt(theme().text)),
                     }
                     if let Some(e) = &a.error {
-                        job.append(&format!("  refused: {e}"), 0.0, fmt(RED));
+                        job.append(&format!("  refused: {e}"), 0.0, fmt(theme().red));
                     }
                     job.wrap.max_width = ui.available_width();
                     let label = ui.add(egui::Label::new(job).wrap());
@@ -1259,14 +1263,14 @@ impl App {
                     ui.selectable_value(&mut self.log_name, name.clone(), name);
                 }
             });
-            ui.label(RichText::new(self.session().root.join(&self.log_name).display().to_string()).color(OVERLAY0).small());
+            ui.label(RichText::new(self.session().root.join(&self.log_name).display().to_string()).color(theme().overlay0).small());
         });
         if before != self.log_name || Instant::now() >= self.next_log_poll {
             self.log_text = tail(&self.session().root.join(&self.log_name), 64 * 1024);
             self.next_log_poll = Instant::now() + Duration::from_secs(1);
         }
         egui::ScrollArea::both().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            ui.label(RichText::new(if self.log_text.is_empty() { "(empty)" } else { &self.log_text }).monospace().color(SUBTEXT0));
+            ui.label(RichText::new(if self.log_text.is_empty() { "(empty)" } else { &self.log_text }).monospace().color(theme().subtext0));
         });
     }
 }
@@ -1289,16 +1293,16 @@ impl eframe::App for App {
             }
         }
 
-        egui::Panel::top("title").frame(egui::Frame::new().fill(MANTLE).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
+        egui::Panel::top("title").frame(egui::Frame::new().fill(theme().mantle).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.spacing_mut().interact_size.y = ROW;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Agent desk").strong().size(16.0).color(TEXT));
+                ui.label(RichText::new("Agent desk").strong().size(16.0).color(theme().text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let toggle = ui.add_enabled(!busy, Toggle(on)).on_hover_text(if on { "Stop this session's desktop" } else { "Start this session's desktop" });
                     if toggle.clicked() {
                         self.run_action(&ctx, if on { &["stop"] } else { &["start"] }, false);
                     }
-                    ui.label(RichText::new(format!("{} {}", self.session().name, if on { "on" } else { "off" })).color(TEXT));
+                    ui.label(RichText::new(format!("{} {}", self.session().name, if on { "on" } else { "off" })).color(theme().text));
                     if busy {
                         ui.spinner();
                     }
@@ -1319,13 +1323,13 @@ impl eframe::App for App {
         });
 
         if self.mode != Mode::Grid {
-            egui::Panel::top("windows").frame(egui::Frame::new().fill(MANTLE).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 })).show(ui, |ui| {
+            egui::Panel::top("windows").frame(egui::Frame::new().fill(theme().mantle).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 })).show(ui, |ui| {
                 ui.spacing_mut().interact_size.y = ROW;
                 egui::ScrollArea::horizontal().show(ui, |ui| ui.horizontal(|ui| self.windows_row(ui, busy)));
             });
         }
 
-        egui::Panel::top("toolbar").frame(egui::Frame::new().fill(BASE).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
+        egui::Panel::top("toolbar").frame(egui::Frame::new().fill(theme().base).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (headline, color) = self.session().headline();
                 let label = ui.label(RichText::new(headline).strong().size(15.0).color(color));
@@ -1364,7 +1368,7 @@ impl eframe::App for App {
                         let mut budget = 6; // icon decodes per frame, so opening the menu never stalls
                         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                             if shown.is_empty() {
-                                ui.label(RichText::new("no matching apps").color(OVERLAY0));
+                                ui.label(RichText::new("no matching apps").color(theme().overlay0));
                             }
                             for app in &shown {
                                 if !self.app_icons.contains_key(&app.icon) && budget > 0 {
@@ -1410,17 +1414,17 @@ impl eframe::App for App {
                     self.apps.clear(); // re-read on every open: new installs show up
                 }
                 if let Some(e) = self.action_error.lock().unwrap().clone() {
-                    ui.label(RichText::new(e).color(RED));
+                    ui.label(RichText::new(e).color(theme().red));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let live = on && !busy;
                     if self.in_control() {
-                        let hand_back = egui::Button::new(RichText::new("Hand back").color(BASE).strong()).fill(MAUVE);
+                        let hand_back = egui::Button::new(RichText::new("Hand back").color(theme().base).strong()).fill(theme().mauve);
                         if ui.add_enabled(live, hand_back).on_hover_text("Stop sending your input and resume the agent (Ctrl+Alt+Space)").clicked() {
                             self.toggle_control(&ctx);
                         }
                     } else {
-                        let take = egui::Button::new(RichText::new("Take over").color(BASE).strong()).fill(MAUVE);
+                        let take = egui::Button::new(RichText::new("Take over").color(theme().base).strong()).fill(theme().mauve);
                         if ui.add_enabled(live, take).on_hover_text("Pause the agent and use the desktop yourself (Ctrl+Alt+Space)").clicked() {
                             self.toggle_control(&ctx);
                         }
@@ -1443,7 +1447,7 @@ impl eframe::App for App {
         });
 
         if self.mode == Mode::Compare {
-            egui::Panel::top("compare").frame(egui::Frame::new().fill(BASE).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 })).show(ui, |ui| {
+            egui::Panel::top("compare").frame(egui::Frame::new().fill(theme().base).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 })).show(ui, |ui| {
                 ui.spacing_mut().interact_size.y = ROW;
                 ui.horizontal(|ui| self.compare_bar(ui));
             });
@@ -1453,18 +1457,18 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_size(330.0)
                 .min_size(280.0)
-                .frame(egui::Frame::new().fill(MANTLE).inner_margin(egui::Margin::symmetric(14, 8)))
+                .frame(egui::Frame::new().fill(theme().mantle).inner_margin(egui::Margin::symmetric(14, 8)))
                 .show(ui, |ui| self.history(ui));
         }
         if self.show_logs {
             egui::Panel::bottom("logs")
                 .resizable(true)
                 .default_size(220.0)
-                .frame(egui::Frame::new().fill(CRUST).inner_margin(egui::Margin::symmetric(12, 8)))
+                .frame(egui::Frame::new().fill(theme().crust).inner_margin(egui::Margin::symmetric(12, 8)))
                 .show(ui, |ui| self.logs(ui));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(CRUST).inner_margin(egui::Margin::same(8)))
+            .frame(egui::Frame::new().fill(theme().crust).inner_margin(egui::Margin::same(8)))
             .show(ui, |ui| self.view(ui));
     }
 
@@ -1481,13 +1485,13 @@ impl egui::Widget for Toggle {
         let (rect, response) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
         if ui.is_rect_visible(rect) {
             let t = ui.ctx().animate_bool(response.id, self.0);
-            let track = if self.0 { MAUVE } else { SURFACE1 };
+            let track = if self.0 { theme().mauve } else { theme().surface1 };
             ui.painter().rect_filled(rect, CornerRadius::ZERO, if response.hovered() { track.gamma_multiply(1.1) } else { track });
             let knob = Rect::from_min_size(
                 Pos2::new(egui::lerp((rect.left() + 3.0)..=(rect.right() - 17.0), t), rect.top() + 3.0),
                 Vec2::splat(14.0),
             );
-            ui.painter().rect_filled(knob, CornerRadius::ZERO, if self.0 { BASE } else { TEXT });
+            ui.painter().rect_filled(knob, CornerRadius::ZERO, if self.0 { theme().base } else { theme().text });
         }
         response
     }
@@ -1556,31 +1560,31 @@ fn key_keysym(key: Key, m: egui::Modifiers) -> Option<u32> {
 
 fn style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
-    v.panel_fill = BASE;
-    v.window_fill = BASE;
-    v.extreme_bg_color = CRUST;
-    v.faint_bg_color = SURFACE0;
-    v.text_edit_bg_color = Some(MANTLE);
-    v.hyperlink_color = BLUE;
-    v.warn_fg_color = PEACH;
-    v.error_fg_color = RED;
-    v.window_corner_radius = CornerRadius::ZERO;
-    v.menu_corner_radius = CornerRadius::ZERO;
-    v.window_stroke = Stroke::new(1.0, SURFACE1);
-    v.selection.bg_fill = SURFACE1;
-    v.selection.stroke = Stroke::new(1.0, MAUVE);
+    v.panel_fill = theme().base;
+    v.window_fill = theme().base;
+    v.extreme_bg_color = theme().crust;
+    v.faint_bg_color = theme().surface0;
+    v.text_edit_bg_color = Some(theme().mantle);
+    v.hyperlink_color = theme().blue;
+    v.warn_fg_color = theme().peach;
+    v.error_fg_color = theme().red;
+    v.window_corner_radius = theme().radius;
+    v.menu_corner_radius = theme().radius;
+    v.window_stroke = Stroke::new(1.0, theme().surface1);
+    v.selection.bg_fill = theme().surface1;
+    v.selection.stroke = Stroke::new(1.0, theme().mauve);
     for (w, fill, stroke) in [
-        (&mut v.widgets.noninteractive, BASE, SURFACE1),
-        (&mut v.widgets.inactive, SURFACE0, SURFACE0),
-        (&mut v.widgets.hovered, SURFACE1, SURFACE1),
-        (&mut v.widgets.active, SURFACE1, MAUVE),
-        (&mut v.widgets.open, SURFACE0, MAUVE),
+        (&mut v.widgets.noninteractive, theme().base, theme().surface1),
+        (&mut v.widgets.inactive, theme().surface0, theme().surface0),
+        (&mut v.widgets.hovered, theme().surface1, theme().surface1),
+        (&mut v.widgets.active, theme().surface1, theme().mauve),
+        (&mut v.widgets.open, theme().surface0, theme().mauve),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
         w.bg_stroke = Stroke::new(1.0, stroke);
-        w.fg_stroke = Stroke::new(1.0, TEXT);
-        w.corner_radius = CornerRadius::ZERO;
+        w.fg_stroke = Stroke::new(1.0, theme().text);
+        w.corner_radius = theme().radius;
         w.expansion = 0.0;
     }
     ctx.set_visuals_of(egui::Theme::Dark, v);
@@ -1629,8 +1633,8 @@ fn caption_text(ui: &egui::Ui, area: Rect, color: Color32, name: &str, state: &s
     let painter = ui.painter().with_clip_rect(area);
     let left = area.left_center() + Vec2::new(8.0, 0.0);
     painter.rect_filled(Rect::from_center_size(left + Vec2::new(4.0, 0.0), Vec2::splat(8.0)), CornerRadius::ZERO, color);
-    let named = painter.text(left + Vec2::new(14.0, 0.0), egui::Align2::LEFT_CENTER, name, FontId::proportional(14.0), TEXT);
-    painter.text(named.right_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, state, FontId::proportional(12.5), OVERLAY1);
+    let named = painter.text(left + Vec2::new(14.0, 0.0), egui::Align2::LEFT_CENTER, name, FontId::proportional(14.0), theme().text);
+    painter.text(named.right_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, state, FontId::proportional(12.5), theme().overlay1);
 }
 
 /// Desktops worth a button: those with windows, the current one, and the next free one.
@@ -1643,7 +1647,8 @@ fn desktops_shown(windows: &[Window], current: Option<i64>) -> Vec<i64> {
 /// How many pixels of two equally large screens differ (any channel by more than
 /// `compare`'s default level), the box around them, and an overlay marking them.
 fn difference(a: &[Color32], b: &[Color32], width: usize) -> (usize, Option<[usize; 4]>, Vec<Color32>) {
-    let mark = Color32::from_rgba_unmultiplied(0xf3, 0x8b, 0xa8, 0xb0);
+    let red = theme().red;
+    let mark = Color32::from_rgba_unmultiplied(red.r(), red.g(), red.b(), 0xb0);
     let mut count = 0;
     let mut bounds: Option<[usize; 4]> = None;
     let mut overlay = vec![Color32::TRANSPARENT; a.len()];

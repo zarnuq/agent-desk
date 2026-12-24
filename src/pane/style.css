@@ -1,0 +1,23 @@
+/* The agent-desk pane's default theme: Catppuccin Mocha, Mauve accent.
+   Copy this to ~/.config/agent-desk/style.css and change what you like; an open
+   pane follows the file live, and whatever it leaves out stays as here.
+
+   Only these variables are read: colours as #rgb or #rrggbb, the radius in px.
+   Other CSS is ignored. */
+:root {
+  --crust: #11111b;     /* around the desktop view, the log panel */
+  --mantle: #181825;    /* title bar, history, text fields */
+  --base: #1e1e2e;      /* toolbar, menus, text on the accent */
+  --surface0: #313244;  /* buttons */
+  --surface1: #45475a;  /* borders, hovered and selected buttons */
+  --overlay0: #6c7086;  /* faintest text */
+  --overlay1: #7f849c;  /* times, hints */
+  --subtext0: #a6adc8;  /* secondary text */
+  --text: #cdd6f4;
+  --mauve: #cba6f7;     /* the accent; you have control */
+  --blue: #89b4fa;      /* idle agent, "You" in the history */
+  --green: #a6e3a1;     /* working agent, identical screens */
+  --peach: #fab387;     /* stopped agent, warnings */
+  --red: #f38ba8;       /* errors, differing pixels */
+  --radius: 0px;        /* corners of buttons, fields and menus */
+}

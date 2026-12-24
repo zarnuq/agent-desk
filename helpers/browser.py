@@ -1021,6 +1021,10 @@ class Browser:
 
     def start(self, profile=None, binary=None, plain=False, url='about:blank', extensions=()):
         wanted = Path(profile).expanduser().absolute() if profile else None
+        if self.info.get('pid') and not self.running():
+            self.info = {}  # it died without `browser stop`: its browser and profile are no default
+        if self.running() and binary and Path(binary).name != Path(self.info.get('binary') or 'firefox').name:
+            raise RuntimeError(f"running {self.info.get('binary') or 'firefox'}; `browser stop` first")
         if extensions and engine_of(binary or self.info.get('binary')) != 'chromium':
             raise Usage('--extension needs Chromium: browser start --binary chromium --extension DIR')
         if self.running() and wanted and str(wanted) != self.info.get('profile'):
@@ -1029,7 +1033,8 @@ class Browser:
         if self.running() and extensions and want_ext != self.info.get('extensions'):
             self.stop()  # extensions load at startup only
         if self.running() and bool(self.info.get('plain')) == plain:
-            return f"running pid {self.info['pid']} port {self.info['port']}" + (' (plain)' if plain else '')
+            name = Path(self.info.get('binary') or 'firefox').name
+            return f"running {name} pid {self.info['pid']} port {self.info['port']}" + (' (plain)' if plain else '')
         if self.running():
             self.stop()
         if session_name(self.runtime) and not self.explicit:

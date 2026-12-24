@@ -104,6 +104,12 @@ reaches it), Stop / Resume agent, an on/off switch
 in the runtime dir). `view` starts it with `setsid -f`, so `stop` doesn't close
 it: it shows "off" and reconnects when the desktop comes back.
 
+**Theme:** `~/.config/agent-desk/style.css` (under `$XDG_CONFIG_HOME` if set) sets
+the pane's colours and corner radius. Start from the default,
+[`src/pane/style.css`](src/pane/style.css), which lists every variable. An open pane
+follows the file live. It is not a CSS engine: only those `--name: value` lines
+count, and an unknown name or unreadable value is reported on stderr and skipped.
+
 **Runner:** the field in the toolbar runs a command in the private session
 (`run -- sh -c LINE`, with the private display and the host's config dirs), and
 each window chip in the title bar focuses its window on click and closes it with
@@ -253,7 +259,8 @@ that cost time:
   inside the page (its cookies apply), HEAD then GET; 401/403/429 count as
   refused, not dead. Other hosts are contacted only with `--external`.
 - `browser start --binary chromium [--extension DIR]…` drives Chromium instead
-  of Firefox, with every verb unchanged. Chromium runs with its DevTools port
+  of Firefox, with every verb unchanged. The choice lasts until that browser
+  ends: the next plain `browser start` is Firefox again. Chromium runs with its DevTools port
   on 127.0.0.1 (as open to local processes as Marionette's port), and one
   chromedriver is attached to it for the browser's lifetime, so a dialog that
   opens between two commands is visible to the next one. `--extension` loads
