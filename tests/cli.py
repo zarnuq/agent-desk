@@ -154,6 +154,7 @@ def part_apps(tmp, reach):
     desk(*s, 'kill', alive)
     check('kill refuses what this desktop did not launch', 'not a running app' in desk(*s, 'kill', os.getpid(), ok=False) and 'not a running app' in desk(*s, 'kill', alive, ok=False))
     pid = desk(*s, 'run', '--wait-window', 'build', '--', *KITTY, '--title', 'build', 'sh', '-c', 'sleep .5; echo BUILD OK; sleep 60').split()[0]
+    check('a window that was open before is named', 'window 1 was open before' in desk(*s, 'run', '--wait-window', 'build', '--timeout', 1, '--', 'true', ok=False))
     check('text --wait returns the text once it is there', 'BUILD OK' in desk(*s, 'text', pid, '--wait', 'BUILD OK', '--timeout', 5))
     check('and says what is there instead', 'BUILD OK' in desk(*s, 'text', '--wait', 'nope', '--timeout', .3, ok=False))
     for name, kind in (('a.jpg', b'\xff\xd8'), ('a.png', b'\x89PNG'), ('a.ppm', b'P6')):

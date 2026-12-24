@@ -81,7 +81,13 @@ pub fn wait_window(text: &str, exact: bool, timeout: f64, pid: Option<i64>, skip
         }
         Ok(None)
     })?;
-    found.map_err(|state| anyhow!("no window matching {text:?} within {timeout} s; open: {}", window_list(&state)))
+    found.map_err(|state| {
+        // Firefox, VS Code and other apps that run once hand over to the one already running.
+        if let Some(w) = windows_of(&state).find(|w| window_matches(w, text, exact)) {
+            return anyhow!("no new window matching {text:?} within {timeout} s: window {} was open before, and the app may have handed over to it", w["id"]);
+        }
+        anyhow!("no window matching {text:?} within {timeout} s; open: {}", window_list(&state))
+    })
 }
 
 /// The exit code of an app this session started (negative: a signal), None while it runs.
