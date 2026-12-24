@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use eframe::egui::{self, Color32};
+use eframe::egui::Color32;
 
 pub struct Frame {
     pub width: usize,
@@ -19,9 +19,13 @@ pub struct Frame {
     pub pixels: Vec<Color32>,
     /// Union of regions changed since the UI last uploaded: x0, y0, x1, y1.
     pub dirty: Option<[usize; 4]>,
+    /// How many pixels those regions cover, without the space between them.
+    pub area: usize,
     /// The size changed (or a new connection began): upload the whole image.
     pub resized: bool,
     pub connected: bool,
+    /// Whole updates received at this size: 0 is still the blank frame.
+    pub updates: u64,
     pub error: Option<String>,
 }
 
@@ -48,8 +52,10 @@ impl Shared {
                 height: 0,
                 pixels: Vec::new(),
                 dirty: None,
+                area: 0,
                 resized: false,
                 connected: false,
+                updates: 0,
                 error: None,
             }),
             flow: Mutex::new(Flow { visible: true, owed: None }),
@@ -104,18 +110,19 @@ impl Shared {
 }
 
 /// Keep a connection to `socket` for the life of the process: wait for it to
-/// appear, reconnect whenever it drops (desktop stopped or restarted).
-pub fn spawn(socket: PathBuf, shared: Arc<Shared>, ctx: egui::Context) {
+/// appear, reconnect whenever it drops (desktop stopped or restarted). `notify` is
+/// called after each update and when the connection changes.
+pub fn spawn(socket: PathBuf, shared: Arc<Shared>, notify: impl Fn() + Send + 'static) {
     thread::spawn(move || while !shared.quit.load(Ordering::SeqCst) {
         if socket.exists() {
-            let result = session(&socket, &shared, &ctx);
+            let result = session(&socket, &shared, &notify);
             *shared.writer.lock().unwrap() = None;
             shared.flow.lock().unwrap().owed = None;
             let mut frame = shared.frame.lock().unwrap();
             frame.connected = false;
             frame.error = result.err().map(|e| e.to_string());
             drop(frame);
-            ctx.request_repaint();
+            notify();
         }
         thread::sleep(Duration::from_millis(500));
     });
@@ -181,7 +188,7 @@ fn check_size(width: usize, height: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn session(path: &Path, shared: &Shared, ctx: &egui::Context) -> io::Result<()> {
+fn session(path: &Path, shared: &Shared, notify: &dyn Fn()) -> io::Result<()> {
     let mut s = UnixStream::connect(path)?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     let version = read_exact::<12>(&mut s)?;
@@ -225,7 +232,7 @@ fn session(path: &Path, shared: &Shared, ctx: &egui::Context) -> io::Result<()> 
     *shared.writer.lock().unwrap() = Some(writer);
     reset(shared, width, height);
     request_update(shared, false, width, height);
-    ctx.request_repaint();
+    notify();
 
     let mut buf = Vec::new();
     loop {
@@ -261,7 +268,10 @@ fn session(path: &Path, shared: &Shared, ctx: &egui::Context) -> io::Result<()> 
                 }
                 // reset() blanked the frame: ask for all of it, not just what changes next.
                 request_update(shared, !resized, width, height);
-                ctx.request_repaint();
+                if !resized {
+                    shared.frame.lock().unwrap().updates += 1;
+                }
+                notify();
             }
             1 => {
                 read_exact::<3>(&mut s)?;
@@ -285,8 +295,10 @@ fn reset(shared: &Shared, width: usize, height: usize) {
     f.height = height;
     f.pixels = vec![Color32::BLACK; width * height];
     f.dirty = None;
+    f.area = 0;
     f.resized = true;
     f.connected = true;
+    f.updates = 0;
     f.error = None;
 }
 
@@ -300,6 +312,7 @@ fn blit(shared: &Shared, data: &[u8], x: usize, y: usize, w: usize, h: usize) {
             *px = Color32::from_rgb(c[0], c[1], c[2]);
         }
     }
+    f.area += w * h;
     let (x1, y1) = (x + w, y + h);
     f.dirty = Some(match f.dirty {
         Some([a, b, c, d]) => [a.min(x), b.min(y), c.max(x1), d.max(y1)],
@@ -349,7 +362,7 @@ mod tests {
             request
         });
         let shared = Shared::new();
-        let result = session(&dir, &shared, &egui::Context::default());
+        let result = session(&dir, &shared, &|| {});
         let request = server.join().unwrap();
         let _ = std::fs::remove_file(&dir);
         (result, request)

@@ -4,9 +4,13 @@
 mod desktop;
 mod helpers;
 mod keys;
+mod look;
 mod pane;
+mod throwaway;
 mod util;
 mod vision;
+mod watch;
+mod x11;
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -29,13 +33,19 @@ Sessions:   each is its own desktop: display, input, clipboard, claim, browser. 
             diff A B [--tolerance F] [--level N] [--diff OUT] [--mask X Y W H]... [--text] [--timeout S]
 
 Lifecycle:  start [--real-config] [--reach PATH] [--wayvnc PATH] [--width N --height N]
-            status [--json] | stop | pause | resume | view [--control] [--no-open] | pane
-Apps:       run [--wait-window TEXT [--timeout S]] -- CMD... | logs PID [--tail N]
+            do STEP , STEP , ...   commands in one call; stops at the first that fails, then looks
+            look [PATH] [--full] [--text] [--scale F] [--timeout S]   what changed since the last look, once it settles
+            status [--json] | watch [--json] | stop | pause | resume | view [--control] [--no-open] | pane
+Apps:       run [--wait-window TEXT [--timeout S]] [--throwaway] [--offline] -- CMD... | logs PID [--tail N]
+            changes PID   what a --throwaway app wrote in its copy of the home
             obsidian [--plugin-dir P] [--wait-window TEXT] | obsidian-reload [--plugin-dir P] | obsidian-cli CMD...
             | obsidian-reveal PATH
             windows [--json] | focus ID | desktop N | send ID N | geometry ID X Y W H | close ID | kill PID
             wait-window TEXT [--timeout S] [--exact] | opened
-Input:      move X Y | click [left|middle|right] | scroll DIR [N] | drag X1 Y1 X2 Y2
+            wait window TEXT [--exact] | gone TEXT|ID [--exact] | exit PID | unclaimed | resumed [--timeout S]
+Native:     controls [--find TEXT] [--app NAME] [--all] | press NAME|N [--action A] [--confirmed] | fill NAME=VALUE...
+            text [--all] [PID]   a kitty's text, exactly
+Input:      move X Y | click [left|middle|right] [X Y [--force] | --text TEXT [--window ID] [--timeout S]] | scroll DIR [N] | drag X1 Y1 X2 Y2
             type [--keycodes] [--hold MS] [--delay MS] -- TEXT
             key [--repeat N] [--hold MS] [--delay MS] [--down|--up] CHORD... | release
 Screen:     shot [--cursor] [--scale F] [--desktop N] [--window ID | --region X Y W H] PATH
@@ -62,7 +72,7 @@ impl Parsed {
         self.opts.get(name).and_then(|v| v.first()).map(String::as_str)
     }
     fn f64(&self, name: &str, default: f64) -> Result<f64> {
-        self.value(name).map(|v| v.parse().map_err(|_| anyhow!("{name}: invalid number {v:?}"))).unwrap_or(Ok(default))
+        self.value(name).map(|v| number(name, v)).unwrap_or(Ok(default))
     }
     fn i64(&self, name: &str) -> Result<Option<i64>> {
         self.value(name).map(|v| v.parse().map_err(|_| anyhow!("{name}: invalid integer {v:?}"))).transpose()
@@ -76,6 +86,11 @@ impl Parsed {
             }
         }
     }
+}
+
+/// A finite number: `inf` would panic as a duration.
+fn number(name: &str, v: &str) -> Result<f64> {
+    v.parse().ok().filter(|n: &f64| n.abs() < 1e9).ok_or_else(|| anyhow!("{name}: invalid number {v:?}"))
 }
 
 /// `spec`: (option, number of values). With `remainder`, options are read only
@@ -186,11 +201,18 @@ fn take_sessions(argv: &mut Vec<String>) -> Result<Option<(Vec<String>, bool)>> 
 /// session. The exit code is the highest any of them returned.
 fn fan_out(names: &[String], argv: &[String]) -> Result<i32> {
     let command = argv.first().map(String::as_str).unwrap_or("");
-    if matches!(command, "pane" | "sessions" | "diff" | "_serve" | "_init") {
+    if matches!(command, "pane" | "sessions" | "diff" | "watch" | "_serve" | "_init") {
         bail!("{command} doesn't take a list of sessions");
     }
-    let writes_file = command == "shot" || (command == "record" && argv.get(1).map(String::as_str) == Some("start"));
-    if writes_file && !argv.iter().any(|a| a.contains("{}")) {
+    let writes_file = |step: &[String]| match step.first().map(String::as_str) {
+        Some("shot") => true,
+        Some("look") => parse(&step[1..], LOOK_OPTIONS, false).is_ok_and(|p| !p.rest.is_empty()),
+        Some("record") => step.get(1).map(String::as_str) == Some("start"),
+        _ => false,
+    };
+    let steps: Vec<&[String]> = if command == "do" { argv[1..].split(|a| a == ",").collect() } else { vec![argv] };
+    if let Some(step) = steps.iter().find(|s| writes_file(s) && !s.iter().any(|a| a.contains("{}"))) {
+        let command = &step[0];
         bail!("{command} would write one file {} times; put {{}} in the path (it becomes the session's name)", names.len());
     }
     let jobs: Vec<_> = names
@@ -278,6 +300,7 @@ fn remove_session() -> Result<()> {
     if supervisor_alive(&root) {
         bail!("session {name} is running; stop it first");
     }
+    throwaway::clear(&root);
     fs::remove_dir_all(&root)?;
     Ok(())
 }
@@ -355,6 +378,7 @@ fn run(mut argv: Vec<String>) -> Result<i32> {
             }
             let result = start(p.value("--reach"), p.value("--wayvnc"), width, height, p.flag("--real-config"))?;
             print_status(&result);
+            warn_outdated(&result);
             return Ok(0);
         }
         "ask" => {
@@ -398,6 +422,15 @@ fn run(mut argv: Vec<String>) -> Result<i32> {
             println!("{x} {y}");
             return Ok(0);
         }
+        "do" => return batch(args),
+        "look" => {
+            let p = parse(args, LOOK_OPTIONS, false)?;
+            return look(&p);
+        }
+        "click" if args.len() > 1 => {
+            let p = parse(args, &[("--text", 1), ("--window", 1), ("--timeout", 1), ("--force", 0)], false)?;
+            return click(&p);
+        }
         "send" if args.len() != 2 => bail!("send requires WINDOW_ID DESKTOP"),
         "opened" => {
             print!("{}", fs::read_to_string(runtime().join("opened.log")).unwrap_or_default());
@@ -408,6 +441,22 @@ fn run(mut argv: Vec<String>) -> Result<i32> {
             let [text] = p.rest.as_slice() else { bail!("wait-window requires TEXT") };
             let w = wait_window(text, p.flag("--exact"), p.f64("--timeout", 20.0)?, None, &[])?;
             println!("{}", w["id"]);
+            return Ok(0);
+        }
+        "wait" => {
+            let p = parse(args, &[("--timeout", 1), ("--exact", 0)], false)?;
+            return wait(&p.rest, p.flag("--exact"), p.f64("--timeout", 20.0)?);
+        }
+        "watch" => {
+            let p = parse(args, &[("--json", 0)], false)?;
+            if !p.rest.is_empty() {
+                bail!("unrecognized arguments: {}", p.rest.join(" "));
+            }
+            return watch(p.flag("--json"));
+        }
+        "changes" => {
+            let [pid] = args else { bail!("changes requires PID (the number `run --throwaway` printed)") };
+            print!("{}", throwaway::changes(&runtime(), pid)?);
             return Ok(0);
         }
         "logs" => {
@@ -434,7 +483,7 @@ fn run(mut argv: Vec<String>) -> Result<i32> {
         let timeout = take_leading(&mut args, "--timeout")?;
         match (text, timeout) {
             (Some(t), timeout) => {
-                let secs: f64 = timeout.as_deref().unwrap_or("20").parse().map_err(|_| anyhow!("--timeout: invalid number"))?;
+                let secs: f64 = number("--timeout", timeout.as_deref().unwrap_or("20"))?;
                 wait = Some((t, secs));
             }
             (None, Some(_)) => bail!("--timeout goes with --wait-window"),
@@ -454,7 +503,7 @@ fn run(mut argv: Vec<String>) -> Result<i32> {
 
     // Everything else is one supervisor request.
     let (values, json_out) = request_values(&command, args)?;
-    let result = match request(&command, &values) {
+    let mut result = match request(&command, &values) {
         Ok(r) => r,
         Err(e) if not_running(&e) => {
             if command == "status" || command == "stop" {
@@ -475,11 +524,17 @@ fn run(mut argv: Vec<String>) -> Result<i32> {
         }
     }
     if json_out {
+        if command == "status" && result["running"].as_bool() == Some(true) {
+            result["outdated"] = outdated(&runtime(), &result).into();
+        }
         println!("{result}");
         return Ok(0);
     }
     match command.as_str() {
-        "status" => print_status(&result),
+        "status" => {
+            print_status(&result);
+            warn_outdated(&result);
+        }
         "windows" => {
             for w in result["windows"].as_array().into_iter().flatten() {
                 println!(
@@ -492,12 +547,18 @@ fn run(mut argv: Vec<String>) -> Result<i32> {
                 );
             }
         }
+        "controls" | "press" | "fill" => {
+            print!("{}", get_str(&result, "output"));
+            return Ok(result["code"].as_i64().unwrap_or(1) as i32);
+        }
+        "text" => print!("{}", get_str(&result, "output")),
         "obsidian-cli" | "obsidian-reload" | "clip" if result.get("output").is_some() => print!("{}", get_str(&result, "output")),
         "claim" => {
             // Keep what is held elsewhere: `eval` replaces the variable.
             let (new, held) = (get_str(&result, "token"), std::env::var("AGENT_DESK_CLAIM").unwrap_or_default());
             let all: Vec<&str> = held.split(',').filter(|t| !t.is_empty() && *t != new).chain([new]).collect();
             println!("export AGENT_DESK_CLAIM={}", all.join(","));
+            unsafe { std::env::set_var("AGENT_DESK_CLAIM", all.join(",")) }; // for the next step of a `do`
         }
         "record" | "shot" => println!("{}", get_str(&result, "path")),
         "a11y" => println!("{}", result["accessibility"]),
@@ -528,7 +589,8 @@ fn take_leading(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
             args.remove(i);
             return Ok(Some(v));
         }
-        i += 2; // every leading option of run/obsidian takes one value
+        // Every other leading option of run/obsidian takes one value.
+        i += if ["--throwaway", "--offline"].contains(&args[i].as_str()) { 1 } else { 2 };
     }
     Ok(None)
 }
@@ -543,53 +605,288 @@ fn tail_lines(text: &str, n: usize) -> String {
     out
 }
 
-/// Poll until a window's app id or title contains `text` (equals the app id
-/// with `exact`), other than the ids in `skip`. With `pid`, an app that exits
-/// non-zero first fails at once with its log tail; exit 0 keeps waiting (a
-/// launcher that handed off).
+/// Does the window's app id or title contain `text` (is the app id `text`, with `exact`)?
+fn window_matches(w: &Value, text: &str, exact: bool) -> bool {
+    let (app, title) = (get_str(w, "appId"), get_str(w, "title"));
+    if exact { app == text } else { app.contains(text) || title.contains(text) }
+}
+
+fn windows_of(state: &Value) -> impl Iterator<Item = &Value> {
+    state["windows"].as_array().into_iter().flatten()
+}
+
+/// `3 chromium "Neovim - Wikipedia", 4 kitty "nvim"`
+fn window_list(state: &Value) -> String {
+    let all: Vec<String> = windows_of(state).map(|w| format!("{} {} {:?}", w["id"], get_str(w, "appId"), get_str(w, "title"))).collect();
+    if all.is_empty() { "no windows".into() } else { all.join(", ") }
+}
+
+/// Follow the desktop's state until `check` finds what it wants. `Err(state)`: it
+/// hadn't after `timeout` seconds, and this is how things stand.
+fn wait_state<T>(timeout: f64, mut check: impl FnMut(&Value) -> Result<Option<T>>) -> Result<std::result::Result<T, Value>> {
+    let until = monotonic() + timeout;
+    let mut states = connected(watch::States::open(&runtime()))?;
+    let mut last = None;
+    while let Some(state) = connected(states.next(until - monotonic()))? {
+        if let Some(found) = check(&state)? {
+            return Ok(Ok(found));
+        }
+        last = Some(state);
+    }
+    // Nothing is pushed while the supervisor runs a long command: ask once more, briefly.
+    let state = match (request_within(&runtime(), "status", &[], 2.0), last) {
+        (Err(_), Some(last)) => last,
+        (now, _) => connected(now).map_err(|e| anyhow!("{e} (busy with a long command?)"))?,
+    };
+    Ok(check(&state)?.ok_or(state))
+}
+
+/// Wait for a mapped window that matches, other than the ids in `skip`. With `pid`, an
+/// app that exits non-zero first fails at once with its log tail; exit 0 keeps waiting
+/// (a launcher that handed off).
 fn wait_window(text: &str, exact: bool, timeout: f64, pid: Option<i64>, skip: &[i64]) -> Result<Value> {
     let start = monotonic();
-    loop {
-        // status carries the window list and every process's exit code in one reply
-        let list = connected(request(if pid.is_some() { "status" } else { "windows" }, &[]))?;
-        let found = list["windows"].as_array().and_then(|ws| {
-            ws.iter()
-                .filter(|w| !w["id"].as_i64().is_some_and(|id| skip.contains(&id)))
-                .find(|w| {
-                    let (app, title) = (get_str(w, "appId"), get_str(w, "title"));
-                    if exact { app == text } else { app.contains(text) || title.contains(text) }
-                })
-                .cloned()
-        });
-        if let Some(w) = found {
-            return Ok(w);
+    let found = wait_state(timeout, |state| {
+        let new = |w: &&Value| !w["id"].as_i64().is_some_and(|id| skip.contains(&id)) && w["mapped"].as_bool() != Some(false);
+        if let Some(w) = windows_of(state).filter(new).find(|w| window_matches(w, text, exact)) {
+            return Ok(Some(w.clone()));
         }
-        if let Some(pid) = pid {
-            let exit = list["processes"]
-                .as_array()
-                .and_then(|ps| ps.iter().find(|p| p["pid"].as_i64() == Some(pid)))
-                .and_then(|p| p["exit"].as_i64());
-            if let Some(code) = exit.filter(|c| *c != 0) {
-                let log = fs::read(runtime().join(format!("app-{pid}.log"))).unwrap_or_default();
-                let how = if code < 0 { format!("was killed by signal {}", -code) } else { format!("exited {code}") };
-                bail!(
-                    "{how} after {:.1} s, before a window matching {text:?}; app-{pid}.log ends:\n{}",
-                    monotonic() - start,
-                    match tail_lines(&String::from_utf8_lossy(&log), 20).trim_end() {
-                        "" => "(nothing written)".to_owned(),
-                        t => t.to_owned(),
-                    }
-                );
+        let Some(pid) = pid else { return Ok(None) };
+        if let Some(code) = exit_code(state, pid)?.filter(|c| *c != 0) {
+            let log = fs::read(runtime().join(format!("app-{pid}.log"))).unwrap_or_default();
+            let how = if code < 0 { format!("was killed by signal {}", -code) } else { format!("exited {code}") };
+            bail!(
+                "{how} after {:.1} s, before a window matching {text:?}; app-{pid}.log ends:\n{}",
+                monotonic() - start,
+                match tail_lines(&String::from_utf8_lossy(&log), 20).trim_end() {
+                    "" => "(nothing written)".to_owned(),
+                    t => t.to_owned(),
+                }
+            );
+        }
+        Ok(None)
+    })?;
+    found.map_err(|state| anyhow!("no window matching {text:?} within {timeout} s; open: {}", window_list(&state)))
+}
+
+/// `do STEP , STEP …`: a model's turn costs seconds and a step milliseconds, so the steps
+/// it is sure of go in one call. Each is a command as typed alone, with its own checks.
+fn batch(args: &[String]) -> Result<i32> {
+    let steps: Vec<&[String]> = args.split(|a| a == ",").collect();
+    if steps.iter().any(|s| s.is_empty()) {
+        bail!("do takes commands separated by a lone comma: do click 300 400 , type -- 'text' , key Return");
+    }
+    if let Some(s) = steps.iter().find(|s| matches!(s[0].as_str(), "do" | "watch" | "pane" | "-s" | "--session" | "_serve" | "_init")) {
+        bail!("{} can't be a step", s[0]);
+    }
+    let mut code = 0;
+    for (i, step) in steps.iter().enumerate() {
+        let error = match run(step.to_vec()) {
+            Ok(0) => continue,
+            Ok(c) => {
+                code = c;
+                format!("exit {c}")
+            }
+            Err(e) => {
+                code = 1;
+                e.to_string()
+            }
+        };
+        let name = |s: &&[String]| s.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
+        println!("stopped at step {} of {}: {}: {error}", i + 1, steps.len(), name(step));
+        let left: Vec<String> = steps[i + 1..].iter().map(|s| name(&s)).collect();
+        if !left.is_empty() {
+            println!("not run: {}", left.join(" , "));
+        }
+        break;
+    }
+    // Show where that led, unless the last step already did or there is nothing to see.
+    let last = steps[steps.len() - 1][0].as_str();
+    if (code != 0 || last != "look") && !matches!(last, "stop" | "browser") {
+        if let Err(e) = look(&parse(&[], LOOK_OPTIONS, false)?) {
+            eprintln!("agent-desk: no look afterwards: {e}");
+        }
+    }
+    Ok(code)
+}
+
+const LOOK_OPTIONS: &[(&str, usize)] = &[("--full", 0), ("--text", 0), ("--scale", 1), ("--timeout", 1)];
+
+/// `look [PATH]`: wait for the screen to settle, then show what changed since the last look.
+fn look(p: &Parsed) -> Result<i32> {
+    let scale = p.f64("--scale", 1.0)?;
+    if !(0.05..=1.0).contains(&scale) {
+        bail!("--scale must be 0.05..1");
+    }
+    let path = match p.rest.as_slice() {
+        [] => runtime().join("look.png"),
+        [path] => PathBuf::from(absolute(path)?),
+        _ => bail!("look takes one PATH"),
+    };
+    let timeout = p.f64("--timeout", 3.0)?;
+    let command = if watch::pushes(&runtime()) { "look" } else { "status" }; // an older supervisor
+    let now = connected(request(command, &[]))?;
+    let seen = look::look(&runtime(), p.flag("--full"), timeout, now["since_input"].as_f64().unwrap_or(0.0))?;
+    let state = connected(request("status", &[]))?;
+    let how = if seen.settled { format!("settled after {:.2} s", seen.took) } else { format!("still changing after {timeout} s") };
+    match &seen.image {
+        None => println!("no change since the last look \u{b7} {how}"),
+        Some(image) => {
+            let (w, h) = look::save(image, scale, &path)?;
+            let (x, y) = seen.origin;
+            let what = if seen.whole { "the screen".to_owned() } else { format!("what changed, at {x} {y}") };
+            let map = match (seen.whole, scale == 1.0) {
+                (true, true) => String::new(),
+                (false, true) => format!(" \u{b7} screen X Y = image + {x} {y}"),
+                (_, false) => format!(" \u{b7} screen X Y = image / {scale} + {x} {y}"),
+            };
+            println!("{} {w}x{h}: {what}{map} \u{b7} {how}", path.display());
+        }
+    }
+    println!("{} \u{b7} {}", state_word(&state), window_list(&state));
+    if now["ours"].as_bool() != Some(false) {
+        look::remember(&runtime(), &seen.frame)?; // a bystander's look must not use up the agent's
+    }
+    if let (true, Some(image)) = (p.flag("--text"), &seen.image) {
+        println!("{}", vision::read_image(image, 6)?);
+    }
+    Ok(0)
+}
+
+/// `click [BUTTON] X Y` and `click [BUTTON] --text TEXT`: find, move and click in one call.
+fn click(p: &Parsed) -> Result<i32> {
+    let usage = "click takes [left|middle|right] and X Y or --text TEXT";
+    let mut rest = p.rest.as_slice();
+    let mut button = "left";
+    if let Some(b) = rest.first().filter(|b| matches!(b.as_str(), "left" | "middle" | "right")) {
+        button = b;
+        rest = &rest[1..];
+    }
+    let (x, y) = match (p.value("--text"), rest) {
+        (None, [x, y]) if !p.flag("--window") && !p.flag("--timeout") => {
+            let pixel = |v: &String| v.parse::<i64>().map_err(|_| anyhow!("{v:?} is not a pixel; {usage}"));
+            let (x, y) = (pixel(x)?, pixel(y)?);
+            if !p.flag("--force") && watch::pushes(&runtime()) {
+                // Only when nothing was done since the look: what our own steps changed is expected.
+                let looked = fs::metadata(runtime().join(look::MEMORY)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                let idle = connected(request("look", &[]))?["since_own"].as_f64().unwrap_or(0.0);
+                if looked.is_some_and(|age| age.as_secs_f64() < idle) && look::moved_since(&runtime(), x, y)? {
+                    eprintln!("agent-desk: the screen at {x} {y} changed since the last look; look again, or click with --force");
+                    return Ok(3);
+                }
+            }
+            (x, y)
+        }
+        (Some(text), []) => {
+            let found = vision::find_text(text, p.i64("--window")?, true, p.f64("--timeout", 0.0)?)?;
+            if found.len() > 1 {
+                let all: Vec<String> = found.iter().map(|(x, y)| format!("{x} {y}")).collect();
+                bail!("{text:?} is on screen {} times, at {}; click one by X Y", found.len(), all.join(", "));
+            }
+            found[0]
+        }
+        _ => bail!("{usage}"),
+    };
+    connected(request("move", &[x.to_string(), y.to_string()]))?;
+    connected(request("click", &strings(&[button])))?;
+    println!("clicked {button} at {x} {y}");
+    Ok(0)
+}
+
+/// The exit code of an app this session started (negative: a signal), None while it runs.
+fn exit_code(state: &Value, pid: i64) -> Result<Option<i64>> {
+    let mut all = state["processes"].as_array().into_iter().flatten();
+    let p = all.find(|p| p["pid"].as_i64() == Some(pid)).ok_or_else(|| anyhow!("{pid} is not a process this session started"))?;
+    Ok(p["exit"].as_i64())
+}
+
+/// `wait CONDITION`: exit 0 once it holds, 1 with how things stand when time is up.
+fn wait(args: &[String], exact: bool, timeout: f64) -> Result<i32> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if exact && !matches!(words.first(), Some(&("window" | "gone"))) {
+        bail!("--exact goes with wait window and wait gone");
+    }
+    let late = |what: String| anyhow!("{what} after {timeout} s");
+    match words[..] {
+        ["window", text] => println!("{}", wait_window(text, exact, timeout, None, &[])?["id"]),
+        ["gone", what] => {
+            let id: Option<i64> = what.parse().ok().filter(|_| !exact);
+            let is = |w: &Value| match id {
+                Some(id) => w["id"].as_i64() == Some(id),
+                None => window_matches(w, what, exact),
+            };
+            wait_state(timeout, |s| Ok((!windows_of(s).any(is)).then_some(())))?
+                .map_err(|s| late(format!("still open: {}", window_list(&json!({"windows": windows_of(&s).filter(|w| is(w)).collect::<Vec<_>>()})))))?;
+        }
+        ["exit", pid] => {
+            let pid: i64 = pid.parse().map_err(|_| anyhow!("wait exit requires PID (the number `run` printed), not {pid:?}"))?;
+            println!("{}", wait_state(timeout, |s| exit_code(s, pid))?.map_err(|_| late(format!("{pid} is still running")))?);
+        }
+        ["unclaimed"] => wait_state(timeout, |s| Ok(s["claim"].is_null().then_some(())))?
+            .map_err(|s| late(format!("still claimed by {} (lapses in {} s idle)", get_str(&s["claim"], "name"), s["claim"]["expires_in"])))?,
+        ["resumed"] => wait_state(timeout, |s| Ok((s["paused"].as_bool() == Some(false)).then_some(())))?
+            .map_err(|s| late(format!("still {}", state_word(&s))))?,
+        _ => bail!("usage: wait window TEXT | gone TEXT|ID | exit PID | unclaimed | resumed [--timeout S] [--exact]"),
+    }
+    Ok(0)
+}
+
+/// Print the state now and on every change until the desktop stops: whole states as
+/// JSON lines, or for reading a line when something in it differs.
+fn watch(json_out: bool) -> Result<i32> {
+    let mut states = connected(watch::States::open(&runtime()))?;
+    let mut last = String::new();
+    let mut seen = Value::Null;
+    let mut exited: Option<Vec<i64>> = None;
+    loop {
+        let state = match states.next(3600.0) {
+            Ok(Some(s)) => s,
+            Ok(None) => continue,
+            Err(e) if supervisor_alive(&runtime()) && !not_running(&e) && !stopping() => return Err(e),
+            Err(_) => {
+                println!("{}", if json_out { json!({"ok": true, "running": false}).to_string() } else { "stopped".into() });
+                return Ok(0);
+            }
+        };
+        if json_out {
+            // Polled from an older supervisor, most states are the last one again.
+            let news = watch::news(&state);
+            if news != seen {
+                println!("{state}");
+                seen = news;
+            }
+            continue;
+        }
+        let done = state["processes"].as_array().into_iter().flatten().filter(|p| !p["exit"].is_null());
+        let now: Vec<i64> = done.clone().filter_map(|p| p["pid"].as_i64()).collect();
+        if let Some(before) = &exited {
+            for p in done.filter(|p| !p["pid"].as_i64().is_some_and(|pid| before.contains(&pid))) {
+                println!("{} ({}) exited {}", p["pid"], get_str(p, "command"), p["exit"]);
             }
         }
-        if monotonic() - start > timeout {
-            bail!("no window matching {text:?} within {timeout} s");
+        exited = Some(now);
+        let claim = state["claim"]["name"].as_str().map(|c| format!(" \u{b7} claimed by {c}")).unwrap_or_default();
+        let line = format!("{}{claim} \u{b7} {}", state_word(&state), window_list(&state));
+        if line != last {
+            println!("{line}");
+            last = line;
         }
-        sleep(0.2);
     }
 }
 
-fn connected(r: Result<Value>) -> Result<Value> {
+/// The supervisor hangs up before it has finished stopping.
+fn stopping() -> bool {
+    let until = monotonic() + 15.0;
+    while monotonic() < until {
+        if !supervisor_alive(&runtime()) {
+            return true;
+        }
+        sleep(0.05);
+    }
+    false
+}
+
+fn connected<T>(r: Result<T>) -> Result<T> {
     r.map_err(|e| if not_running(&e) { stopped() } else { e })
 }
 
@@ -653,15 +950,25 @@ fn diff(args: &[String]) -> Result<i32> {
     }
 }
 
+fn state_word(state: &Value) -> &'static str {
+    if state["manual"].as_bool() == Some(true) {
+        "manual control"
+    } else if state["paused"].as_bool() == Some(true) {
+        "paused"
+    } else {
+        "agent input enabled"
+    }
+}
+
+fn warn_outdated(status: &Value) {
+    if status["running"].as_bool() == Some(true) && outdated(&runtime(), status) {
+        eprintln!("agent-desk: this session still runs the build it was started with, not this one; `stop` and `start` it to update (closes its windows)");
+    }
+}
+
 fn print_status(result: &Value) {
     if result["running"].as_bool() == Some(true) {
-        let state = if result["manual"].as_bool() == Some(true) {
-            "manual control"
-        } else if result["paused"].as_bool() == Some(true) {
-            "paused"
-        } else {
-            "agent input enabled"
-        };
+        let state = state_word(result);
         let stale = if result["stale"].is_string() { " \u{b7} reach not answering (window list is old)" } else { "" };
         println!("running {}x{} \u{b7} {state}{stale}", result["width"], result["height"]);
     } else {
@@ -756,7 +1063,7 @@ fn request_values(command: &str, args: &[String]) -> Result<(Vec<String>, bool)>
             (v, false)
         }
         "run" | "move" | "click" | "scroll" | "drag" | "focus" | "desktop" | "send" | "geometry" | "close" | "obsidian-cli"
-        | "a11y" | "clip" | "claim" | "kill" => (parse(args, &[], true)?.rest, false),
+        | "a11y" | "clip" | "claim" | "kill" | "controls" | "press" | "fill" | "text" => (parse(args, &[], true)?.rest, false),
         other => bail!("unknown command {other:?}; see agent-desk --help"),
     })
 }
@@ -788,7 +1095,7 @@ fn start(reach: Option<&str>, wayvnc: Option<&str>, width: i64, height: i64, rea
             }
         }
     }
-    for name in ["control.sock", "environment.json", "error.json", "session/agent.sock"] {
+    for name in [look::MEMORY, "control.sock", "environment.json", "error.json", "session/agent.sock"] {
         let _ = fs::remove_file(root.join(name));
     }
     let reach = absolute(reach.unwrap_or("/usr/bin/reach"))?;
@@ -873,7 +1180,6 @@ fn ask(message: &str, wait: bool, timeout: f64, control_only: bool) -> Result<St
         bail!("notify-send failed: {}", String::from_utf8_lossy(&reply.stderr).trim());
     }
     let answer = String::from_utf8_lossy(&reply.stdout).trim().to_owned();
-    let deadline = monotonic() + timeout; // the manual-control wait gets its own full timeout
     if answer == "view" {
         connected(request("view", &[]))?;
         return Ok("viewer open: Miles is watching".into());
@@ -881,13 +1187,9 @@ fn ask(message: &str, wait: bool, timeout: f64, control_only: bool) -> Result<St
     if answer != "control" {
         bail!("Miles dismissed the request");
     }
-    connected(request("view", &strings(&["--control"])))?;
-    while connected(request("status", &[]))?["paused"].as_bool() == Some(true) {
-        if monotonic() > deadline {
-            bail!("still under manual control after {timeout} s");
-        }
-        sleep(1.0);
-    }
+    connected(request("view", &strings(&["--control"])))?; // this wait gets its own full timeout
+    wait_state(timeout, |s| Ok((s["paused"].as_bool() != Some(true)).then_some(())))?
+        .map_err(|_| anyhow!("still under manual control after {timeout} s"))?;
     Ok("Miles finished and resumed".into())
 }
 
@@ -957,6 +1259,9 @@ mod tests {
         assert_eq!(take_leading(&mut c, "--wait-window").unwrap().as_deref(), Some("obsidian"));
         assert_eq!(c, v(&["--plugin-dir", "--wait-window"]));
         assert!(take_leading(&mut v(&["--wait-window"]), "--wait-window").is_err());
+        let mut d = v(&["--throwaway", "--wait-window", "x", "--", "app"]);
+        assert_eq!(take_leading(&mut d, "--wait-window").unwrap().as_deref(), Some("x"));
+        assert_eq!(d, v(&["--throwaway", "--", "app"]));
     }
 
     #[test]

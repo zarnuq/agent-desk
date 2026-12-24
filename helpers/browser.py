@@ -329,10 +329,12 @@ const SEL = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[co
   + '[role=searchbox],[role=slider],[role=spinbutton],[onclick]';
 const out = [];
 for (const e of deepAll(SEL)) {
-  const r = e.getBoundingClientRect();
-  if (r.width < 2 || r.height < 2) continue;
-  const st = getComputedStyle(e);
-  if (st.visibility === 'hidden' || st.display === 'none' || e.closest('[aria-hidden=true]')) continue;
+  let r = e.getBoundingClientRect(), st = getComputedStyle(e);
+  const unseen = () => r.width < 2 || r.height < 2 || st.visibility === 'hidden' || st.display === 'none';
+  if (unseen() && /^(checkbox|radio)$/.test(e.type) && e.labels && e.labels.length) {  // drawn by its label
+    r = e.labels[0].getBoundingClientRect(); st = getComputedStyle(e.labels[0]);
+  }
+  if (unseen() || e.closest('[aria-hidden=true]')) continue;
   let n = e.getAttribute('data-agent-ref');
   if (n === null) { n = String(next++); e.setAttribute('data-agent-ref', n); }
   const role = roleOf(e);
@@ -794,6 +796,129 @@ e.value = hit[0].value;
 e.dispatchEvent(new Event('input', {bubbles: true}));
 e.dispatchEvent(new Event('change', {bubbles: true}));
 return {chose: hit[0].text.trim()};
+"""
+
+# Where a real click on a control lands when WebDriver refuses to click it:
+# {on: element, x, y} (from its middle: chromedriver's viewport origin ignores
+# frames) if what is there is the control's own (a label, a widget's container),
+# else {why} naming the other thing that covers it.
+COVER_JS = NAMES + r"""
+const e = arguments[0];
+const up = (x) => x.assignedSlot || x.parentElement || x.getRootNode().host || null;
+const inside = (x, y) => { for (; x; x = up(x)) if (x === y) return true; return false; };
+const hitAt = (x, y) => { let h = document.elementFromPoint(x, y);
+  while (h && h.shadowRoot) { const d = h.shadowRoot.elementFromPoint(x, y); if (!d || d === h) break; h = d; }
+  return h; };
+const middle = (x) => {  // WebDriver's: of the first box's visible part
+  const r = x.getClientRects()[0];
+  if (!r) return null;
+  const x0 = Math.max(0, r.left), x1 = Math.min(innerWidth, r.right), y0 = Math.max(0, r.top), y1 = Math.min(innerHeight, r.bottom);
+  return x1 > x0 && y1 > y0 ? [Math.floor((x0 + x1) / 2), Math.floor((y0 + y1) / 2)] : null;
+};
+const place = () => { e.scrollIntoView({block: 'center', behavior: 'instant'});
+  const p = middle(e); return [p, p && hitAt(...p)]; };
+const click = (x, y) => { const h = hitAt(x, y), on = middle(h) ? h : document.documentElement, m = middle(on);
+  return {on, x: x - m[0], y: y - m[1]}; };
+// The other control a click on h would work, looking up as far as root.
+const other = (h, root) => { for (let x = h; x && x !== root; x = up(x))
+  if (x !== e && x.matches('a[href],button,input,select,textarea,summary,[role=button],[role=link]')) return x;
+  return null; };
+let [p, h] = place();
+const labels = [...(e.labels || [])];
+if (h && (inside(h, e) || labels.some(l => inside(h, l) && !other(h, l)))) return click(...p);
+if (/^(checkbox|radio)$/.test(e.type)) {
+  for (const l of labels) {  // the label works it too: a spot of the label that is no link inside it
+    l.scrollIntoView({block: 'center', behavior: 'instant'});
+    for (const r of [l, ...l.querySelectorAll('*')].flatMap(x => [...x.getClientRects()]))
+      for (const f of [.5, .1, .9, .3, .7]) {
+        const x = Math.floor(r.left + r.width * f), y = Math.floor(r.top + r.height / 2), t = hitAt(x, y);
+        if (t && inside(t, l) && !other(t, l)) return click(x, y);
+      }
+  }
+  [p, h] = place();
+}
+const me = roleOf(e) + " '" + nameOf(e).slice(0, 60) + "'";
+const page = (x) => x === document.body || x === document.documentElement;
+if (!h || page(h)) return {why: me + ' has no spot on screen that takes a click (hidden, clipped or pointer-events: none)'};
+if (inside(e, h)) return click(...p);
+let w = up(e); while (!inside(h, w)) w = up(w);  // what holds both
+const chain = []; for (let x = h; x !== w; x = up(x)) chain.push(x);
+const top = chain[chain.length - 1];
+// A field under a sibling drawn by the same small widget (a combo box's value or placeholder).
+if (!page(w) && e.matches('input:not([type=submit],[type=button],[type=reset],[type=image]),select,textarea,'
+    + '[role=combobox],[aria-haspopup=listbox],[contenteditable=true]')) {
+  const a = w.getBoundingClientRect(), b = top.getBoundingClientRect(), o = other(h, w);
+  const fields = [...w.querySelectorAll('input:not([type=hidden]),select,textarea,[role=combobox]')].filter(x =>
+    x !== e && !inside(e, x) && !x.closest('[aria-hidden=true]') && x.getBoundingClientRect().width >= 2);
+  if (a.height <= 120 && !fields.length && b.left >= a.left - 4 && b.right <= a.right + 4 && b.top >= a.top - 4
+      && b.bottom <= a.bottom + 4 && !chain.some(x => getComputedStyle(x).position === 'fixed')
+      && (!o || o.matches('[aria-haspopup],[aria-expanded],[aria-controls]'))) return click(...p);
+}
+const c = chain.filter(x => getComputedStyle(x).position !== 'static').pop() || top;
+const text = squeeze(c.getAttribute('aria-label') || c.innerText || c.title).slice(0, 60);
+return {why: me + ' is covered by ' + c.tagName.toLowerCase() + (c.id ? '#' + c.id : [...c.classList].slice(0, 2).map(k => '.' + k).join(''))
+  + (text ? " '" + text + "'" : '') + '; deal with that first'};
+"""
+
+# What `scroll` can move: the containers a control sits in, then the page.
+SCROLLERS = DEEP + r"""
+const up = (x) => x.assignedSlot || x.parentElement || x.getRootNode().host || null;
+const page = document.scrollingElement || document.documentElement;
+const scrollers = (e) => { const out = [];  // innermost first, the page last
+  for (let x = e; x && x !== page && x !== document.body; x = up(x))
+    if (x.scrollHeight > x.clientHeight + 1 && /auto|scroll|overlay/.test(getComputedStyle(x).overflowY)) out.push(x);
+  return out.concat(page); };
+"""
+
+SCROLL_JS = SCROLLERS + r"""
+const [ref, dir, n] = arguments;
+const s = scrollers(ref === null ? null : byRef(ref))[0], from = s.scrollTop;
+const step = (s === page ? innerHeight : s.clientHeight) * .8 * n;
+s.scrollTo({top: {down: from + step, up: from - step, top: 0, bottom: s.scrollHeight}[dir], behavior: 'instant'});
+return new Promise(ok => setTimeout(() => ok({moved: Math.round(s.scrollTop - from),
+  room: s.scrollHeight > s.clientHeight + 1,
+  what: s === page ? 'the page' : s.tagName.toLowerCase() + (s.id ? '#' + s.id : [...s.classList].slice(0, 2).map(k => '.' + k).join(''))}), 300));
+"""
+
+SCROLL_TO_JS = SCROLLERS + r"""
+const fold = (t) => (t || '').replace(/\s+/g, ' ').trim().toLowerCase(), want = fold(arguments[0]);
+const pattern = new RegExp(want.split(' ').map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'), 'i');
+const matches = function* (root) {  // the smallest elements holding the text, in page order
+  let deeper = false;
+  for (const c of root.children) {
+    if (!c.getClientRects().length && getComputedStyle(c).display !== 'contents') continue;
+    if (fold(c.innerText).includes(want)) { deeper = true; yield* matches(c); }
+  }
+  if (!deeper && root.nodeType === 1 && fold(root.innerText).includes(want)) yield root;
+};
+const spot = (e) => {  // the text's own box: a long <pre> is one element
+  for (const t of e.childNodes) { const m = t.nodeType === 3 && pattern.exec(t.data);
+    if (m) { const r = document.createRange(); r.setStart(t, m.index); r.setEnd(t, m.index + m[0].length); return r; } }
+  return e;
+};
+const shown = (e) => { const r = spot(e).getBoundingClientRect();
+  if (r.width < 2 || r.height < 2 || getComputedStyle(e).visibility === 'hidden') return false;
+  if (e.checkVisibility && !e.checkVisibility({opacityProperty: true})) return false;
+  for (let x = e; x && x !== document.body; x = up(x))
+    if (getComputedStyle(x).overflowY !== 'visible' && x.getBoundingClientRect().height < 2) return false;
+  return true; };
+const box = (s) => { if (s === page) return [0, innerHeight]; const r = s.getBoundingClientRect(); return [r.top, r.bottom]; };
+const inView = (e) => { const r = spot(e).getBoundingClientRect();
+  return r.right > 0 && r.left < innerWidth && scrollers(e).every(s => { const [a, b] = box(s);
+    return (r.top >= a - 1 && r.bottom <= b + 1) || (r.top <= a && r.bottom >= b); }); };
+for (const root of [document.body, ...deepAll('*').map(e => e.shadowRoot).filter(Boolean)])
+  for (const e of matches(root)) {
+    if (!shown(e)) continue;
+    const from = spot(e).getBoundingClientRect().top;
+    if (!inView(e)) {
+      e.scrollIntoView({block: 'center', behavior: 'instant'});
+      for (const s of scrollers(e)) { const r = spot(e).getBoundingClientRect(), [a, b] = box(s);
+        if (r.top < a || r.bottom > b) s.scrollBy({top: (r.top + r.bottom - a - b) / 2, behavior: 'instant'}); }
+    }
+    if (inView(e)) return {moved: Math.round(from - spot(e).getBoundingClientRect().top),
+                           text: e.innerText.replace(/\s+/g, ' ').trim().slice(0, 100)};
+  }
+return null;
 """
 
 
@@ -1273,14 +1398,14 @@ class Browser:
         if strip(url) != strip(url_before):
             self.top()
             title = self.m.cmd('WebDriver:GetTitle')
-            return f'navigated → {url} | {title}\n' + self.in_view()
+            return '\n'.join([f'navigated → {url} | {title}'] + self.new_tabs() + [self.in_view()])
         after = self.snapshot()
         new = [after[n] for n in after if n not in before]
         gone = [before[n] for n in before if n not in after]
         changed = [after[n] for n in after if n in before and
                    (after[n]['value'], after[n]['states'], after[n]['name']) !=
                    (before[n]['value'], before[n]['states'], before[n]['name'])]
-        out = []
+        out = self.new_tabs()
         if new:
             out.append(f'new ({len(new)}):')
             out += ['  ' + fmt(i) for i in new[:25]] + ([f'  … {len(new) - 25} more'] if len(new) > 25 else [])
@@ -1300,16 +1425,68 @@ class Browser:
                    f'no change in the page\'s {unchanged} controls or text (check with `shot`)')
         return '\n'.join(out)
 
+    def new_tabs(self):
+        """A line for each tab or window opened since this command began,
+        numbered as `tab N` will take it. The current tab stays current."""
+        old, self.handles = self.handles, self.m.cmd('WebDriver:GetWindowHandles')
+        out = []
+        for i, h in enumerate(self.handles):
+            if h in old:
+                continue
+            where, end = 'about:blank', time.monotonic() + 2
+            try:
+                self.m.cmd('WebDriver:SwitchToWindow', {'handle': h})
+                while where == 'about:blank' and time.monotonic() < end:  # its load may not have begun
+                    time.sleep(.1)
+                    where = self.m.cmd('WebDriver:GetCurrentURL')
+                where += f" | {self.m.cmd('WebDriver:GetTitle')}"
+            except RuntimeError:  # closed again, or a dialog is open in it
+                pass
+            out.append(f'new tab {i}: {where} (browser tab {i} switches to it)')
+        if out:
+            self.m.cmd('WebDriver:SwitchToWindow', {'handle': self.state['handle']})
+            self.enter_frame()
+        return out
+
     # ---- actions ---------------------------------------------------------
     def click(self, eid):
+        """A click a person could make. Where WebDriver sees something else on
+        top, click that spot for real if it belongs to the control, else refuse."""
         self.m.js('arguments[0].scrollIntoView({block: "center"})', {ELEM: eid})
-        try:
-            self.m.cmd('WebDriver:ElementClick', {'id': eid})
-        except RuntimeError as error:
-            if 'intercepted' in str(error) or 'not interactable' in str(error):
-                self.m.js('arguments[0].click()', {ELEM: eid})
-            else:
-                raise
+        for pause in (.4, 0):  # once more: an animation may be passing
+            try:
+                self.m.cmd('WebDriver:ElementClick', {'id': eid})
+                return
+            except RuntimeError as error:
+                if 'intercepted' not in str(error) and 'not interactable' not in str(error):
+                    raise
+            time.sleep(pause)
+        got = self.m.js(COVER_JS, {ELEM: eid})
+        if 'why' in got:
+            raise Stale(got['why'])
+        self.pointer([{'type': 'pointerMove', 'origin': got['on'], 'x': got['x'], 'y': got['y'], 'duration': 0},
+                      {'type': 'pointerDown', 'button': 0}, {'type': 'pointerUp', 'button': 0}])
+
+    def scroll(self, where, pages=1, control=None):
+        ref = None if control is None else str(self.resolve(control)['n'])
+        got = self.m.js(SCROLL_JS, ref, where, pages)
+        what, moved = got['what'], got['moved']
+        if moved:
+            said = f'scrolled {what} {"down" if moved > 0 else "up"} {abs(moved)} px'
+        elif got['room']:
+            said = f'nothing moved: {what} is already at the {"top" if where in ("up", "top") else "end"}'
+        else:
+            said = f'nothing moved: {what} has nothing to scroll' + \
+                (' (a list inside it: --control N, a control in that list)' if ref is None else '')
+        return f'{said}\n' + self.in_view()
+
+    def scroll_to(self, text):
+        got = self.m.js(SCROLL_TO_JS, text)
+        if not got:
+            raise Stale(f'no visible text {text!r} in this frame (`read` shows its text)')
+        moved = got['moved']
+        return (f'scrolled {"down" if moved > 0 else "up"} {abs(moved)} px to' if moved else
+                'nothing moved: already in view:') + f' {got["text"]!r}\n' + self.in_view()
 
     def target(self, ref, role=None, text=None):
         """The control a press or fill acts on, after every check that needs no
@@ -1652,7 +1829,12 @@ class Browser:
         before, url_before, lines = self.snapshot(), self.url() or '', self.page_lines()
         rows, bad = [], 0
         for item, value in items:
-            got, want = self.set_value(item, value)
+            try:
+                got, want = self.set_value(item, value)
+            except Stale as error:  # covered: say so, with what the other fields took
+                bad += 1
+                rows.append(f'FAILED   {item["n"]} {item["role"]} {item["name"][:40]!r}: {error}')
+                continue
             ok = squeeze(got) == squeeze(want)
             bad += not ok
             rows.append(f'{"ok      " if ok else "MISMATCH"} {item["n"]} {item["role"]} {item["name"][:40]!r} = {got!r}' +
@@ -2392,7 +2574,8 @@ HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, dri
   type TEXT [--clear] [--editor]       into the focused field (--editor: Monaco/Ace/CodeMirror)
   key COMBO… [--confirmed]             Enter Tab Escape ctrl+a shift+Tab …
   read [--limit CHARS]                 the page's text
-  scroll [down|up|top|bottom]
+  scroll [down|up [PAGES]|top|bottom] [--control N|NAME]   the page, or the list that control is in; says how far
+  scroll --to TEXT                     bring the first visible match into view
   wait [--text T] [--gone T] [--control NAME] [--url PART] [--sel CSS] [--timeout S]
                                        until all hold (default 10 s); exit 3 on timeout
   viewport [WxH|reset]                 page size in CSS px (390x844 phone); no WxH: show it
@@ -2590,14 +2773,13 @@ def dispatch(b, verb, args):
         text = m.js(TEXT_JS)
         return text[:limit] + (f'\n…[{len(text) - limit} more chars: read --limit N]' if len(text) > limit else '')
     if verb == 'scroll':
-        where = args[0] if args else 'down'
-        script = {'down': 'scrollBy(0, innerHeight * .8)', 'up': 'scrollBy(0, -innerHeight * .8)',
-                  'top': 'scrollTo(0, 0)', 'bottom': 'scrollTo(0, document.body.scrollHeight)'}.get(where)
-        if not script:
-            raise Usage('scroll down|up|top|bottom')
-        m.js(script)
-        time.sleep(.3)
-        return b.in_view()
+        to, control = take(args, '--to', True), take(args, '--control', True)
+        where, pages = args[0] if args else 'down', args[1] if len(args) > 1 else '1'
+        if len(args) > 2 or where not in ('down', 'up', 'top', 'bottom') or not re.fullmatch(r'[1-9]\d{0,2}', pages) or \
+                (len(args) == 2 and where in ('top', 'bottom')) or \
+                (to is not None and (args or control is not None or not to.strip())):
+            raise Usage('scroll [down|up [PAGES]|top|bottom] [--control N|NAME] | scroll --to TEXT')
+        return b.scroll_to(to) if to is not None else b.scroll(where, int(pages), control)
     if verb in ('back', 'forward', 'reload'):
         b.top()
         m.cmd({'back': 'WebDriver:Back', 'forward': 'WebDriver:Forward', 'reload': 'WebDriver:Refresh'}[verb])

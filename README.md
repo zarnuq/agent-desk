@@ -361,7 +361,16 @@ host bus.
 
 `status --json` includes running/paused/manual status, all managed windows,
 owned process summaries and the loaded Reach PID/starttime/binary SHA-256.
-`status.json` is also published for the widget without subprocess polling.
+`status.json` is also published for the widget without subprocess polling. `build` is the
+supervisor's own binary (a hash), and `status --json` adds `outdated`: an update replaces the
+binary but never a session that is already running, so `status` and `start` say when to restart.
+
+**State is pushed.** The supervisor sleeps until something happens: Reach's state socket
+(`session/reach.sock`) says a window, title, focus or desktop changed, a pidfd says an app
+exited. It then sends every `watch` client one whole state, so a client that connects late
+or reads slowly has nothing to replay. The pane and every `wait` use this. What nothing announces (a move
+or resize, a lapsed claim) is picked up within a second. A supervisor from before `watch`
+is polled instead.
 Logs (fresh on every `start`; they used to append across sessions) are `supervisor.log`, `river.log`, `input.log`, `view.log`, `viewer.log`, `activity.jsonl`
 and one `app-PID.log` per launch (`logs PID`) in that runtime directory. `error.json` records startup failures.
 
@@ -370,7 +379,9 @@ Commands:
 | Command | Purpose |
 | --- | --- |
 | `start [--real-config] [--reach PATH] [--wayvnc PATH] [--width N --height N]` | Idempotent startup; default 1920×1200, scale 1, agent Reach defaults |
-| `run [--wait-window TEXT [--timeout S]] -- COMMAND …` | Start an app using the private session environment; prints its PID. With `--wait-window`, waits for a new window whose appId/title contains TEXT and prints `PID WINDOW_ID`; if the app exits non-zero first, fails at once with the exit code (or signal) and the end of its log, instead of timing out |
+| `do STEP , STEP , …` | Several commands in one call, separated by a lone comma. Stops at the first that fails, says which did not run, and ends with a `look` |
+| `run [--wait-window TEXT [--timeout S]] [--throwaway] [--offline] -- COMMAND …` | Start an app using the private session environment; prints its PID. With `--wait-window`, waits for a new window whose appId/title contains TEXT and prints `PID WINDOW_ID`; if the app exits non-zero first, fails at once with the exit code (or signal) and the end of its log, instead of timing out. `--throwaway` and `--offline`: see below |
+| `changes PID` | What a `--throwaway` app added, changed or deleted in its copy of the home, and where the copies are |
 | `logs PID [--tail N]` | The last N (40) lines of an app's stdout/stderr (`app-PID.log`) |
 | `obsidian [--plugin-dir PATH] [--wait-window TEXT]` | Real vault, private profile + `.obsidian-agent` config, plugin copy |
 | `obsidian-reload [--plugin-dir PATH]` | Copy the plugin build again and reload it in the running private Obsidian |
@@ -380,6 +391,9 @@ Commands:
 | `geometry ID X Y W H` | Float and place a window using output-local geometry |
 | `close ID` | Ask the named app window to close |
 | `shot [--cursor] [--desktop N] [--window ID] PATH` | Capture the virtual output (or one visible window, or another desktop) using grim |
+| `look [PATH] [--full] [--text] [--scale F] [--timeout S]` | What an action did, in one call: waits until the screen settles (120 ms still), writes only the part that changed since the last look and where it is, and lists the windows. `--text` adds its OCR text. An app that takes longer than 0.4 s to react needs a `wait` first |
+| `watch [--json]` | The state now and on every change until the desktop stops: a summary line, or with `--json` one whole state per line |
+| `wait window TEXT` / `gone TEXT\|ID` / `exit PID` / `unclaimed` / `resumed` `[--timeout S] [--exact]` | Return the moment it is so (`exit` prints the code); on timeout exit 1 and say how things stand |
 | `wait-window TEXT [--timeout S]` | Print the id of a window whose appId/title contains TEXT |
 | `clip set TEXT` / `get` / `types` / `clear` `[--type MIME]` | The private clipboard (wl-copy/wl-paste); never bridged to the host |
 | `record start PATH` / `record stop` | wf-recorder video of the output |
@@ -392,16 +406,30 @@ Commands:
 | `find-text TEXT [--window ID] [--all]` | OCR (tesseract, `app-text/tesseract`): screen `X Y` of a phrase |
 | `ocr [--window ID \| --region X Y W H] [--psm N]` | OCR: print the text, spacing kept |
 | `move X Y` / `click [left\|middle\|right]` | Absolute pointer and buttons |
+| `click [BUTTON] X Y [--force]` | Refuses (exit 3) when that spot changed since the last `look`, unless `--force` |
+| `click [BUTTON] --text TEXT [--window ID] [--timeout S]` | Find it by OCR and click it; refuses, with their places, when there are several |
 | `scroll up\|down\|left\|right [COUNT]` | Scroll through virtual pointer events |
 | `drag X1 Y1 X2 Y2` | Left-button drag |
-| `type -- TEXT` | Literal multiline/Unicode keyboard input through wtype |
+| `type -- TEXT` | Literal multiline/Unicode keyboard input through wtype. An X11 window gets real US-layout keys instead, and refuses other characters: `clip set` and `key Ctrl+v` |
 | `type --keycodes [--hold MS] [--delay MS] -- TEXT` | ASCII as US-layout keys with real Shift, for remote consoles that read keycodes |
 | `key [--repeat N] [--hold MS] [--delay MS] CHORD …` / `key --down KEY` / `key --up KEY` | XKB key names/chords, several per call |
 | `release` | Release held agent keys/buttons |
+| `controls [--find TEXT] [--app NAME] [--all]` | The buttons, fields and menus of native apps and Chromium pages, numbered. A number stays with its control and never comes to mean another |
+| `press NAME\|N [--action A] [--confirmed]` | Use one, whatever covers it, and report what changed. One that may lose data needs `--confirmed` (exit 4) |
+| `fill NAME=VALUE …` | Fields, checkboxes (`on`/`off`) and numbers, each read back. Never a password field |
+| `text [--all] [PID]` | The exact text of a kitty started with `run`, with `--all` its scrollback too: no OCR |
 | `a11y apps` / `a11y tree --depth N` | Read the private accessibility tree |
 | `view [--control] [--no-open]` | Open the pane, or only prepare the socket |
 | `pane` | The viewer/control window |
 | `pause` / `resume` / `stop` | Ownership and lifecycle |
+
+**Throwaway home.** `run --throwaway` gives the app an overlay (bubblewrap): it reads the real
+home, its writes land in the session's runtime directory, `changes PID` lists them, and
+`stop` deletes them. It has its own D-Bus, so services that write settings stay inside too.
+Only the home is covered: `/tmp` and other mounts are the real ones, so it protects against
+mess, not malice. Changing the same files in the real home meanwhile is undefined. `--offline`
+takes the network away, localhost included. Apps from a grabbit environment (Chromium, Nemo)
+set up their own sandbox and are refused in both.
 
 Held agent input expires after five seconds. Commands are serialized and fail
 when paused or when an endpoint is missing; there is no host-input fallback.

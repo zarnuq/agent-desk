@@ -11,7 +11,7 @@
 
 mod apps;
 mod icons;
-mod rfb;
+pub mod rfb;
 
 use crate::util::{base_of, check_name, home, runtime, session_names, session_of, session_root, supervisor_alive, MAIN};
 
@@ -24,7 +24,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Weak, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -147,6 +147,46 @@ fn note_worker() -> mpsc::Sender<(PathBuf, String)> {
     tx
 }
 
+/// What a session's supervisor last pushed; None while it is stopped or too old to push,
+/// and status.json is read instead.
+#[derive(Default)]
+struct Pushed {
+    status: Mutex<Option<Value>>,
+    fresh: AtomicBool,
+}
+
+/// Follow a session until its tab is gone (`pushed` dropped), across stops and starts.
+fn follow(root: PathBuf, pushed: Weak<Pushed>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let put = |status: Option<Value>| {
+            let Some(p) = pushed.upgrade() else { return false };
+            let mut held = p.status.lock().unwrap();
+            if held.is_some() || status.is_some() {
+                *held = status;
+                p.fresh.store(true, Ordering::SeqCst);
+                ctx.request_repaint();
+            }
+            true
+        };
+        loop {
+            if let Ok(Some(mut feed)) = crate::watch::Feed::open(&root) {
+                while let Ok(state) = feed.next(1.0) {
+                    if state.as_ref().is_some_and(|s| s["ok"].as_bool() != Some(true)) {
+                        break; // refused: status.json, and ask again
+                    }
+                    if !(if state.is_some() { put(state) } else { pushed.strong_count() > 0 }) {
+                        return;
+                    }
+                }
+            }
+            if !put(None) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
 /// One agent desktop: a tab.
 struct Session {
     name: String,
@@ -155,6 +195,7 @@ struct Session {
     texture: Option<TextureHandle>,
     /// Counts uploaded frames, so Compare knows when to look again.
     generation: u64,
+    pushed: Arc<Pushed>,
     status: Value,
     running: bool,
     manual: bool,
@@ -169,13 +210,17 @@ impl Session {
     fn new(base: &Path, name: &str, ctx: &egui::Context) -> Self {
         let root = session_root(base, name);
         let vnc = rfb::Shared::new();
-        rfb::spawn(root.join("view.vnc"), vnc.clone(), ctx.clone());
+        let repaint = ctx.clone();
+        rfb::spawn(root.join("view.vnc"), vnc.clone(), move || repaint.request_repaint());
+        let pushed = Arc::new(Pushed::default());
+        follow(root.clone(), Arc::downgrade(&pushed), ctx.clone());
         Self {
             name: name.to_owned(),
             root,
             vnc,
             texture: None,
             generation: 0,
+            pushed,
             status: Value::Null,
             running: false,
             manual: false,
@@ -186,7 +231,9 @@ impl Session {
     }
 
     fn poll(&mut self, action_failed: bool) {
-        self.status = crate::util::read_json(&self.root.join("status.json")).unwrap_or(Value::Null);
+        self.pushed.fresh.store(false, Ordering::SeqCst); // before the read: a push after it polls again
+        let pushed = self.pushed.status.lock().unwrap().clone();
+        self.status = pushed.unwrap_or_else(|| crate::util::read_json(&self.root.join("status.json")).unwrap_or(Value::Null));
         self.running = self.status["running"].as_bool() == Some(true) && supervisor_alive(&self.root);
         let reported = self.running && self.status["manual"].as_bool() == Some(true);
         let (manual, keep) = effective_manual(reported, self.handed_back.map(|at| at.elapsed()), action_failed);
@@ -503,7 +550,8 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if Instant::now() < self.next_poll {
+        // At once on a push; on a timer for what isn't one (tabs, `view`, older supervisors).
+        if Instant::now() < self.next_poll && !self.sessions.iter().any(|s| s.pushed.fresh.load(Ordering::SeqCst)) {
             return;
         }
         self.next_poll = Instant::now() + Duration::from_millis(500);

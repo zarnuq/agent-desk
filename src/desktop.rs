@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -17,13 +17,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::keys::{chord_symbols, press, us_chord, Rfb};
+use crate::throwaway;
 use crate::util::*;
+use crate::watch::{drain, news, Watcher};
 
-pub const MUTATIONS: [&str; 18] = [
+pub const MUTATIONS: [&str; 20] = [
     "run", "obsidian-cli", "obsidian", "obsidian-reload", "key", "type", "move", "click", "scroll", "drag", "focus", "desktop", "send",
-    "geometry", "close", "clip", "release", "kill",
+    "geometry", "close", "clip", "release", "kill", "press", "fill",
 ];
 const BROWSER: &str = "browser"; // also a mutation: its gate shares the claim and pause checks
+const MAX_WATCHERS: usize = 32;
 const CLAIM_TTL: u64 = 300; // idle seconds before an unreleased claim lapses
 pub const SESSION_KEYS: [&str; 13] = [
     "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "AGENT_DESK_RUNTIME",
@@ -115,6 +118,7 @@ pub fn pane_running(root: &Path) -> bool {
 struct Proc {
     child: Child,
     program: String,
+    exited: Option<OwnedFd>, // a pidfd: readable once it exits, dropped once that is seen
 }
 
 impl Proc {
@@ -122,15 +126,25 @@ impl Proc {
         self.child.id() as i32
     }
     fn exit(&mut self) -> Option<i32> {
-        match self.child.try_wait() {
+        let code = match self.child.try_wait() {
             Ok(Some(status)) => Some(status.code().unwrap_or_else(|| -std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0))),
             Ok(None) => None,
             Err(_) => Some(-1),
+        };
+        if code.is_some() {
+            self.exited = None;
         }
+        code
     }
     fn alive(&mut self) -> bool {
         self.exit().is_none()
     }
+}
+
+/// None if the kernel has none to give: the exit is then seen by the next refresh.
+fn pidfd(pid: u32) -> Option<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
 fn wait_for(child: &mut Child, timeout: f64) -> bool {
@@ -157,6 +171,7 @@ pub struct Desktop {
     recording_path: String,
     clip_bridge: Vec<usize>,
     apps: Vec<i32>, // pids of processes started by run/obsidian: the only ones `kill` may end
+    terminals: Vec<(i32, String)>, // kitty: its pid and control socket
     procs: Vec<Proc>,
     river: Option<usize>,
     vnc: Option<usize>,
@@ -173,6 +188,10 @@ pub struct Desktop {
     last_shot_logged: f64,
     last_windows: Value, // the last window list reach gave, reused while a `list` fails
     desktop: Option<i64>, // the one on screen; an older Reach leaves an empty one unknown
+    last_own: f64,       // the same for commands of an agent that were carried out, bar the clipboard
+    last_input: f64,     // monotonic time of the last command that acts on the desktop
+    build: String,       // this supervisor's own binary, see `outdated`
+    activity: u64,       // lines in activity.jsonl, so a watcher knows to read it again
     list_retry: f64,     // monotonic time before which a failed reach isn't asked again
 }
 
@@ -198,6 +217,7 @@ impl Desktop {
             recording_path: String::new(),
             clip_bridge: Vec::new(),
             apps: Vec::new(),
+            terminals: Vec::new(),
             procs: Vec::new(),
             river: None,
             vnc: None,
@@ -214,6 +234,10 @@ impl Desktop {
             last_shot_logged: 0.0,
             last_windows: json!([]),
             desktop: None,
+            build: build_of(std::process::id() as i64).unwrap_or_default(),
+            activity: 0,
+            last_own: 0.0,
+            last_input: 0.0,
             list_retry: 0.0,
         }
     }
@@ -234,7 +258,8 @@ impl Desktop {
             .stderr(log);
         new_session(&mut cmd);
         let child = cmd.spawn().map_err(|e| anyhow!("{}: {e}", args[0]))?;
-        self.procs.push(Proc { child, program: args[0].clone() });
+        let exited = pidfd(child.id());
+        self.procs.push(Proc { child, program: args[0].clone(), exited });
         Ok(self.procs.len() - 1)
     }
 
@@ -378,6 +403,7 @@ impl Desktop {
             ),
         )?;
         private_dir(&self.root.join("session"))?;
+        throwaway::clear(&self.root); // left by a supervisor that was killed
         let root = self.root.display().to_string();
         let mut env = base_env();
         env.insert("XDG_RUNTIME_DIR".into(), format!("{root}/session"));
@@ -539,6 +565,7 @@ impl Desktop {
             "reach_pid": self.reach_pid, "reach_starttime": self.reach_identity, "reach_sha256": self.reach_sha256,
             "real_config": self.real_config, "claim": claim, "recording": recording,
             "processes": processes, "viewer": pane_running(&self.root), "stale": stale,
+            "build": self.build, "activity": self.activity,
         }))
     }
 
@@ -552,6 +579,10 @@ impl Desktop {
         }
         let path = env.get("PATH").cloned().unwrap_or_default();
         env.insert("PATH".into(), format!("{}:{path}", shim_dir().display()));
+        // Electron, Chromium and Qt keep their controls to themselves unless told.
+        for key in ["ACCESSIBILITY_ENABLED", "QT_LINUX_ACCESSIBILITY_ALWAYS_ON"] {
+            env.insert(key.into(), "1".into());
+        }
         env
     }
 
@@ -672,7 +703,7 @@ impl Desktop {
     }
 
     /// One line of activity.jsonl, the pane's History. Fresh per session.
-    pub fn log_activity(&self, who: &str, text: &str, by: Option<&str>, error: Option<&str>) -> Result<()> {
+    pub fn log_activity(&mut self, who: &str, text: &str, by: Option<&str>, error: Option<&str>) -> Result<()> {
         let mut entry = json!({"t": (epoch() * 1000.0).round() / 1000.0, "who": who, "text": text});
         if let Some(by) = by {
             entry["by"] = by.into();
@@ -682,6 +713,7 @@ impl Desktop {
         }
         let mut log = OpenOptions::new().create(true).append(true).mode(0o600).open(self.root.join("activity.jsonl"))?;
         log.write_all(format!("{entry}\n").as_bytes())?;
+        self.activity += 1;
         Ok(())
     }
 
@@ -740,7 +772,9 @@ impl Desktop {
             "scroll" => Some(format!("Scrolled {}", args.join(" "))),
             "drag" if args.len() == 4 => Some(format!("Dragged from {}, {} to {}, {}", args[0], args[1], args[2], args[3])),
             "run" => {
-                let mut rest = if args.first().map(String::as_str) == Some("--") { &args[1..] } else { args };
+                let options = args.iter().take_while(|a| ["--throwaway", "--offline"].contains(&a.as_str())).count();
+                let mut rest = &args[options..];
+                rest = rest.strip_prefix(&["--".to_owned()]).unwrap_or(rest);
                 // `env VAR=x … prog`: name the program, not the environment.
                 if rest.first().map(String::as_str) == Some("env") {
                     let skip = 1 + rest[1..].iter().take_while(|a| a.contains('=') || a.starts_with('-')).count();
@@ -777,7 +811,7 @@ impl Desktop {
                 "clear" => Some("Cleared the clipboard".to_owned()),
                 _ => None,
             }),
-            "shot" => {
+            "shot" | "look" => {
                 // wait-idle and OCR poll shots; one line per 10 s is enough.
                 if monotonic() - self.last_shot_logged < 10.0 {
                     return None;
@@ -793,7 +827,14 @@ impl Desktop {
                 (Some(verb), _) => format!("Used the browser ({verb})"),
                 _ => "Used the browser".into(),
             }),
-            "a11y" => Some("Read the accessibility tree".into()),
+            "a11y" | "controls" => Some("Read the app's controls".into()),
+            "text" => Some("Read a terminal".into()),
+            "press" => Some(format!("Pressed {}", operands(args).first().map_or("", |a| a))),
+            // Names only: values can be private.
+            "fill" => {
+                let names: Vec<&str> = operands(args).into_iter().filter_map(|a| a.split_once('=')).map(|(n, _)| n).collect();
+                Some(format!("Filled {}", names.join(", ")))
+            }
             "claim" if !args.is_empty() => Some(format!("{} claimed the desktop", args[0])),
             "unclaim" => {
                 if self.claim_info().is_null() {
@@ -843,8 +884,17 @@ impl Desktop {
         let ours = self.claim.as_ref().map(|c| c.token.clone());
         let token = token.and_then(|t| t.split(',').find(|t| Some(*t) == ours.as_deref()));
         let user = user && USER_COMMANDS.contains(&command);
-        if command == "status" {
-            return self.status();
+        if command == "status" || command == "watch" {
+            return self.status(); // `serve` keeps a watcher's connection
+        }
+        if command == "look" {
+            if !self.healthy() {
+                bail!("agent desktop is unhealthy; stop and start it again");
+            }
+            // The client reads the frames itself. It needs to know how long an app has had to
+            // react, and whether this look is the acting agent's or a bystander's.
+            let ours = self.claim_info().is_null() || token.is_some();
+            return Ok(json!({"ok": true, "since_input": monotonic() - self.last_input, "since_own": monotonic() - self.last_own, "ours": ours}));
         }
         if command == "note" {
             if args.len() != 1 || args[0].chars().count() > 200 {
@@ -901,9 +951,15 @@ impl Desktop {
         if !self.healthy() {
             bail!("agent desktop is unhealthy; stop and start it again");
         }
+        if is_mutation(command) {
+            self.last_input = monotonic();
+        }
         // Under manual control Miles uses clip himself to paste into the desktop.
         if (is_mutation(command) || switches) && self.paused && !user && !(command == "clip" && self.manual) {
             bail!("agent input is paused; resume explicitly before acting");
+        }
+        if is_mutation(command) && !user && command != "clip" {
+            self.last_own = monotonic();
         }
         match command {
             "pause" | "resume" => {
@@ -971,7 +1027,48 @@ impl Desktop {
                 let owners = self.owned_obsidian();
                 Ok(json!({"ok": true, "output": self.obsidian_cli(args, &notes(), &owners)?}))
             }
+            "controls" | "press" | "fill" => {
+                crate::helpers::path("browser.py")?; // its list of destructive words
+                let out = run_timeout(
+                    Command::new("/usr/bin/python3").arg(crate::helpers::path("a11y.py")?).arg(command).args(args).env_clear().envs(&self.env),
+                    Duration::from_secs(15),
+                )?;
+                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                let code = out.status.code().unwrap_or(1);
+                if text.is_empty() || !(0..=4).contains(&code) {
+                    text.push_str(&String::from_utf8_lossy(&out.stderr));
+                }
+                Ok(json!({"ok": true, "output": text, "code": code}))
+            }
+            "text" => {
+                let (opts, rest) = leading_options(args, &["--all"], &[])?;
+                let live: Vec<(i32, String)> =
+                    self.terminals.clone().into_iter().filter(|(pid, _)| self.procs.iter_mut().any(|p| p.pid() == *pid && p.alive())).collect();
+                let (_, socket) = match (rest.as_slice(), live.as_slice()) {
+                    ([], [one]) => one,
+                    ([], []) => bail!("no kitty started with `run` is open"),
+                    ([], many) => bail!("text requires PID: {}", many.iter().map(|(p, _)| p.to_string()).collect::<Vec<_>>().join(", ")),
+                    ([pid], _) => live.iter().find(|(p, _)| p.to_string() == *pid).ok_or_else(|| anyhow!("{pid} is not a kitty started with `run`"))?,
+                    _ => bail!("text requires [--all] [PID]"),
+                };
+                let extent = if opts.contains_key("--all") { "all" } else { "screen" };
+                let out = run_checked(
+                    Command::new("kitten").args(["@", "--to", &format!("unix:{socket}"), "get-text", "--extent", extent]).env_clear().envs(&self.env),
+                    Duration::from_secs(5),
+                )?;
+                Ok(json!({"ok": true, "output": String::from_utf8_lossy(&out.stdout)}))
+            }
             "a11y" => {
+                // The same helper also presses and fills, which must pass the gates above.
+                let reads = match args {
+                    [] => true,
+                    [what] => what == "apps" || what == "tree",
+                    [what, depth, n] => (what == "apps" || what == "tree") && depth == "--depth" && n.parse::<u8>().is_ok(),
+                    _ => false,
+                };
+                if !reads {
+                    bail!("a11y takes apps or tree, then --depth N");
+                }
                 let helper = crate::helpers::path("a11y.py")?;
                 let out = run_checked(
                     Command::new("/usr/bin/python3").arg(helper).args(args).env_clear().envs(&self.env),
@@ -1067,6 +1164,8 @@ impl Desktop {
         }
         if target.ends_with(".ppm") {
             cmd.args(["-t", "ppm"]); // uncompressed: fast for polling
+        } else {
+            cmd.args(["-l", "1"]); // a third faster than grim's 6, 7% larger
         }
         cmd.args(&scale).args(&region).arg(&target).env_clear().envs(&self.env);
         run_checked(&mut cmd, Duration::from_secs(10))?;
@@ -1166,7 +1265,10 @@ impl Desktop {
     }
 
     fn run_app(&mut self, command: &str, args: &[String], cwd: Option<&Path>) -> Result<Value> {
-        let mut argv: Vec<String> = args.to_vec();
+        let (mut opts, mut argv) = (BTreeMap::new(), args.to_vec());
+        if command == "run" {
+            (opts, argv) = leading_options(args, &["--throwaway", "--offline"], &[])?;
+        }
         if command == "obsidian" {
             let state = session_state(&self.root);
             let plugin = plugin_dir(args, "obsidian", &state)?;
@@ -1222,8 +1324,28 @@ impl Desktop {
         // The caller's directory, as a shell would; one that is gone would stop
         // sandboxed apps from starting at all.
         let cwd = cwd.filter(|d| d.is_dir()).map(Path::to_path_buf).unwrap_or_else(home);
+        // A kitty that answers on a socket in this private dir: `text` reads it exactly.
+        let mut terminal = None;
+        if Path::new(&argv[0]).file_name().is_some_and(|n| n == "kitty") && !argv.get(1).is_some_and(|a| a.starts_with(['+', '@'])) {
+            let socket = self.root.join(format!("session/kitty-{}.sock", self.procs.len())).display().to_string();
+            argv.splice(1..1, strings(&["-o", "allow_remote_control=socket-only", "--listen-on", &format!("unix:{socket}")]));
+            terminal = Some(socket);
+        }
+        let browsers = ["chromium", "chromium-browser", "chrome", "google-chrome", "google-chrome-stable", "brave", "brave-browser"];
+        if Path::new(&argv[0]).file_name().is_some_and(|n| browsers.iter().any(|b| n == *b)) {
+            argv.insert(1, "--force-renderer-accessibility".into()); // `controls` sees the page too
+        }
+        // Named by the time, so one that could not be deleted is never used again.
+        let (throwaway, overlay) = (opts.contains_key("--throwaway"), format!("{}", (epoch() * 1e6) as u64));
+        if !opts.is_empty() {
+            argv = throwaway::wrap(&self.root, &overlay, throwaway, opts.contains_key("--offline"), argv)?;
+        }
         let idx = self.spawn_in(&argv, &env, "app-new", &cwd)?;
         let pid = self.procs[idx].pid();
+        self.terminals.extend(terminal.map(|socket| (pid, socket)));
+        if throwaway {
+            throwaway::named(&self.root, &overlay, pid)?;
+        }
         // One log per launch, named by the PID `run` prints. Commands are serialized,
         // so no other launch can be writing app-new.log.
         fs::rename(self.root.join("app-new.log"), self.root.join(format!("app-{pid}.log")))?;
@@ -1238,14 +1360,24 @@ impl Desktop {
                 if rest.len() != 1 || rest[0].chars().count() > 4000 {
                     bail!("type requires one literal string, at most 4000 characters");
                 }
+                let display = self.env.get("DISPLAY").cloned().unwrap_or_default();
                 let rfb = self.rfb()?;
                 if !rfb.keys.is_empty() || rfb.buttons != 0 {
                     bail!("release held input before typing text");
                 }
-                if opts.contains_key("--keycodes") {
+                let x11 = !opts.contains_key("--keycodes") && crate::x11::focused(&display);
+                if x11 && rest[0].chars().any(|c| us_chord(c).is_err()) {
+                    bail!("this X11 window takes only characters on a US keyboard from type; use `clip set` and `key Ctrl+v`");
+                }
+                if x11 || opts.contains_key("--keycodes") {
                     let chords: Vec<Vec<u32>> =
                         rest[0].chars().map(|c| us_chord(c).and_then(|ch| chord_symbols(&ch))).collect::<Result<_>>()?; // all checked before any key
                     let (hold, delay) = timing(&opts, chords.len())?;
+                    if x11 {
+                        // The first key after another keyboard's loses its Shift there.
+                        press(rfb, &chord_symbols("Shift_L")?, hold)?;
+                        sleep(0.03);
+                    }
                     for symbols in chords {
                         press(rfb, &symbols, hold)?;
                         sleep(delay);
@@ -1257,10 +1389,12 @@ impl Desktop {
                 }
                 // Seed an unheld Escape release so Chromium doesn't discard a leading
                 // space assigned to wtype's first generated keycode.
-                run_checked(
-                    Command::new("wtype").args(["-p", "Escape", "-d", "2", "--", &rest[0]]).env_clear().envs(&self.env),
-                    Duration::from_secs(20),
-                )?;
+                for part in typed_parts(&rest[0]) {
+                    run_checked(
+                        Command::new("wtype").args(["-p", "Escape", "-d", "2", "--", part]).env_clear().envs(&self.env),
+                        Duration::from_secs(20),
+                    )?;
+                }
             }
             "key" => {
                 let (opts, rest) = leading_options(args, &["--down", "--up"], &["--hold", "--delay", "--repeat"])?;
@@ -1372,7 +1506,33 @@ impl Desktop {
         for i in (0..self.procs.len()).rev() {
             self.terminate(Some(i));
         }
+        throwaway::clear(&self.root);
     }
+}
+
+/// The names given to `press` or `fill`, without options and their values.
+fn operands(args: &[String]) -> Vec<&String> {
+    let valued = |a: &String| a == "--action" || a == "--app";
+    args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && valued(&args[i - 1]))).map(|(_, a)| a).collect()
+}
+
+/// TEXT in pieces of at most 12 different characters. wtype gives each character the
+/// next key code, and Chromium and X11 apps act on the code as well as the character:
+/// past the digit row they are Backspace, Tab, and in time F1, which opens a help page.
+fn typed_parts(text: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut seen) = (Vec::new(), 0, Vec::new());
+    for (at, c) in text.char_indices() {
+        if !seen.contains(&c) {
+            if seen.len() == 12 {
+                parts.push(&text[start..at]);
+                start = at;
+                seen.clear();
+            }
+            seen.push(c);
+        }
+    }
+    parts.push(&text[start..]);
+    parts
 }
 
 /// The desktop on screen: a Reach that says so, else the one a visible window is on.
@@ -1469,23 +1629,31 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-fn accept_within(listener: &UnixListener, ms: i32) -> Result<Option<UnixStream>> {
-    let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    let n = unsafe { libc::poll(&mut pfd, 1, ms) };
-    if n < 0 {
+/// Sleep until one of `fds` is ready or `timeout` passes; true where it is.
+fn ready(fds: &[(RawFd, libc::c_short)], timeout: Duration) -> Result<Vec<bool>> {
+    let mut set: Vec<libc::pollfd> = fds.iter().map(|&(fd, events)| libc::pollfd { fd, events, revents: 0 }).collect();
+    let ms = timeout.as_micros().div_ceil(1000) as i32; // rounded down, the last ms would spin
+    if unsafe { libc::poll(set.as_mut_ptr(), set.len() as libc::nfds_t, ms) } < 0 {
         let e = std::io::Error::last_os_error();
-        if e.kind() == std::io::ErrorKind::Interrupted {
-            return Ok(None);
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e.into());
         }
-        return Err(e.into());
+        return Ok(vec![false; fds.len()]);
     }
-    if n == 0 {
-        return Ok(None);
-    }
-    Ok(Some(listener.accept()?.0))
+    Ok(set.iter().map(|p| p.revents != 0).collect())
 }
 
-fn handle_connection(desktop: &mut Desktop, conn: &mut UnixStream) -> Value {
+/// Reach's state socket: a line whenever a window, title, focus or desktop changes. Only
+/// the wakeup is used; `list` also has geometry. None: an older Reach, or it hung up.
+fn reach_events(root: &Path) -> Option<UnixStream> {
+    let sock = UnixStream::connect(root.join("session/reach.sock")).ok()?;
+    sock.set_nonblocking(true).ok()?;
+    Some(sock)
+}
+
+/// The reply, and whether the client stays for more (`watch`).
+fn handle_connection(desktop: &mut Desktop, conn: &mut UnixStream, watchers: usize) -> (Value, bool) {
+    let mut watch = false;
     let result = (|| -> Result<(Value, Option<(String, String, Option<String>)>)> {
         let (_, uid) = peer_cred(conn.as_raw_fd())?;
         if uid != unsafe { libc::getuid() } {
@@ -1501,11 +1669,16 @@ fn handle_connection(desktop: &mut Desktop, conn: &mut UnixStream) -> Value {
         let token = message["claim"].as_str().map(str::to_owned);
         let user = message["user"].as_bool() == Some(true);
         let cwd = message["cwd"].as_str().map(PathBuf::from);
+        if command == "watch" && watchers >= MAX_WATCHERS {
+            // Not an error of this function: those release the agent's held input.
+            return Ok((json!({"ok": false, "error": format!("{MAX_WATCHERS} clients are watching already")}), None));
+        }
+        watch = command == "watch";
         let entry = desktop.describe(&command, &args, user);
         let result = desktop.handle(&command, &args, token.as_deref(), user, cwd.as_deref());
         Ok((result.unwrap_or_else(|e| { desktop.release_input(); json!({"ok": false, "error": e.to_string()}) }), entry))
     })();
-    match result {
+    let value = match result {
         Ok((value, entry)) => {
             if let Some((who, text, by)) = entry {
                 let error = if value["ok"].as_bool() == Some(true) { None } else { value["error"].as_str() };
@@ -1517,7 +1690,8 @@ fn handle_connection(desktop: &mut Desktop, conn: &mut UnixStream) -> Value {
             desktop.release_input();
             json!({"ok": false, "error": e.to_string()})
         }
-    }
+    };
+    (value, watch)
 }
 
 pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, options: &Value) -> Result<()> {
@@ -1537,21 +1711,44 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
         let listener = UnixListener::bind(root.join("control.sock"))?;
         write_json(&root.join("supervisor.json"), &record)?;
         let mut last_status = String::new();
-        let mut last_refresh = Instant::now() - Duration::from_secs(10);
-        // A command's effect on the window list lands just after its reply (a
-        // close is a request the app answers), so for 2 s after one the status
-        // refreshes every 100 ms: the bar drops a closed window in ~0.1 s, not ~1 s.
+        let mut last_pushed = Value::Null;
+        let mut watchers: Vec<Watcher> = Vec::new();
+        let mut reach = reach_events(&root);
+        let mut reach_tried = Instant::now();
+        // Refreshed when Reach or an app's exit says something changed, after every
+        // command, and once a second for what nothing announces (a move or resize, the
+        // pane opening, a claim lapsing). After a command also every 100 ms for a moment:
+        // its effect lands just after its reply. Longer without Reach's events.
+        let mut changed = true;
+        let mut last_refresh = Instant::now();
         let mut burst_until = Instant::now();
         while desktop.running && !STOP.load(Ordering::SeqCst) {
-            let burst = Instant::now() < burst_until;
-            let every = if burst { Duration::from_millis(100) } else { Duration::from_secs(1) };
-            if last_refresh.elapsed() >= every {
-                let snapshot = desktop.status()?.to_string();
+            let every = Duration::from_millis(if changed {
+                20 // a title that changes every frame doesn't need a `list` for each
+            } else if Instant::now() < burst_until {
+                100
+            } else {
+                1000
+            });
+            if last_refresh.elapsed() >= every || last_status.is_empty() {
+                changed = false;
+                let status = desktop.status()?;
+                last_refresh = Instant::now(); // after a slow `list`, so commands get their turn
+                let snapshot = status.to_string();
                 if snapshot != last_status {
-                    write_json(&root.join("status.json"), &serde_json::from_str(&snapshot)?)?;
+                    write_json(&root.join("status.json"), &status)?;
                     last_status = snapshot;
                 }
-                last_refresh = Instant::now();
+                let news = news(&status);
+                if news != last_pushed {
+                    watchers.retain_mut(|w| w.push(&last_status));
+                    last_pushed = news;
+                }
+                if reach.is_none() && reach_tried.elapsed() >= Duration::from_secs(1) {
+                    reach_tried = Instant::now();
+                    reach = reach_events(&root);
+                }
+                continue; // `every` is another now
             }
             if let Some(rfb) = desktop.rfb.as_mut() {
                 if (!rfb.keys.is_empty() || rfb.buttons != 0) && monotonic() - rfb.last_input > 5.0 {
@@ -1572,16 +1769,45 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
                     }
                 }
             }
-            let Some(mut conn) = accept_within(&listener, if burst { 50 } else { 250 })? else {
+            let exits: Vec<(usize, RawFd)> =
+                desktop.procs.iter().enumerate().filter_map(|(i, p)| Some((i, p.exited.as_ref()?.as_raw_fd()))).collect();
+            let mut fds = vec![(listener.as_raw_fd(), libc::POLLIN), (reach.as_ref().map_or(-1, |r| r.as_raw_fd()), libc::POLLIN)];
+            fds.extend(exits.iter().map(|&(_, fd)| (fd, libc::POLLIN)));
+            fds.extend(watchers.iter().map(|w| (w.sock.as_raw_fd(), libc::POLLIN | if w.wants_write() { libc::POLLOUT } else { 0 })));
+            let ready = ready(&fds, every.saturating_sub(last_refresh.elapsed()))?;
+            if ready[1] {
+                changed = true;
+                if !reach.as_ref().is_some_and(drain) {
+                    reach = None; // it drops a reader that was busy too long; the refresh reconnects
+                }
+            }
+            for (&(i, _), _) in exits.iter().zip(&ready[2..]).filter(|(_, r)| **r) {
+                changed = true;
+                desktop.procs[i].exit();
+            }
+            let mut writable = ready[2 + exits.len()..].iter();
+            watchers.retain_mut(|w| !writable.next().is_some_and(|r| *r) || (w.connected() && w.resume(&last_status)));
+            if !ready[0] {
                 let river = desktop.river;
                 if !desktop.alive(river) {
                     bail!("private river exited");
                 }
                 continue;
-            };
-            let result = handle_connection(&mut desktop, &mut conn);
+            }
+            let mut conn = listener.accept()?.0;
+            let (result, watch) = handle_connection(&mut desktop, &mut conn, watchers.len());
+            changed = true;
             last_refresh = Instant::now() - Duration::from_secs(10);
-            burst_until = Instant::now() + Duration::from_secs(2);
+            burst_until = Instant::now() + Duration::from_millis(if reach.is_some() { 300 } else { 2000 });
+            if watch {
+                last_pushed = Value::Null; // it has seen this state, not the last one pushed
+                if let Ok(mut w) = Watcher::new(conn) {
+                    if w.push(&result.to_string()) {
+                        watchers.push(w);
+                    }
+                }
+                continue;
+            }
             let mut reply = Deadline { sock: &conn, until: Instant::now() + Duration::from_secs(2) };
             let _ = reply.write_all(format!("{result}\n").as_bytes());
         }
@@ -1663,6 +1889,13 @@ fn install_plugin(plugin: &Path, config: &Path, state: &Path, notes: &Path) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_text_is_split_by_different_characters() {
+        assert_eq!(typed_parts("aaaaaaaaaaaaaaaa bbbbbbbbbbbbb"), ["aaaaaaaaaaaaaaaa bbbbbbbbbbbbb"]);
+        assert_eq!(typed_parts("abcdefghijkl\u{e9}a"), ["abcdefghijkl", "\u{e9}a"]);
+        assert_eq!(typed_parts(""), [""]);
+    }
 
     #[test]
     fn vault_prefers_the_open_one() {

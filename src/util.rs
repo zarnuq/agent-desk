@@ -221,21 +221,26 @@ pub fn not_running(error: &anyhow::Error) -> bool {
 
 /// One request to the supervisor. Errors from the supervisor become this error's text.
 pub fn request_at(root: &Path, command: &str, args: &[String]) -> Result<Value> {
+    request_within(root, command, args, 90.0) // first `obsidian` bootstraps a profile
+}
+
+/// `request_at` that gives up on a busy supervisor after `timeout` seconds.
+pub fn request_within(root: &Path, command: &str, args: &[String], timeout: f64) -> Result<Value> {
     let claim = std::env::var("AGENT_DESK_CLAIM").ok().filter(|c| !c.is_empty());
-    let result = request_with(root, command, args, claim.as_deref());
+    let result = request_with(root, command, args, claim.as_deref(), timeout);
     // A supervisor from before sessions compares the whole variable: offer it each token.
     match (&result, &claim) {
         (Err(e), Some(all)) if all.contains(',') && e.to_string().contains("claimed by ") => {
-            all.split(',').map(|one| request_with(root, command, args, Some(one))).find(Result::is_ok).unwrap_or(result)
+            all.split(',').map(|one| request_with(root, command, args, Some(one), timeout)).find(Result::is_ok).unwrap_or(result)
         }
         _ => result,
     }
 }
 
-fn request_with(root: &Path, command: &str, args: &[String], claim: Option<&str>) -> Result<Value> {
+fn request_with(root: &Path, command: &str, args: &[String], claim: Option<&str>, timeout: f64) -> Result<Value> {
     let mut sock = UnixStream::connect(root.join("control.sock"))?;
-    sock.set_read_timeout(Some(Duration::from_secs(90)))?; // first `obsidian` bootstraps a profile
-    sock.set_write_timeout(Some(Duration::from_secs(90)))?;
+    sock.set_read_timeout(Some(Duration::from_secs_f64(timeout)))?;
+    sock.set_write_timeout(Some(Duration::from_secs_f64(timeout)))?;
     // The pane's runner sets this for the user's own run/close/focus: those skip the
     // agent's claim and pause gates. Advisory, like the history (same uid).
     let user = std::env::var("AGENT_DESK_AS_USER").is_ok_and(|v| v == "1");
@@ -428,6 +433,29 @@ pub fn sleep(seconds: f64) {
 
 pub fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-desk"))
+}
+
+/// Which build a process runs: its binary's hash, readable even after an update deleted
+/// the file. The version number doesn't move between builds.
+pub fn build_of(pid: i64) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(fs::read(format!("/proc/{pid}/exe"))?);
+    Ok(digest.iter().take(6).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Does this session's supervisor run another build than this command? An update
+/// replaces the binary, never a session that is already running.
+pub fn outdated(root: &Path, status: &Value) -> bool {
+    // The usual case, without reading 16 MB: the same file.
+    let file = |p: String| fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    let pid = read_json(&root.join("supervisor.json")).ok().and_then(|r| r["pid"].as_i64()).unwrap_or(0);
+    if file(format!("/proc/{pid}/exe")).is_some_and(|f| Some(f) == file("/proc/self/exe".into())) {
+        return false;
+    }
+    let theirs = status["build"].as_str().map(str::to_owned).or_else(|| {
+        build_of(pid).ok() // from before `build`
+    });
+    theirs.is_some_and(|t| build_of(std::process::id() as i64).is_ok_and(|ours| ours != t))
 }
 
 /// Python-style float formatting for values echoed into argv (`0.5`, `2.0`).
