@@ -178,7 +178,7 @@ impl<'a> Server<'a> {
             self.wait(left)?;
             if !self.desktop.procs.alive(self.desktop.river) {
                 let end = self.desktop.procs.end_of(self.desktop.river, &self.desktop.root).unwrap_or_default();
-                bail!("river, the compositor, {end}");
+                bail!("{}", self.desktop.crash().unwrap_or_else(|| format!("river, the compositor, {end}")));
             }
         }
         Ok(())

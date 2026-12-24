@@ -55,6 +55,7 @@ Building links libxkbcommon. The WayVNC build script needs Python 3; nothing els
 cargo build --release && install -m755 target/release/agent-desk ~/.local/bin/
 install -m644 agent-desk.desktop ~/.local/share/applications/
 python3 scripts/build-wayvnc.py
+scripts/build-river.sh          # wants zig 0.17; takes about three minutes
 agent-desk completions zsh > ~/.local/share/zsh/site-functions/_agent-desk   # any folder in $fpath
 ```
 
@@ -62,6 +63,11 @@ agent-desk completions zsh > ~/.local/share/zsh/site-functions/_agent-desk   # a
 refuses to run without it. It uses the WayVNC 0.10.1 source archive Portage already
 has in `/var/cache/distfiles` (`--archive PATH` for another place), downloads
 nothing and leaves `/usr/bin/wayvnc` alone.
+
+`build-river.sh` does the same for river 0.5.2, with one fix: a window that closes before it was
+first drawn ends the stock one, and every app of the session with it. It can be left out. Sessions
+use the result (`~/.cache/agent-desk/river/`) while its version is the installed one;
+`agent-desk doctor` says when to build it again.
 
 With grabbit, which builds `main` (`grabbit update agent-desk` after a push):
 
@@ -289,7 +295,7 @@ not found, stale or ambiguous, 4 for refused until `--confirmed`.
 | `~/.local/state/agent-desk/` | Browser and Obsidian profiles; named sessions in `sessions/NAME/` |
 | `~/.config/agent-desk/style.css` | Pane theme |
 | `~/.config/agent-desk-mimeapps.list`, `~/.local/share/agent-desk/opened`, `~/.local/share/applications/agent-desk-opened.desktop` | Written by `start`; what makes `opened` work. Apps outside a session ignore them |
-| `~/.cache/agent-desk/wayvnc-compat/` | The private WayVNC |
+| `~/.cache/agent-desk/wayvnc-compat/`, `~/.cache/agent-desk/river/` | The private WayVNC and river |
 
 **Window manager.** Sessions don't read your Reach config. They use a built-in one with
 click-to-focus, no gaps, borders or rules, and a few binds: Super+1..9, Super+Shift+1..9,
@@ -327,7 +333,7 @@ directory names the tab last open in the pane (`{"session": "s2"}`), also after 
 | `build the private WayVNC compatibility binary first` | `python3 scripts/build-wayvnc.py` |
 | `agent input is paused` | You have control, or paused it: `agent-desk resume` |
 | `agent desktop is claimed by …` | Wait, or use another session: `agent-desk -s NAME start` |
-| `river, the compositor, exited …: reached unreachable code` | river 0.5.2 ends when a window closes before it was first drawn, on any desktop. Copy [the patch](patches/river/focus-of-unmapped-window.patch) to `/etc/portage/patches/gui-wm/river/` and rebuild river |
+| `river, the compositor, crashed: reached unreachable code` | river 0.5.2 ends when a window closes before it was first drawn. `scripts/build-river.sh` builds one for the sessions that doesn't. For your own desktop, copy [the patch](patches/river/focus-of-unmapped-window.patch) to `/etc/portage/patches/gui-wm/river/` and rebuild river |
 | `agent desktop is unhealthy: …` | It says which part ended and why. `agent-desk stop`, then `start`. A WayVNC that ends is replaced up to three times |
 | `its supervisor was killed` | `agent-desk stop` or `start` ends what it left running |
 | `start` fails | `supervisor.log` and `error.json` in the runtime directory |

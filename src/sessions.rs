@@ -196,7 +196,7 @@ pub fn print_status(result: &Value) {
     } else if let Some(why) = result["problem"].as_str() {
         println!("unhealthy: {why}; `stop` and `start` it");
     } else {
-        println!("stopped{}", without_supervisor(&runtime()).map(|why| format!(": {why}")).unwrap_or_default());
+        println!("stopped{}", why_stopped(&runtime()).map(|why| format!(": {why}")).unwrap_or_default());
     }
 }
 
@@ -378,10 +378,31 @@ pub fn start(want: &Start) -> Result<Value> {
     bail!("startup timed out; inspect {}/supervisor.log", root.display())
 }
 
+/// The river to run: the one `scripts/build-river.sh` patched, as long as it is the version that is
+/// installed (Reach goes with that), else the installed one. And what to say of it.
+pub fn river() -> (PathBuf, String) {
+    let version = |river: &Path| {
+        let out = Command::new(river).arg("-version").output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).split_whitespace().next()?.to_owned())
+    };
+    let installed = which("river", None).unwrap_or_else(|| "river".into());
+    let patched = private("river/river");
+    match (version(&patched), version(&installed)) {
+        (Some(ours), Some(theirs)) if ours == theirs => (patched, format!("patched {ours}")),
+        (Some(ours), Some(theirs)) => (installed, format!("{theirs}; the patched one is {ours}: run scripts/build-river.sh again")),
+        (None, _) => (installed, "a window that closes before it was shown ends the session; scripts/build-river.sh builds one without that".into()),
+        (Some(ours), None) => (installed, format!("not installed, only the patched {ours}")),
+    }
+}
+
 /// Where `scripts/build-wayvnc.py` puts its binary.
 pub fn private_wayvnc() -> PathBuf {
+    private("wayvnc-compat/wayvnc")
+}
+
+fn private(name: &str) -> PathBuf {
     let cache = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    cache.unwrap_or_else(|| home().join(".cache")).join("agent-desk/wayvnc-compat/wayvnc")
+    cache.unwrap_or_else(|| home().join(".cache")).join("agent-desk").join(name)
 }
 
 /// `--as NAME`: hold the desktop's claim under this name without exporting its token. It is

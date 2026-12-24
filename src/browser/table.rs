@@ -17,6 +17,7 @@ pub const GROUPS: &[(&str, &[Command])] = &[
         c("start", "[URL]", (0, 1), "start a browser on the desktop, or use the one running", &[
             o("--binary", "B", "firefox (default), zen-browser, chromium ..."), o("--profile", "DIR", "default: one per session, which keeps its sign-ins"),
             o("--extension", "DIR", "(Chromium) load an unpacked extension (repeatable)"), o("--plain", "", "without automation: only a person can use it"), PORT,
+            o("--scheme", "light|dark", "what pages take the desktop to be; on a running browser, restarts it on the same page"),
         ]),
         c("stop", "", (0, 0), "quit it, so its profile is saved", &[]),
         c("status", "", (0, 0), "which browser runs, where, and on what page", &[]),

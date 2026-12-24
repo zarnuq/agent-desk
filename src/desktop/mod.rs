@@ -139,8 +139,8 @@ impl Desktop {
     fn problem(&mut self) -> Option<String> {
         for (id, what) in [(self.river, "river"), (self.vnc, "the input server (wayvnc)"), (self.viewer_server, "the view server (wayvnc)")] {
             if !self.procs.alive(id) {
-                if let Some(why) = self.river_panic() {
-                    return Some(format!("river, the compositor, crashed: {why}; see {}", self.root.join("river.log").display()));
+                if let Some(why) = self.crash() {
+                    return Some(why);
                 }
                 return Some(format!("{what} {}", self.procs.end_of(id, &self.root).unwrap_or_else(|| "isn't running".into())));
             }
@@ -150,9 +150,13 @@ impl Desktop {
     }
 
     /// Why river crashed. It takes a while to print its stack before it ends, and is no use meanwhile.
-    fn river_panic(&self) -> Option<String> {
-        let log = fs::read(self.root.join("river.log")).ok()?;
-        String::from_utf8_lossy(&log).lines().find_map(|l| l.split_once(" panic: ")).map(|(_, why)| why.chars().take(200).collect())
+    fn crash(&self) -> Option<String> {
+        let log = self.root.join("river.log");
+        let text = fs::read(&log).ok()?;
+        let why: String = String::from_utf8_lossy(&text).lines().find_map(|l| l.split_once(" panic: "))?.1.chars().take(200).collect();
+        let known = why == "reached unreachable code" && !crate::sessions::river().1.starts_with("patched");
+        let hint = if known { ", most likely over a window that closed before it was shown (scripts/build-river.sh)" } else { "" };
+        Some(format!("river, the compositor, crashed: {why}{hint}; see {}", log.display()))
     }
 
     /// Replace a WayVNC that ended: the desktop and its windows live on without it. Not for ever;
@@ -160,7 +164,7 @@ impl Desktop {
     fn heal(&mut self) {
         for name in ["input", "view"] {
             let id = if name == "input" { self.vnc } else { self.viewer_server };
-            if self.healed >= 3 || self.procs.alive(id) || !self.procs.alive(self.river) || self.river_panic().is_some() {
+            if self.healed >= 3 || self.procs.alive(id) || !self.procs.alive(self.river) || self.crash().is_some() {
                 continue;
             }
             self.healed += 1;

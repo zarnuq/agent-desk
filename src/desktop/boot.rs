@@ -53,15 +53,24 @@ pub fn init(root: &Path, reach: &str) -> Result<()> {
     Err(anyhow!("cannot exec {reach}: {err}"))
 }
 
-/// Settings apps change through dconf stay in the session, or `gsettings set` here would restyle the
-/// host's desktop. The bus looks in its runtime directory first for what to start.
-fn own_dconf(root: &Path) -> Result<()> {
+/// What gives apps the passwords of the person: a second keyring daemon would work on the same files
+/// as the host's, and its prompt would take what an agent types.
+const KEYRINGS: [&str; 5] =
+    ["org.freedesktop.secrets", "org.gnome.keyring", "org.freedesktop.impl.portal.Secret", "org.kde.kwalletd5", "org.kde.kwalletd6"];
+
+/// The bus looks in its runtime directory first for what to start. Keyrings fail there, installed or
+/// not (one can be while the session runs), and apps fall back to a store of their own. Settings
+/// changed through dconf stay in the session, or `gsettings set` here would restyle the host's desktop.
+fn own_services(root: &Path) -> Result<()> {
+    let dir = root.join(throwaway::SERVICES);
+    fs::create_dir_all(&dir)?;
+    for name in KEYRINGS {
+        fs::write(dir.join(format!("{name}.service")), format!("[D-BUS Service]\nName={name}\nExec=/bin/false\n"))?;
+    }
     let Ok(service) = fs::read_to_string("/usr/share/dbus-1/services/ca.desrt.dconf.service") else { return Ok(()) };
     let Some(exec) = service.lines().find_map(|l| l.strip_prefix("Exec=")) else { return Ok(()) };
-    let dir = root.join(throwaway::DCONF);
-    fs::create_dir_all(&dir)?;
     let config = shell_quote(&format!("XDG_CONFIG_HOME={}", root.join("config").display()));
-    Ok(fs::write(dir.join("ca.desrt.dconf.service"), format!("[D-BUS Service]\nName=ca.desrt.dconf\nExec=/usr/bin/env {config} {exec}\n"))?)
+    Ok(fs::write(dir.join(throwaway::DCONF), format!("[D-BUS Service]\nName=ca.desrt.dconf\nExec=/usr/bin/env {config} {exec}\n"))?)
 }
 
 impl Desktop {
@@ -133,7 +142,7 @@ impl Desktop {
             ),
         )?;
         private_dir(&self.root.join("session"))?;
-        own_dconf(&self.root)?;
+        own_services(&self.root)?;
         throwaway::clear(&self.root); // left by a supervisor that was killed
         let root = self.root.display().to_string();
         env.insert("XDG_RUNTIME_DIR".into(), format!("{root}/session"));
@@ -149,7 +158,8 @@ impl Desktop {
             .map(|w| shell_quote(w))
             .collect::<Vec<_>>()
             .join(" ");
-        let river = self.spawn(&strings(&["dbus-run-session", "--", "river", "-log-level", "info", "-c", &init]), &env, "river")?;
+        let compositor = crate::sessions::river().0.display().to_string();
+        let river = self.spawn(&strings(&["dbus-run-session", "--", &compositor, "-log-level", "info", "-c", &init]), &env, "river")?;
         self.river = Some(river);
         self.wait_file(&self.root.join("environment.json"), river, 12.0)?;
         self.env = base_env();

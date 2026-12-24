@@ -56,8 +56,8 @@ python3 tests/pane.py             # the pane, inside a desktop of its own
 | `src/words.rs` | Quoting, cutting, and which names count as risky; shared by the two above |
 | `src/pane/` | The viewer: `mod.rs` the window, `session.rs` one session as a tab knows it, `input.rs` your mouse and keys, `commands.rs` toolbar and runner, `tabs.rs`, `view.rs`, `compare.rs`, `panels.rs` history and logs, `rfb.rs` view client, `apps.rs`/`icons.rs` Apps menu, `theme.rs`/`style.css` |
 | `src/session.zon` | The Reach config every session runs |
-| `scripts/build-wayvnc.py` | The private WayVNC |
-| `patches/river/` | A fix river needs, not applied by anything here |
+| `scripts/build-wayvnc.py`, `scripts/build-river.sh` | The private WayVNC and river |
+| `patches/river/` | The fix the private river has |
 
 A command goes: CLI → JSON line on the session's `control.sock` → `Desktop::handle()` →
 Reach's agent socket (windows), WayVNC's `input.vnc` or `wtype` (input), or grim (screenshots).
@@ -141,7 +141,8 @@ shows as "you".
 
 - WayVNC drops the first move of a fresh desktop when it goes to 0 0, where it thinks the pointer
   is. So `Rfb::pointer` comes to its last position from the pixel beside it. The stock 0.10.1 drops
-  every move to 0 0 (it keeps the last position, a fraction, as an integer); the private one doesn't.
+  every move to 0 0 (it keeps the last position, a fraction, as an integer); the private one
+  doesn't.
 - Text that a US keyboard has goes as real keys over RFB, a millisecond apart (3 ms for X11
   windows). Any other text goes through `wtype`, since WayVNC drops keysyms outside its US keymap,
   and on its standard input, since `/proc` shows arguments to every user. X11 windows get no such
@@ -220,9 +221,11 @@ between two `start`s made `diff` compare different setups.
 - Reach finds its config through a private `XDG_CONFIG_HOME`, which `_init` sets for it alone.
   Everything else has the host's: GTK reads dark mode from `$XDG_CONFIG_HOME/dconf/user`, fontconfig
   and most apps read theirs there, and a portal looks there for what opens a link (it found Zen
-  while it had Reach's). What an app saves
-  through dconf goes to the session's own directory (`own_dconf`), or `gsettings set` would restyle
-  the host.
+  while it had Reach's). What an app saves through dconf goes to the session's own directory
+  (`own_services`), or `gsettings set` would restyle the host.
+- Keyring and wallet services fail on the private bus, whether one is installed or not
+  (`own_services`). gnome-keyring, installed while sessions ran, was a second daemon on the user's
+  real keyring files, and its unlock prompt took what `type` sent to Chromium.
 
 ## Browser
 
@@ -344,7 +347,10 @@ The per-device config override (localStorage `<vaultId>-config` = `.obsidian-age
   0.5.2's source ignores cursor sessions, so the patch may no longer be needed; that is untested,
   and `start` still requires the patched binary.
 - river 0.5.2 (and `main` on 2026-12-24) panics when a focused window is destroyed before it was
-  mapped: only `Window.unmap()` clears the focus. `patches/river/` has the fix and a reproducer.
+  mapped: only `Window.unmap()` clears the focus. `patches/river/` has the fix and a reproducer,
+  and `sessions::river` picks the river built with it while it is the installed version. Without it,
+  6 of 24 quick restarts of Chromium ended the session: two animation frames in the page say nothing
+  of what river has shown.
   Reach's `mapped` means "has dimensions", which river also sends when an app is slow to draw, so it
   doesn't tell. The scratch Obsidian therefore has no window (`--ozone-platform=headless`): on a
   busy machine it closed undrawn 9 times out of 9.

@@ -33,6 +33,18 @@ pub fn downloads() -> PathBuf {
     home().join("Downloads/agent-desk")
 }
 
+/// How a browser is to be started.
+#[derive(Default)]
+pub struct Launch<'a> {
+    pub profile: Option<PathBuf>,
+    pub binary: Option<&'a str>,
+    pub plain: bool,
+    pub url: Option<&'a str>,
+    pub extensions: &'a [PathBuf],
+    /// What pages are told to look like, whatever the desktop is: light or dark.
+    pub scheme: Option<&'a str>,
+}
+
 /// What a control's number stood for when it was last printed: its role, its name, and the row it is in where
 /// several share the name (else "").
 pub type Was = (String, String, String);
@@ -212,11 +224,13 @@ impl Browser {
         }
         let plain = if self.plain_run() { " (plain: without automation)" } else { "" };
         let page = Some(&self.state.url).filter(|u| !u.is_empty()).map(|u| format!("\n{u}")).unwrap_or_default();
+        let plain = format!("{plain}{}", self.info["scheme"].as_str().map(|s| format!(" ({s})")).unwrap_or_default());
         format!("running {} pid {} port {} profile {}{plain}{page}", binary_name(self.binary()), self.pid(), self.port, get_str(&self.info, "profile"))
     }
 
     /// What it said, and whether a browser was already running.
-    pub fn start(&mut self, profile: Option<PathBuf>, binary: Option<&str>, plain: bool, url: Option<&str>, extensions: &[PathBuf]) -> Result<(String, bool)> {
+    pub fn start(&mut self, want: Launch) -> Result<(String, bool)> {
+        let Launch { profile, binary, plain, url, extensions, scheme } = want;
         if !self.running() && self.pid() != 0 {
             self.end_driver();
             self.info = json!({}); // it died without `browser stop`: its browser and profile are no default
@@ -233,10 +247,17 @@ impl Browser {
         }
         let mut wanted: Vec<String> = extensions.iter().map(|e| e.display().to_string()).collect();
         wanted.sort();
-        if running && ((!wanted.is_empty() && json!(wanted) != self.info["extensions"]) || self.plain_run() != plain) {
-            self.stop()?; // extensions load at startup only
+        let recolour = running && scheme.is_some_and(|s| self.info["scheme"] != s);
+        // The same page again, if only its colours were to change.
+        let shown = Some(self.state.url.clone()).filter(|u| recolour && url.is_none() && !u.is_empty());
+        if recolour || (running && ((!wanted.is_empty() && json!(wanted) != self.info["extensions"]) || self.plain_run() != plain)) {
+            if recolour && wanted.is_empty() {
+                wanted = self.info["extensions"].as_array().into_iter().flatten().filter_map(|e| Some(e.as_str()?.to_owned())).collect();
+            }
+            self.stop()?; // extensions load, and colours are chosen, at startup only
             running = false;
         }
+        let url = url.or(shown.as_deref());
         if running {
             let plain = if plain { " (plain)" } else { "" };
             return Ok((format!("running {} pid {} port {}{plain}", binary_name(self.binary()), self.pid(), self.info["port"]), true));
@@ -263,10 +284,13 @@ impl Browser {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&profile)?;
         fs::create_dir_all(downloads())?;
         let said = if chromium {
-            self.start_chromium(&binary, &profile, plain, url.unwrap_or("about:blank"), &wanted)?
+            self.start_chromium(&binary, &profile, plain, url.unwrap_or("about:blank"), &wanted, scheme)?
         } else {
-            self.start_firefox(&binary, &profile, plain, url.unwrap_or("about:blank"))?
+            self.start_firefox(&binary, &profile, plain, url.unwrap_or("about:blank"), scheme)?
         };
+        self.info["scheme"] = json!(scheme);
+        self.save_info()?;
+        let said = said + &scheme.map(|s| format!("\npages see a {s} desktop")).unwrap_or_default();
         if chromium && !plain {
             self.drawn();
         }
@@ -308,7 +332,7 @@ impl Browser {
         Ok(())
     }
 
-    fn start_firefox(&mut self, binary: &str, profile: &Path, plain: bool, url: &str) -> Result<String> {
+    fn start_firefox(&mut self, binary: &str, profile: &Path, plain: bool, url: &str, scheme: Option<&str>) -> Result<String> {
         // Never over a person's own settings: a file from before the first line said whose it is begins with this pref.
         let settings = profile.join("user.js");
         if fs::read_to_string(&settings).map_or_else(|e| e.kind() != ErrorKind::NotFound, |t| !t.starts_with(USER_JS) && !t.starts_with("user_pref(\"browser.aboutwelcome.enabled\", false);")) {
@@ -321,6 +345,8 @@ impl Browser {
             ("browser.tabs.warnOnClose", json!(false)), ("signon.rememberSignons", json!(false)), ("zen.welcome-screen.seen", json!(true)),
             ("marionette.port", json!(self.port)), ("browser.download.folderList", json!(2)), ("browser.download.dir", json!(downloads())),
             ("browser.download.useDownloadDir", json!(true)), ("browser.download.always_ask_before_handling_new_types", json!(false)),
+            // Always written, as the profile keeps the last one: dark, light, or as the desktop is.
+            ("layout.css.prefers-color-scheme.content-override", json!(match scheme { Some("dark") => 0, Some(_) => 1, None => 2 })),
         ];
         let css = profile.join("chrome/userChrome.css");
         let ours = |text: String| text.starts_with(MIN_WIDTH_CSS.lines().next().unwrap_or_default());
@@ -353,7 +379,7 @@ impl Browser {
     }
 
     /// Chromium with its DevTools port on 127.0.0.1 (as open to local processes as Marionette's).
-    fn start_chromium(&mut self, binary: &str, profile: &Path, plain: bool, url: &str, extensions: &[String]) -> Result<String> {
+    fn start_chromium(&mut self, binary: &str, profile: &Path, plain: bool, url: &str, extensions: &[String], scheme: Option<&str>) -> Result<String> {
         if let Some(e) = extensions.iter().find(|e| !Path::new(e).join("manifest.json").is_file()) {
             return usage(format!("{e} has no manifest.json: not an unpacked extension"));
         }
@@ -382,6 +408,7 @@ impl Browser {
             // After a crash it asks to restore pages, in a window of its own over the page.
             "--disable-features=TranslateUI", "--password-store=basic", "--hide-crash-restore-bubble",
         ]);
+        args.extend(scheme.map(|s| format!("--blink-settings=preferredColorScheme={}", if s == "dark" { 0 } else { 1 })));
         let mut load = extensions.to_vec();
         if !plain {
             args.extend([format!("--remote-debugging-port={}", self.port), "--remote-debugging-address=127.0.0.1".into()]);
@@ -576,13 +603,14 @@ impl Browser {
     /// it, the person signs in under Take control, and it restarts with it on that page. The
     /// session cookies stay in the profile.
     pub fn signin(&mut self, url: &str, message: &str) -> Result<String> {
+        let scheme = self.info["scheme"].as_str().map(str::to_owned);
         self.stop()?;
-        self.start(None, None, true, Some(url), &[])?;
+        self.start(Launch { plain: true, url: Some(url), ..Launch::default() })?;
         let message = if message.is_empty() { format!("Please sign in at {url}, then press Resume") } else { message.to_owned() };
         // Take control only: View would return at once and end the sign-in.
         let answer = crate::steps::ask(&message, true, 1800.0, true);
         // Back under Marionette even if the request was dismissed.
-        if let Err(e) = self.stop().and_then(|_| self.start(None, None, false, Some(url), &[])) {
+        if let Err(e) = self.stop().and_then(|_| self.start(Launch { url: Some(url), scheme: scheme.as_deref(), ..Launch::default() })) {
             let answer = answer.unwrap_or_else(|e| e.to_string());
             bail!("{answer}; the browser still runs without automation ({e}). After Resume: `agent-desk browser start`");
         }

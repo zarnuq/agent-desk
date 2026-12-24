@@ -27,6 +27,9 @@ ambiguous or timed out, 4 refused by a guard.
   browser without automation, asks you to sign in under Take over, then restarts it.
 - **Chromium:** `start --binary chromium` uses it instead of Firefox, with the same commands.
   The choice lasts until that browser ends; the next plain `start` is Firefox again.
+- **Light and dark:** `start --scheme light` (or `dark`) sets what `prefers-color-scheme` says to
+  pages. On a running browser it restarts it on the same page, signed in as before. Without it,
+  pages see the desktop's own setting.
 - **Extensions:** `start --binary chromium --extension DIR` loads an unpacked one (repeatable;
   a different set restarts the browser). `extensions` lists them with their pages.
   `chrome-extension://` pages can't be opened: test an extension by what it does on web pages.

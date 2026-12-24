@@ -15,7 +15,8 @@ use crate::util::*;
 const DIR: &str = "throwaway";
 const LIMIT: usize = 200;
 /// Services the session's bus starts in place of the system's.
-pub const DCONF: &str = "session/dbus-1/services";
+pub const SERVICES: &str = "session/dbus-1/services";
+pub const DCONF: &str = "ca.desrt.dconf.service";
 
 /// The command that runs ARGV with a throwaway home and/or no network. The overlay's
 /// folder is called NAME until `named` links it to the PID.
@@ -40,8 +41,9 @@ pub fn wrap(root: &Path, name: &str, throwaway: bool, offline: bool, argv: Vec<S
         let home = home().display().to_string();
         out.extend(["--overlay-src".into(), home.clone(), "--overlay".into()]);
         out.extend([dir.join("up").display().to_string(), dir.join("work").display().to_string(), home]);
-        if root.join(DCONF).exists() {
-            out.extend(["--tmpfs".into(), root.join(DCONF).display().to_string()]); // its settings go to its own home
+        let dconf = root.join(SERVICES).join(DCONF);
+        if dconf.exists() {
+            out.extend(["--ro-bind".into(), "/dev/null".into(), dconf.display().to_string()]); // its settings go to its own home
         }
     }
     // Its own bus: what the session's starts for it (dconf, a portal) has the real home and the network.

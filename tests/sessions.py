@@ -408,6 +408,11 @@ TYPED = 'The quick brown fox jumps over the lazy dog. YES 1234567890 !@#$%^&*()_
 
 def check_run(name, kitty, tmp):
     s = ('-s', name)
+    if 'patched 0' in desk('doctor', ok=None):
+        early = desk(*s, 'run', '--', '/usr/bin/python3', ROOT / 'patches/river/unmapped-window.py').strip()
+        desk(*s, 'wait', 'exit', early, ok=None)
+        time.sleep(.3)
+        check('a window that closes before it was drawn ends nothing', 'running' in desk(*s, 'status'))
     pid = desk(*s, 'run', '--wait-window', 'an-x11', '--', *kitty, '-o', 'linux_display_server=x11', '--title', 'an-x11', 'cat').split()[0]
     desk(*s, 'type', '--', 'Xwayland "Yes" ~42')
     until('an X11 window gets the text typed, not digits', lambda: 'Xwayland "Yes" ~42' in desk(*s, 'text', pid, ok=None))
@@ -731,7 +736,7 @@ def part_lifecycle(tmp, reach):
     desk(*s, 'stop')
 
     many = [subprocess.Popen([DESK, *s, 'start'], env=ENV, stdout=subprocess.DEVNULL) for _ in range(10)]
-    check('ten starts at once make one desktop', [p.wait(30) for p in many] == [0] * 10 and sum('_init' in c and c.startswith('river') for c in running(A).values()) == 1)
+    check('ten starts at once make one desktop', [p.wait(30) for p in many] == [0] * 10 and sum('_init' in c and c.split()[0].endswith('river') for c in running(A).values()) == 1)
     stopping = subprocess.Popen([DESK, *s, 'stop'], env=ENV)
     time.sleep(.02)
     check('a start while it stops waits for that', up() and stopping.wait(20) == 0 and status(A)['running'])
@@ -893,6 +898,11 @@ def part_environment(tmp, reach):
         pid = desk(*s, 'run', *how, '--', 'sh', '-c', dconf).strip()
         desk(*s, 'wait', 'exit', pid)
         check(f'settings saved by an app go to the {"throwaway home" if how else "session"}', f'XDG_CONFIG_HOME={where} XDG_RUNTIME_DIR={root}/session' in desk(*s, 'logs', pid))
+
+    for how in ([], ['--throwaway'], ['--offline']):
+        pid = desk(*s, 'run', *how, '--', 'sh', '-c', dconf.split(';')[0].replace('ca.desrt.dconf', 'org.freedesktop.secrets')).strip()
+        desk(*s, 'wait', 'exit', pid, ok=None)
+        check(f'the keyring is out of reach {how}', 'exited with status 1' in desk(*s, 'logs', pid) and not any('keyring' in c for c in running(A).values()))
 
     raw(A, 'key', 'hunter2')
     for keys in (['h'], ['u'], ['Shift+h', 'Shift+u'], ['KP_1', 'KP_2'], ['Ctrl+s', 'Return']):

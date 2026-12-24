@@ -449,7 +449,7 @@ def dies(tmp, orphans):
     until('and the pane shows it', lambda: near(pixel(*VIEW), GREEN))
 
     bus = next(p for p in children(supervisor(A)) if command_line(p).startswith('dbus-run-session'))
-    river = next(p for p in children(bus) if command_line(p).startswith('river'))
+    river = next(p for p in children(bus) if command_line(p).split()[0].endswith('river'))
     os.kill(river, signal.SIGKILL)
     until('a compositor that dies is named', lambda: 'river' in read(200, 400, 800, 200))
 

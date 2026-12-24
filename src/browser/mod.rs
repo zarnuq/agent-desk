@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::cli::{usage, Command, Parsed, Usage};
 use crate::util::*;
 use engine::Engine;
-use lifecycle::State;
+use lifecycle::{Launch, State};
 use text::*;
 
 pub use table::verbs;
@@ -302,7 +302,8 @@ impl Browser {
                 let url = p.rest.first().map(|u| normalize_url(u)).transpose()?;
                 let plain = p.flag("--plain");
                 let extensions: Vec<PathBuf> = p.each("--extension").into_iter().map(expand).collect();
-                let (said, running) = self.start(p.value("--profile").map(expand), p.value("--binary"), plain, url.as_deref(), &extensions)?;
+                let (profile, binary, scheme) = (p.value("--profile").map(expand), p.value("--binary"), p.value("--scheme"));
+                let (said, running) = self.start(Launch { profile, binary, plain, url: url.as_deref(), extensions: &extensions, scheme })?;
                 match url {
                     Some(url) if running && !plain => {
                         self.connect()?;

@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use crate::sessions::private_wayvnc;
+use crate::sessions::{private_wayvnc, river};
 use crate::util::*;
 
 /// (program, needed by, required to start at all)
@@ -42,6 +42,8 @@ pub fn run() -> Result<i32> {
     }
     let wayvnc = private_wayvnc();
     line(is_executable(&wayvnc), true, "private WayVNC", format!("input and viewing ({}; scripts/build-wayvnc.py builds it)", wayvnc.display()));
+    let (compositor, about) = river();
+    line(about.starts_with("patched"), false, "patched river", format!("{about} ({})", compositor.display()));
     let base = base_of(&runtime());
     for name in session_names(&base) {
         let root = session_root(&base, &name);

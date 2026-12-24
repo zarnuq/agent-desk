@@ -205,7 +205,7 @@ pub fn receive_line(sock: &mut impl Read, limit: usize) -> Result<Value> {
     while !data.contains(&b'\n') {
         let n = sock.read(&mut block[..(limit + 1 - data.len()).min(65536)])?;
         if n == 0 {
-            bail!("session closed the connection");
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "session closed the connection").into());
         }
         data.extend_from_slice(&block[..n]);
         if data.len() > limit {
@@ -259,13 +259,32 @@ fn request_with(root: &Path, command: &str, args: &[String], claim: Option<&str>
         bail!("too long for one request ({} KB); for the clipboard use `clip set --file PATH`", msg.len() / 1024);
     }
     let result = sock.write_all(msg.as_bytes()).map_err(Into::into).and_then(|()| receive_line(&mut sock, 1024 * 1024)).map_err(|e: anyhow::Error| {
-        let late = e.downcast_ref::<io::Error>().is_some_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
-        if late { anyhow!("the desktop did not answer within {timeout} s: it is busy with a long command, or stuck; `stop` ends it either way") } else { e }
+        match e.downcast_ref::<io::Error>().map(io::Error::kind) {
+            Some(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                anyhow!("the desktop did not answer within {timeout} s: it is busy with a long command, or stuck; `stop` ends it either way")
+            }
+            // It hung up because it is ending: soon it can be said why.
+            Some(io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) if has_ended(root, 5.0) => {
+                io::Error::from(io::ErrorKind::ConnectionRefused).into()
+            }
+            _ => e,
+        }
     })?;
     if result["ok"].as_bool() != Some(true) {
         bail!("{}", result["error"].as_str().unwrap_or("session request failed"));
     }
     Ok(result)
+}
+
+fn has_ended(root: &Path, timeout: f64) -> bool {
+    let until = monotonic() + timeout;
+    while supervisor_alive(root) {
+        if monotonic() > until {
+            return false;
+        }
+        sleep(0.05);
+    }
+    true
 }
 
 pub fn request(command: &str, args: &[String]) -> Result<Value> {
@@ -291,10 +310,15 @@ pub fn without_supervisor(root: &Path) -> Option<&'static str> {
     }
 }
 
+/// Why a desktop that doesn't run ended, None if it was simply stopped.
+pub fn why_stopped(root: &Path) -> Option<String> {
+    let error = read_json(&root.join("error.json")).unwrap_or_default();
+    error["error"].as_str().or(without_supervisor(root)).map(str::to_owned)
+}
+
 fn stopped() -> anyhow::Error {
     let root = runtime();
-    let error = read_json(&root.join("error.json")).unwrap_or_default();
-    let why = error["error"].as_str().or(without_supervisor(&root)).map(|e| format!(" ({e})")).unwrap_or_default();
+    let why = why_stopped(&root).map(|e| format!(" ({e})")).unwrap_or_default();
     match session_of(&root).as_str() {
         MAIN => anyhow!("agent desktop is stopped{why}; run agent-desk start"),
         name => anyhow!("session {name} is stopped{why}; run agent-desk -s {name} start"),

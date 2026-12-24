@@ -420,6 +420,10 @@ def check_start(b, site, tmp):
     began = time.monotonic()
     c, said = code(*b, '--port', dead, 'controls')
     check('a port nobody answers on fails at once', c == 1 and f'port {dead}' in said and time.monotonic() - began < 3)
+    dark = lambda: desk(*b, 'js', "return matchMedia('(prefers-color-scheme: dark)').matches + location.pathname").strip()
+    seen = [(desk(*b, 'start', '--scheme', want), dark())[1] for want in ('light', 'dark', 'light')]
+    check(f'--scheme gives pages light or dark, on the same page {seen}', seen == ['"false/second"', '"true/second"', '"false/second"'])
+    check('and says which', '(light)' in desk(*b, 'status'))
     if 'fox' in binary:
         desk(*b, 'stop')
         mine = tmp / 'mine'
