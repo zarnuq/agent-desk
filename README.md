@@ -141,20 +141,26 @@ field keeps its own keys. `AGENT_DESK_PANE_DEBUG=1` prints input events to stder
 
 ## Reach config
 
-`start` copies the real `~/.config/reach/*.zon` (except `monitors.zon`) into the
-private config dir, dropping brightness binds (Reach opens the host backlight even
-headless), and adds `zz-agent-desk.zon`, merged last, which empties `.env` (it
-names the host bus) and `autostart`, and turns off gamma and shake-to-find. By
-default it also sets agent-friendly values: click-to-focus, no window rules, no
-gaps or borders. `start --real-config` keeps the real focus, rules, gaps and
-borders instead. No shell or bar is started; binds that call one do nothing there.
+A session's Reach runs `src/session.zon`, built into the binary, and never reads
+yours: click-to-focus, no rules, gaps or borders, and only binds that work there,
+on the same keys as the host config (Super+1..9, Super+Shift+1..9, Super+Tab for a
+terminal, focus, zoom, float, fullscreen, close). Every other chord, all Alt ones
+included, reaches the app. Host binds used to come along: `Alt+Left` never reached
+a browser, `Super+t` opened Zen on the real profile, and an edit between two
+`start`s made `diff` compare different setups.
+
+`start --real-config` runs a copy of `~/.config/reach/*.zon` instead (not
+`monitors.zon`), to test Reach itself or whether a host bind swallows an app's
+chord. It leaves out the brightness and reload binds and kitty's
+`--single-instance`; binds that call the shell do nothing, but ones that start an
+app (Zen, Signal) start it on its real profile. Both get `zz-agent-desk.zon`,
+merged last: a private `.env`, no autostart, gamma or shake-to-find.
 
 Reach runs with a private `XDG_CONFIG_HOME` (that is how it finds this config).
 Apps must not inherit it: GTK reads dark mode from `$XDG_CONFIG_HOME/dconf/user`,
 fontconfig and most apps read their settings there too. `run`/`obsidian` spawn
 with the host config/cache dirs, and the override's `.env` hands the same to
-Reach's own children (binds); the reload bind is dropped, since a reload would
-then read the host Reach config.
+Reach's own children (binds), plus the logging `xdg-open` shim in PATH.
 
 `key` sends the shifted keysym for Shift chords (`Shift+q` → `Q`, `Shift+Tab` →
 `ISO_Left_Tab`, US layout): WayVNC's `send_key_with_level` otherwise rewrites the

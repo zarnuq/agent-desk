@@ -66,7 +66,7 @@ def main():
               == [('main', False), (A, True), (B, True)])
 
         out = {n: tmp / f'{n}.txt' for n in (A, B)}
-        kitty = ['kitty', '--config', 'NONE', '-o', 'cursor_blink_interval=0', '-o', 'enable_audio_bell=no']
+        kitty = ['kitty', '--config', 'NONE', '-o', 'cursor_blink_interval=0', '-o', 'enable_audio_bell=no', '-o', 'confirm_os_window_close=0']
         desk('-s', both, 'run', '--wait-window', 'kitty', '--', *kitty, 'sh', '-c', f'pwd > {tmp}/{{}}.pwd; cat > {tmp}/{{}}.txt', cwd=tmp)
         until('run starts apps in the caller\'s directory', lambda: all(
             (tmp / f'{n}.pwd').exists() and (tmp / f'{n}.pwd').read_text().strip() == str(tmp) for n in (A, B)))
@@ -106,6 +106,21 @@ def main():
         check('shot refuses one path for two', '{}' in desk('-s', both, 'shot', '/tmp/x.png', ok=False))
         desk('-s', both, 'shot', '{}.png', cwd=tmp)
         check('shot writes relative to the caller', all((tmp / f'{n}.png').exists() for n in (A, B)))
+
+        config = {n: sorted(p.name for p in (BASE / 'sessions' / n / 'config/reach').iterdir()) for n in (A, B)}
+        check('the host Reach config is not copied', config == {n: ['config.zon', 'zz-agent-desk.zon'] for n in (A, B)}
+              and (BASE / 'sessions' / A / 'config/reach/config.zon').read_text() == (ROOT / 'src/session.zon').read_text())
+        desk('-s', B, 'run', '--wait-window', 'rawkeys', '--', *kitty, '--title', 'rawkeys', 'sh', '-c', f'stty raw -echo; exec cat > {tmp}/raw')
+        time.sleep(.3)
+        desk('-s', B, 'key', 'Alt+Left', 'Alt+Up')
+        until('Alt+arrows reach the app', lambda: (tmp / 'raw').read_bytes() == b'\x1b[1;3D\x1b[1;3A')
+        desk('-s', B, 'key', 'Super+Shift+p')
+        desk('-s', B, 'key', 'Super+Shift+q')
+        until('Super+Shift+q closes the window, Super+Shift+p does not quit', lambda: len(status(B)['windows']) == 1 and status(B)['running'])
+        desk('-s', B, 'key', 'Super+Tab')
+        until('Super+Tab opens a terminal here', lambda: len(status(B)['windows']) == 2)
+        desk('-s', B, 'key', 'Super+Shift+2')
+        until('Super+Shift+2 sends it to desktop 2', lambda: sorted(w['desktop'] for w in status(B)['windows']) == [1, 2])
 
         win = status(A)['windows'][0]['id']
         if status(A)['desktop'] and opt.reach:

@@ -338,14 +338,14 @@ impl Desktop {
             fs::remove_dir_all(&config)?;
         }
         fs::create_dir_all(&config)?;
-        // The real session's top-level *.zon (Reach merges them by name), so its binds
-        // decide which chords reach apps, as on the host. monitors.zon names physical
-        // heads; the headless output ignores it. Brightness binds drive the host's real
-        // backlight, which Reach opens even when headless. A reload would re-read
-        // config from the host XDG_CONFIG_HOME that .env below hands to Reach's children.
-        let host = PathBuf::from(app_dirs()[0].1.clone()).join("reach");
-        if let Ok(dir) = fs::read_dir(&host) {
-            for entry in dir.flatten() {
+        if self.real_config {
+            // The host's top-level *.zon (Reach merges them by name). monitors.zon names
+            // physical heads. Dropped: brightness binds (Reach drives the host's real
+            // backlight even when headless), the reload bind (it would re-read the host's
+            // config, as .env below names its XDG_CONFIG_HOME), and kitty's
+            // --single-instance (its socket is per user: the window opens on the host).
+            let host = PathBuf::from(app_dirs()[0].1.clone()).join("reach");
+            for entry in fs::read_dir(&host).map_err(|e| anyhow!("--real-config: {}: {e}", host.display()))?.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !name.ends_with(".zon") || name == "monitors.zon" {
                     continue;
@@ -355,28 +355,26 @@ impl Desktop {
                     .split_inclusive('\n')
                     .filter(|l| !l.contains(".action = .{ .brightness") && !l.contains(".action = .reload"))
                     .collect();
-                fs::write(config.join(&name), kept)?;
+                fs::write(config.join(&name), kept.replace(" --single-instance", ""))?;
             }
-        }
-        // Loaded last ("zz"): drop what would reach the host session. .env names the
-        // host bus and BROWSER (a second Zen on its profile); autostart starts runsvdir
-        // and loads host dconf; shake reads host /dev/input; headless outputs have no
-        // gamma LUT. Agent defaults (not with --real-config): focus moves only on click
-        // or `focus` (a parked pointer must not steal it), apps open on the current
-        // desktop, windows fill the output with no gap or border offset.
-        let agent = if self.real_config {
-            ""
         } else {
-            " .sloppy_focus = false, .rules = .{},\n .outer_gap = 0, .inner_gap = 0, .border_thickness = 0,\n"
-        };
+            fs::write(config.join("config.zon"), include_str!("session.zon"))?;
+        }
+        // Loaded last ("zz"): what holds for both. .env replaces the host's (its bus, its
+        // BROWSER) and puts the logging xdg-open first for apps a bind starts; the host's
+        // autostart runs runsvdir and loads dconf; shake reads host /dev/input; headless
+        // outputs have no gamma LUT.
+        let path = format!("{}:{}", shim_dir().display(), std::env::var("PATH").unwrap_or_default());
         let dirs: String = app_dirs()
             .iter()
-            .map(|(k, v)| format!("  .{{ \"{k}\", {} }},\n", serde_json::to_string(v).unwrap()))
+            .cloned()
+            .chain([("PATH", path)])
+            .map(|(k, v)| format!("  .{{ \"{k}\", {} }},\n", serde_json::to_string(&v).unwrap()))
             .collect();
         fs::write(
             config.join("zz-agent-desk.zon"),
             format!(
-                ".{{\n .env = .{{\n  .{{ \"XDG_CURRENT_DESKTOP\", \"river\" }}, .{{ \"XDG_SESSION_TYPE\", \"wayland\" }},\n  .{{ \"QT_QPA_PLATFORM\", \"wayland\" }},\n{dirs} }},\n .autostart = .{{}},\n .gamma = .{{ .temperature = 6500 }},\n .cursor = .{{ .shake = .{{ .enabled = false }} }},\n{agent}}}\n"
+                ".{{\n .env = .{{\n  .{{ \"XDG_CURRENT_DESKTOP\", \"river\" }}, .{{ \"XDG_SESSION_TYPE\", \"wayland\" }},\n  .{{ \"QT_QPA_PLATFORM\", \"wayland\" }},\n{dirs} }},\n .autostart = .{{}},\n .gamma = .{{ .temperature = 6500 }},\n .cursor = .{{ .shake = .{{ .enabled = false }} }},\n}}\n"
             ),
         )?;
         private_dir(&self.root.join("session"))?;
