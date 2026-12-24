@@ -303,7 +303,7 @@ pub fn diff(p: &Parsed) -> Result<i32> {
     }
 }
 
-/// Tell Miles the agent needs them, with buttons that open the desktop. With
+/// Tell the user the agent needs them, with buttons that open the desktop. With
 /// wait: block for the answer. Take control pauses the agent, so this returns
 /// once Resume is pressed; View returns at once; a dismissal fails.
 pub fn ask(message: &str, wait: bool, timeout: f64, control_only: bool) -> Result<String> {
@@ -338,15 +338,15 @@ pub fn ask(message: &str, wait: bool, timeout: f64, control_only: bool) -> Resul
     let answer = String::from_utf8_lossy(&reply.stdout).trim().to_owned();
     if answer == "view" {
         connected(request("view", &[]))?;
-        return Ok("viewer open: Miles is watching".into());
+        return Ok("viewer open: the user is watching".into());
     }
     if answer != "control" {
-        bail!("Miles dismissed the request");
+        bail!("the user dismissed the request");
     }
     connected(request("view", &strings(&["--control"])))?; // this wait gets its own full timeout
     wait_state(timeout, |s| Ok((s["paused"].as_bool() != Some(true)).then_some(())))?
         .map_err(|_| anyhow!("still under manual control after {timeout} s"))?;
-    Ok("Miles finished and resumed".into())
+    Ok("the user finished and resumed".into())
 }
 
 /// A request to an Obsidian that may have started just now: its window is up seconds before its

@@ -274,7 +274,7 @@ impl Desktop {
         if is_mutation(command) {
             self.last_input = monotonic();
         }
-        // Under manual control Miles uses clip himself to paste into the desktop.
+        // Under manual control the user runs clip himself to paste into the desktop.
         if (is_mutation(command) || switches) && self.paused && !user && !(command == "clip" && self.manual) {
             bail!("agent input is paused; resume explicitly before acting");
         }

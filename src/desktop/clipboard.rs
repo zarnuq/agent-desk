@@ -3,7 +3,7 @@
 use super::*;
 
 impl Desktop {
-    /// Sync text between the host clipboard and the private one while Miles has control.
+    /// Sync text between the host clipboard and the private one while the user has control.
     /// Direct Wayland-to-Wayland: the VNC clipboard depends on the host's Xwayland bridge,
     /// which doesn't serve the selection here.
     pub(super) fn set_clip_bridge(&mut self, on: bool) -> Result<()> {
