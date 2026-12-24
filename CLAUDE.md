@@ -140,7 +140,8 @@ shows as "you".
 ## Input
 
 - WayVNC drops the first move of a fresh desktop when it goes to 0 0, where it thinks the pointer
-  is. So `Rfb::pointer` comes to its last position from the pixel beside it.
+  is. So `Rfb::pointer` comes to its last position from the pixel beside it. The stock 0.10.1 drops
+  every move to 0 0 (it keeps the last position, a fraction, as an integer); the private one doesn't.
 - Text that a US keyboard has goes as real keys over RFB, a millisecond apart (3 ms for X11
   windows). Any other text goes through `wtype`, since WayVNC drops keysyms outside its US keymap,
   and on its standard input, since `/proc` shows arguments to every user. X11 windows get no such
@@ -347,5 +348,9 @@ The per-device config override (localStorage `<vaultId>-config` = `.obsidian-age
   Reach's `mapped` means "has dimensions", which river also sends when an app is slow to draw, so it
   doesn't tell. The scratch Obsidian therefore has no window (`--ozone-platform=headless`): on a
   busy machine it closed undrawn 9 times out of 9.
+- `wf-recorder` takes a frame only when the screen changes, and sees a request to end only at the
+  next one: on a still screen it never ended and the file wouldn't play. `end_recording` moves the
+  pointer a pixel aside and back, 50 ms apart so that both are drawn. Recording without that
+  (`--no-damage`) took two to three cores.
 - `build-wayvnc.py` records source and binary hashes and the license beside the binary. Another
   WayVNC version needs its patch reviewed; the script stops if the source doesn't match.

@@ -304,19 +304,28 @@ pub fn logs(p: &Parsed) -> Result<i32> {
     Ok(0)
 }
 
-fn follow(path: &PathBuf, mut at: usize, pid: i64) -> Result<()> {
-    use std::io::Write;
+fn follow(path: &PathBuf, at: usize, pid: i64) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let (mut file, mut at) = (fs::File::open(path)?, at as u64);
     loop {
         let ended = !matches!(process_identity(pid), Ok(_)); // asked before the read, so the last lines aren't missed
-        let text = fs::read(path)?;
-        std::io::stdout().write_all(&text[at.min(text.len())..])?;
+        at = at.min(file.metadata()?.len()); // shorter once the supervisor has cut it
+        file.seek(SeekFrom::Start(at))?;
+        at += std::io::copy(&mut file, &mut std::io::stdout())?;
         std::io::stdout().flush()?;
-        at = text.len();
         if ended {
             return Ok(());
         }
         sleep(0.2);
     }
+}
+
+/// Has this desktop ever run since the machine started? What it left behind can be read after a `stop`.
+pub fn has_been() -> Result<()> {
+    if runtime().join("supervisor.log").exists() {
+        return Ok(());
+    }
+    bail!("no desktop {} has run here; `agent-desk sessions` lists those there are", session_of(&runtime()))
 }
 
 /// `history [N]`: what was done here, by whom, from the file the pane shows.
@@ -325,6 +334,7 @@ pub fn history(p: &Parsed) -> Result<i32> {
         Some(n) => n.parse().ok().filter(|n| *n > 0).ok_or_else(|| crate::cli::Usage(format!("history takes a number, not {n:?}")))?,
         None => 20,
     };
+    has_been()?;
     let text = fs::read_to_string(runtime().join("activity.jsonl")).unwrap_or_default();
     for line in tail_lines(&text, n).lines() {
         if p.flag("--json") {

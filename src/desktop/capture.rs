@@ -99,25 +99,55 @@ impl Desktop {
                 bail!("already recording; record stop first");
             }
             let target = std::path::absolute(PathBuf::from(&args[1]))?.display().to_string();
+            if let Some(dir) = Path::new(&target).parent().filter(|d| !d.is_dir()) {
+                bail!("{} is not a directory", dir.display());
+            }
             let env = self.env.clone();
             let idx = self.spawn(&strings(&["wf-recorder", "-y", "-o", "HEADLESS-1", "-f", &target]), &env, "record")?;
             self.recorder = Some(idx);
             sleep(0.5);
             if !self.procs.alive(self.recorder) {
-                bail!("wf-recorder exited; see record.log");
+                let log = fs::read_to_string(self.root.join("record.log")).unwrap_or_default();
+                let why = log.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("it says nothing");
+                bail!("wf-recorder ended at once: {}", crate::words::cut(why.trim(), 200));
             }
             self.recording_path = target.clone();
             return Ok(json!({"ok": true, "path": target}));
         }
         if args == ["stop"] {
-            let Some(id) = self.recorder.filter(|id| self.procs.alive(Some(*id))) else { bail!("not recording") };
-            let proc = self.procs.get(id)?;
-            unsafe { libc::killpg(proc.pid(), libc::SIGINT) }; // lets it finish the file
-            if !proc.wait(15.0) {
-                proc.terminate();
+            let Some(id) = self.recorder.take() else { bail!("not recording") };
+            if !self.procs.alive(Some(id)) {
+                bail!("the recording had ended by itself; {} holds what there was", self.recording_path);
+            }
+            if !self.end_recording(id)? {
+                bail!("the recorder did not end by itself, so {} may be cut short", self.recording_path);
             }
             return Ok(json!({"ok": true, "path": self.recording_path}));
         }
         bail!("record start PATH | record stop")
+    }
+
+    /// Lets the recorder finish its file. It takes a frame only when the screen changes, and sees that it should
+    /// end only at the next one: the pointer steps aside and back for that. The frame before makes the video as
+    /// long as it was. In a person's hand the pointer is moved only if nothing else will do.
+    pub(super) fn end_recording(&mut self, id: usize) -> Result<bool> {
+        if !self.manual {
+            self.nudge();
+            sleep(0.1);
+        }
+        unsafe { libc::killpg(self.procs.get(id)?.pid(), libc::SIGINT) };
+        for wait in [0.05, 0.5, 2.0] {
+            if self.procs.get(id)?.wait(wait) {
+                return Ok(true);
+            }
+            self.nudge();
+        }
+        let ended = self.procs.get(id)?.wait(3.0);
+        self.procs.terminate(Some(id));
+        Ok(ended)
+    }
+
+    fn nudge(&mut self) {
+        let _ = self.rfb().and_then(|r| r.nudge());
     }
 }

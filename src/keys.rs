@@ -3,9 +3,11 @@
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io::{Read, Write};
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::ptr::null;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -17,6 +19,43 @@ unsafe extern "C" {
     fn xkb_keysym_from_name(name: *const c_char, flags: c_int) -> u32;
     fn xkb_keysym_to_utf32(keysym: u32) -> u32;
     fn xkb_utf32_to_keysym(ucs: u32) -> u32;
+    fn xkb_context_new(flags: c_int) -> *mut c_void;
+    fn xkb_keymap_new_from_names(context: *mut c_void, names: *const RuleNames, flags: c_int) -> *mut c_void;
+    fn xkb_keymap_min_keycode(keymap: *mut c_void) -> u32;
+    fn xkb_keymap_max_keycode(keymap: *mut c_void) -> u32;
+    fn xkb_keymap_num_levels_for_key(keymap: *mut c_void, key: u32, layout: u32) -> u32;
+    fn xkb_keymap_key_get_syms_by_level(keymap: *mut c_void, key: u32, layout: u32, level: u32, syms: *mut *const u32) -> c_int;
+}
+
+#[repr(C)]
+struct RuleNames {
+    rules: *const c_char,
+    model: *const c_char,
+    layout: *const c_char,
+    variant: *const c_char,
+    options: *const c_char,
+}
+
+/// Every symbol a key of the US keymap gives, at any level; none if the keymap can't be read.
+fn us_symbols() -> &'static BTreeSet<u32> {
+    static ALL: OnceLock<BTreeSet<u32>> = OnceLock::new();
+    ALL.get_or_init(|| unsafe {
+        let names = RuleNames { rules: c"evdev".as_ptr(), model: c"pc105".as_ptr(), layout: c"us".as_ptr(), variant: null(), options: null() };
+        let context = xkb_context_new(0);
+        let map = if context.is_null() { context } else { xkb_keymap_new_from_names(context, &names, 0) }; // both kept: made once
+        let mut all = BTreeSet::new();
+        if map.is_null() {
+            return all;
+        }
+        for key in xkb_keymap_min_keycode(map)..=xkb_keymap_max_keycode(map) {
+            for level in 0..xkb_keymap_num_levels_for_key(map, key, 0) {
+                let mut found = null();
+                let n = xkb_keymap_key_get_syms_by_level(map, key, 0, level, &mut found);
+                all.extend((0..n.max(0) as usize).map(|i| *found.add(i)));
+            }
+        }
+        all
+    })
 }
 
 const CASE_INSENSITIVE: c_int = 1;
@@ -51,6 +90,7 @@ pub fn keysym(name: &str) -> Result<u32> {
     match char::from_u32(unsafe { xkb_keysym_to_utf32(symbol) }) {
         _ if symbol == 0 => Err(unknown()),
         Some(c) if !c.is_ascii() => bail!("{name:?} is on no US keyboard, which `key` presses; use `type`"),
+        _ if !us_symbols().is_empty() && !us_symbols().contains(&symbol) => bail!("{name:?} is on no US keyboard, so no app here can get it"),
         _ => Ok(symbol),
     }
 }
@@ -110,6 +150,11 @@ pub fn chord_symbols(chord: &str) -> Result<Vec<u32>> {
     };
     symbols.push(last);
     Ok(symbols)
+}
+
+/// Held with Super: for the window manager, not for an app.
+pub fn is_shortcut(chord: &str) -> bool {
+    chord_symbols(chord).is_ok_and(|all| all.iter().any(|s| Ok(*s) == keysym("Super_L").map_err(|_| ())))
 }
 
 /// The US-layout chord that types CHAR on a real keyboard: `Shift+grave` for ~.
@@ -220,11 +265,22 @@ impl Rfb {
         if moves {
             // WayVNC takes the pointer to be at 0 0 at first, which it isn't, and drops a move there.
             // So come from the pixel beside it.
-            self.send_pointer(if x > 0 { self.x - 1 } else { self.x + 1 }, self.y)?;
+            self.send_pointer(self.beside(), self.y)?;
         }
         self.send_pointer(self.x, self.y)?;
         self.last_input = monotonic();
         Ok(())
+    }
+
+    /// A pixel aside and back, slowly enough that the screen is drawn in between.
+    pub fn nudge(&mut self) -> Result<()> {
+        self.send_pointer(self.beside(), self.y)?;
+        std::thread::sleep(Duration::from_millis(50));
+        self.send_pointer(self.x, self.y)
+    }
+
+    fn beside(&self) -> u16 {
+        if self.x > 0 { self.x - 1 } else { 1 }
     }
 
     fn send_pointer(&mut self, x: u16, y: u16) -> Result<()> {
@@ -293,7 +349,7 @@ mod tests {
 
     #[test]
     fn a_key_no_us_keyboard_has_is_refused() {
-        for bad in ["\u{e9}", "eacute", "NoSuchKey", "\u{1f600}"] {
+        for bad in ["\u{e9}", "eacute", "NoSuchKey", "\u{1f600}", "dead_acute", "F13"] {
             assert!(keysym(bad).is_err(), "{bad}");
         }
         assert!(keysym("XF86AudioMute").is_ok() && keysym("KP_1").is_ok());

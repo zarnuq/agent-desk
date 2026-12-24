@@ -211,7 +211,7 @@ pub const GROUPS: &[(&str, &[Command])] = &[
     ]),
     ("Screen", &[
         c("shot", "[PATH]", (0, 1), "screenshot (.png, .jpg or .ppm); prints the path", &[
-            WINDOW, REGION, o("--desktop", "N", "of another desktop, without staying there"), o("--scale", "F", "0.05..4").within(0.05, 4.0), o("--cursor", "", "changes nothing: the pointer is always in it"),
+            WINDOW, REGION, o("--desktop", "N", "of another desktop, without staying there").within(1.0, 9.0), o("--scale", "F", "0.05..4").within(0.05, 4.0), o("--cursor", "", "changes nothing: the pointer is always in it"),
         ]),
         c("ocr", "", (0, 0), "read the text on screen", &[WINDOW, REGION, o("--psm", "N", "tesseract's page mode (default 6)").within(3.0, 13.0)]),
         c("find-text", "TEXT", (1, 1), "X Y of TEXT on screen", &[

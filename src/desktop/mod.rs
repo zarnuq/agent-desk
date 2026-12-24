@@ -338,9 +338,20 @@ impl Desktop {
             }
             _ => {
                 self.input(command, args)?;
-                Ok(json!({"ok": true}))
+                Ok(json!({"ok": true, "note": self.typed_into_nothing(command, args)}))
             }
         }
+    }
+
+    /// A launcher or a lock screen is no window and takes keys, so this is said, not refused. Reach leaves the
+    /// focus where it was when a desktop is empty: the keys may have gone to a window nobody sees.
+    fn typed_into_nothing(&self, command: &str, args: &[String]) -> Option<&'static str> {
+        let writes = command == "type" || (command == "key" && !args.iter().any(|a| crate::keys::is_shortcut(a)));
+        let windows = self.last_windows.as_array().map_or(&[][..], |w| w);
+        (writes && !windows.iter().any(|w| w["visible"] == true)).then(|| match windows.is_empty() {
+            true => "no window is open to type into",
+            false => "no window is on this desktop; a hidden one may have taken this (`agent-desk windows`)",
+        })
     }
 
     fn must_be_healthy(&mut self) -> Result<()> {
@@ -377,6 +388,9 @@ impl Desktop {
     }
 
     pub fn stop(&mut self) {
+        if let Some(id) = self.recorder.take().filter(|id| self.procs.alive(Some(*id))) {
+            let _ = self.end_recording(id); // else the file has no end and won't play
+        }
         if let Some(rfb) = self.rfb.as_mut() {
             rfb.close();
         }

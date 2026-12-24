@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Build a private cursor-capture compatibility copy from Portage's cached source.
+"""Build a private WayVNC from Portage's cached source, with two fixes this project needs.
 
 No downloads, Git commands, system installs, or elevation. Run after installing
 WayVNC's build dependencies through Portage. Leaves /usr/bin/wayvnc unchanged.
@@ -28,17 +28,22 @@ with tempfile.TemporaryDirectory(prefix='agent-wayvnc-') as temp:
     with tarfile.open(args.archive) as archive:
         archive.extractall(root, filter='data')
     source = root / f'wayvnc-{VERSION}'
-    main = source / 'src/main.c'
-    text = main.read_text()
+
+    def patch(name, needle, new):
+        text = (source / name).read_text()
+        if text.count(needle) != 1:
+            raise RuntimeError(f'unexpected WayVNC source; review the patch of {name}')
+        (source / name).write_text(text.replace(needle, new))
+
     needle = '\tnvnc_log(NVNC_LOG_DEBUG, "Configuring cursor capturing");'
-    if text.count(needle) != 1:
-        raise RuntimeError('unexpected WayVNC source; review compatibility patch')
-    text = text.replace(needle, '''\t/* river 0.4.8 assumes capture sources are outputs or windows.
+    patch('src/main.c', needle, '''\t/* river 0.4.8 assumes capture sources are outputs or windows.
 \t * Skip separate cursor capture; -r renders the cursor in the output. */
 \tif (getenv("WAYVNC_NO_CURSOR_CAPTURE"))
 \t\treturn false;
 ''' + needle)
-    main.write_text(text)
+    # Positions are fractions from 0 to 1. Kept as integers, the last one was always 0 0, and a move there was
+    # taken for none: the pointer could not reach the corner.
+    patch('include/pointer.h', '\tuint32_t current_x;\n\tuint32_t current_y;', '\tdouble current_x;\n\tdouble current_y;')
     meson = source / 'meson.build'
     text = meson.read_text()
     # Release tarballs already carry the version and do not need VCS discovery.
@@ -54,11 +59,13 @@ with tempfile.TemporaryDirectory(prefix='agent-wayvnc-') as temp:
                     '--buildtype=release', '-Dpam=disabled', '-Dman-pages=disabled',
                     '-Dtests=false', '-Dscreencopy-dmabuf=disabled'], env=env, check=True)
     subprocess.run(['meson', 'compile', '-C', str(build), '-j', '2'], env=env, check=True)
-    shutil.copy2(build / 'wayvnc', output / 'wayvnc')
+    # Beside it first: a desktop that runs keeps the one it has.
+    shutil.copy2(build / 'wayvnc', output / 'wayvnc.new')
+    (output / 'wayvnc.new').replace(output / 'wayvnc')
     # Keep its licence beside the private executable.
     shutil.copy2(source / 'COPYING', output / 'COPYING')
     (output / 'build.json').write_text(json.dumps({
-        'version': VERSION, 'compatibility': 'skip-separate-cursor-capture',
+        'version': VERSION, 'compatibility': 'skip-separate-cursor-capture, pointer-reaches-0-0',
         'source_sha256': hashlib.sha256(args.archive.read_bytes()).hexdigest(),
         'binary_sha256': hashlib.sha256((output/'wayvnc').read_bytes()).hexdigest(),
     }, indent=2) + '\n')

@@ -37,9 +37,10 @@ def part_usage(tmp, reach):
         if c or 'usage' not in said.lower():
             raise AssertionError(f'{name} --help: exit {c}\n{said}')
     check('every command explains itself and does nothing', not (BASE / 'control.sock').exists())
+    check('a desktop that never was has no history', all(code('-s', 'nope', c)[0] == 1 for c in ('history', 'opened')))
     # No session runs, so exit 2 (typed wrong) shows it was refused before it was sent.
     for args, hint in (
-        (['stop', 'fix-42'], '-s fix-42 stop'), (['stop', '--now'], '--now'), (['status', 'x'], 'takes nothing'), (['release', 'x'], 'takes nothing'),
+        (['stop', 'fix-42'], '-s fix-42 stop'), (['key', 'dead_acute'], 'on no US keyboard'), (['shot', '--desktop', '10'], '1 to 9'), (['stop', '--now'], '--now'), (['status', 'x'], 'takes nothing'), (['release', 'x'], 'takes nothing'),
         (['wndows'], 'windows'), (['screenshot'], 'shot'), (['shot', '--windw', '1'], '--window'), (['shot', 'a', 'b'], 'not "b"'),
         (['click', 'left', 'right'], 'click takes'), (['click', '--double', '--triple'], 'combined'), (['move', '1'], 'X Y'), (['type'], 'TEXT'),
         (['ask', 'x', '--wait', '--timeout', '-1'], 'seconds'), (['ask', ''], 'some text'), (['mouse', '1', '1'], 'move'), (['open', 'https://x.test'], 'browser open'), (['status', '--session', 'x'], '--session NAME status'), (['wait-idle', '--timeout', 'nan'], 'seconds'), (['wait', 'forever'], 'wait takes'), (['wait', 'idle'], 'wait-idle'), (['click', 'Save'], '--text Save'), (['key', 'ctrl', 'c'], 'ctrl+c'), (['key', 'ctrl-c'], 'ctrl+c'), (['shot', 'x.webp'], '.png'), (['look', 'x'], '.png'),
@@ -272,6 +273,7 @@ def part_agents(tmp, reach):
 
 def part_steps(tmp, reach):
     s = desktop()
+    check('typing into nothing is said', 'no window is open' in code(*s, 'type', 'x')[1] and code(*s, 'key', 'Super+1') == (0, ''))
     steps = tmp / 'steps'
     steps.write_text("# type into a terminal\nrun --wait-window kitty -- " + ' '.join(KITTY) + f" sh -c 'cat > {tmp}/typed'\ntype -- \"it's # one, two\"\nkey Return\n")
     desk(*s, 'do', '--file', steps)

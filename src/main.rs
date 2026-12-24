@@ -182,7 +182,10 @@ fn carry_out(name: &str, p: &Parsed, args: &[String]) -> Result<i32> {
         "logs" => return waits::logs(p),
         "ps" => return waits::ps(p.flag("--json")),
         "changes" => print!("{}", throwaway::changes(&runtime(), operand(0))?),
-        "opened" => print!("{}", std::fs::read_to_string(runtime().join("opened.log")).unwrap_or_default()),
+        "opened" => {
+            waits::has_been()?;
+            print!("{}", std::fs::read_to_string(runtime().join("opened.log")).unwrap_or_default());
+        }
         "wait-idle" => {
             let (timeout, quiet) = (p.seconds("--timeout", 15.0)?, p.seconds("--quiet", 0.5)?);
             println!("{}", vision::wait_idle(&where_of(p)?, timeout, quiet, p.f64("--threshold", 0.0005)?)?);
@@ -346,6 +349,7 @@ fn supervisor_command(name: &str, p: &Parsed) -> Result<i32> {
         // Keep what is held elsewhere: `eval` replaces the variable.
         "claim" => println!("export AGENT_DESK_CLAIM={}", sessions::add_token(get_str(&result, "token"))),
         "record" | "shot" => println!("{}", get_str(&result, "path")),
+        "type" | "key" if result["note"].is_string() => eprintln!("agent-desk: note: {}", get_str(&result, "note")),
         "a11y" => println!("{}", result["accessibility"]),
         "view" if p.flag("--no-open") => println!("{}", get_str(&result, "socket")),
         _ => {}

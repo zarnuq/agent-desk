@@ -12,6 +12,7 @@ const PROGRAMS: &[(&str, &str, bool)] = &[
     ("dbus-run-session", "the private bus", true),
     ("dbus-update-activation-environment", "the private bus", true),
     ("gdbus", "accessibility", true),
+    ("/usr/libexec/at-spi-bus-launcher", "controls, press, fill (at-spi2-core)", true),
     ("wlr-randr", "the screen's size", true),
     ("grim", "screenshots", true),
     ("wtype", "typing", true),

@@ -149,7 +149,7 @@ and change its colours or corner radius. An open pane follows the file live. Onl
 | `history [N] [--json]` | The last N (20) things the agent, you and the system did here |
 | `doctor` | What agent-desk needs from this machine, and what is missing |
 | `help [COMMAND]` / `completions zsh` | The list of commands, or one's options / completions for zsh |
-| `ask MESSAGE [--wait] [--timeout S]` | Send you a critical notification with View and Take control buttons; `--wait` blocks until Resume |
+| `ask MESSAGE [--wait] [--timeout S] [--control-only]` | Send you a critical notification with View and Take control buttons (`--control-only` leaves View out); `--wait` blocks until Resume |
 
 **Claims.** `eval "$(agent-desk claim my-task 120)"` makes input, app and window commands
 refuse everyone without the token, until `unclaim` or 120 s without use (default 300,

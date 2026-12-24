@@ -109,6 +109,11 @@ def check_look(name, kitty, tmp):
     first = desk(*s, 'look', whole)
     check('look shows the screen and the windows', 'settled' in first and 'looked-at' in first and whole.exists())
     check('looking again says nothing changed', desk(*s, 'look', part).startswith('no change') and not part.exists())
+    desk(*s, 'move', 300, 300)
+    desk(*s, 'look', whole, '--full')
+    desk(*s, 'move', 0, 0)
+    desk(*s, 'look', part, '--full')
+    check('the pointer reaches the corner', ' 0 0 ' in f" {desk('compare', whole, part, '--level', 0, ok=None).split('inside', 1)[-1]} ")
     for i in range(5):
         desk(*s, 'type', '--', f'line {i} of text')
         desk(*s, 'key', 'Return')
@@ -972,6 +977,31 @@ def part_binary(binary):
     return part
 
 
+def check_record(name, tmp):
+    """The recorder takes a frame only when the screen changes, and here it does not."""
+    s, video = ('-s', name), tmp / 'still.mp4'
+    length = lambda file: float(subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], capture_output=True, text=True).stdout or 0)
+    desk(*s, 'record', 'start', video)
+    time.sleep(1.5)
+    began = time.monotonic()
+    desk(*s, 'record', 'stop')
+    took = time.monotonic() - began
+    check(f'a still screen ends a recording at once ({took:.2f} s)', took < 1)
+    check(f'which is as long as it was ({length(video):.1f} s)', 1.4 < length(video) < 4)
+    check('and only once', 'not recording' in desk(*s, 'record', 'stop', ok=False))
+    check('no folder for it is said', 'not a directory' in desk(*s, 'record', 'start', tmp / 'none/x.mp4', ok=False))
+    check('so is why the recorder will not begin', 'ended at once: ' in desk(*s, 'record', 'start', tmp / 'noformat', ok=False))
+    desk(*s, 'record', 'start', tmp / 'killed.mp4')
+    pid = next(p['pid'] for p in status(name)['processes'] if p['command'] == 'wf-recorder' and p['exit'] is None)
+    os.kill(pid, signal.SIGKILL)
+    until('a recorder that died is noticed', lambda: not status(name)['recording'])
+    check('and said', 'ended by itself' in desk(*s, 'record', 'stop', ok=False))
+    desk(*s, 'record', 'start', tmp / 'last.mp4')
+    time.sleep(1.2)
+    desk(*s, 'stop')
+    check(f'`stop` finishes the file ({length(tmp / "last.mp4"):.1f} s)', length(tmp / 'last.mp4') > 1)
+
+
 PARTS = {
     'two': part_two,
     'watch': part_watch,
@@ -983,6 +1013,7 @@ PARTS = {
     'do': on_one(check_do, KITTY),
     'native': on_one(check_native, KITTY),
     'run': on_one(check_run, KITTY),
+    'record': on_one(check_record),
     'outdated': on_one(check_outdated),
 }
 BROWSER_PARTS = {'two-browsers': part_two_browsers, 'firefox': part_binary('firefox'), 'chromium': part_binary('chromium')}
