@@ -1,0 +1,228 @@
+# agent-desk: working on the code
+
+What it does and how to use it is in [README.md](README.md) and
+[docs/browser.md](docs/browser.md). This file holds how it is built, the rules a change
+must keep, and the reasons that aren't visible in the code. Update whichever file covers
+what you change; a new command also goes in `--help` (`src/main.rs`) and the README table.
+
+## Build and test
+
+```sh
+cargo build --release --locked
+cargo test --release --locked     # Rust unit tests
+python3 tests/unit.py             # browser and a11y helpers; no desktop needed
+python3 tests/sessions.py         # several sessions, on a runtime base of its own
+```
+
+- `sessions.py` tests this checkout's release build (`AGENT_DESK_BIN` overrides) and never
+  touches running desktops. `--browser` adds a Firefox per session and the browser verbs;
+  `--reach PATH` uses another Reach.
+- `smoke.py` drives a real GTK app in an **already running** desktop: input, Unicode, chords,
+  pointer, geometry, hidden desktops, screenshots, handoff, accessibility. It refuses a paused
+  session and saves evidence under `/tmp/agent-desk-smoke-*`. Park the pointer first, since one
+  left over the app window adds a motion event that fails the scale check:
+
+  ```sh
+  agent-desk start && agent-desk move 0 0
+  AGENT_DESK_BIN=target/release/agent-desk /usr/bin/python3 tests/smoke.py
+  ```
+
+- Test the pane inside a second, disposable session, never as a window on the host.
+  `AGENT_DESK_PANE_DEBUG=1` prints its input events to stderr.
+- Try a build beside the installed one with `AGENT_DESK_RUNTIME=$XDG_RUNTIME_DIR/agent-desk-test`.
+  A running supervisor keeps its old binary until its session restarts.
+
+## Layout
+
+| Path | Holds |
+| --- | --- |
+| `src/main.rs` | CLI: `-s` handling and fan-out, option parsing, client-side commands (`do`, `look`, `wait`, `diff`), `start` |
+| `src/desktop.rs` | The supervisor: owns river, Reach, WayVNC and launched apps; `handle()` runs each request |
+| `src/watch.rs` | State pushed to `watch` clients |
+| `src/look.rs`, `src/vision.rs` | `look`; wait-idle, compare, diff, OCR |
+| `src/keys.rs`, `src/x11.rs` | Key names, chords, the input-only RFB client; is the focused window X11 |
+| `src/throwaway.rs` | `run --throwaway` / `--offline` and `changes` |
+| `src/util.rs` | Paths, session names, control-socket client, process identity |
+| `src/helpers.rs`, `helpers/*.py` | Python helpers embedded in the binary: browser (Marionette, chromedriver) and AT-SPI |
+| `src/pane/` | The viewer: `mod.rs` UI, `rfb.rs` view client, `apps.rs`/`icons.rs` Apps menu, `theme.rs`/`style.css` |
+| `src/session.zon` | The Reach config every session runs |
+| `scripts/build-wayvnc.py` | The private WayVNC |
+
+A command goes: CLI → JSON line on the session's `control.sock` → `Desktop::handle()` →
+Reach's agent socket (windows), WayVNC's `input.vnc` or `wtype` (input), or grim (screenshots).
+
+## Rules a change must keep
+
+- **Never touch the host desktop.** `HOST_ENDPOINTS` are stripped from the environment, private
+  D-Bus activation is updated only inside the new bus, and there is no host-input fallback and no
+  uinput. A missing endpoint is an error.
+- **Unix sockets only** for WayVNC and control, in 0700 directories; WayVNC has no
+  authentication of its own. The browser's automation ports are the only TCP, on 127.0.0.1.
+- **Gate every command that acts.** A new one belongs in `MUTATIONS` (claim and pause checks).
+  `USER_COMMANDS` may skip the gates when the request says `"user": true`
+  (`AGENT_DESK_AS_USER=1`: the pane's runner, a bar). View, pause, resume and stop are never gated.
+  All of this is advisory between same-UID processes, not a security boundary.
+- **Never log typed text, field values, script source or query strings** in `activity.jsonl`.
+- **Commands are serialized.** Nothing slow may run in the supervisor that could run in the client.
+- **Identify processes by pid and starttime**, never by name; pids get reused.
+- **Requests stay compatible** with supervisors from before an update: they keep running.
+  See the fallbacks for `watch` (`watch::pushes`) and multi-token claims (`request_within`).
+
+## Runtime directory
+
+`$XDG_RUNTIME_DIR/agent-desk` is `main` and the base; others are `sessions/NAME` below it.
+
+| File | Purpose |
+| --- | --- |
+| `control.sock` | Requests, one JSON line each way |
+| `status.json` | Whole state, rewritten on change. A killed supervisor leaves it behind: check `supervisor.json` (pid, starttime) |
+| `environment.json` | The session's environment for apps |
+| `input.vnc`, `view.vnc` (`.ctl`) | WayVNC servers for agent input and for viewers |
+| `session/` | The private `XDG_RUNTIME_DIR`: Wayland socket, `reach.sock` (state), `agent.sock` (commands) |
+| `activity.jsonl` | History, one line per request |
+| `supervisor.log`, `river.log`, `input.log`, `view.log`, `app-PID.log` | Logs, fresh on every `start` |
+| `error.json` | Why startup failed |
+| `lifecycle.lock` | Held by `start` and `remove` |
+| base only: `pane.lock`, `pane.show`, `pane.json` | One pane at a time; the tab it is asked to show (read once, then deleted); the tab it has open |
+
+- `status.json` and `pane.json` are read by the host's quickshell bar
+  (`~/.config/quickshell/AgentDesktopState.qml`), which also writes `pane.show`. Its window
+  previews read `environment.json` too. Changing these files or their fields breaks it.
+- Apps get `~/.local/state/agent-desk/bin` first in `PATH`, holding an `xdg-open` that only logs.
+  It lives in state because `/run/user` is mounted noexec; `start` refuses if apps would resolve
+  another. An unshimmed `xdg-open` once started a second Zen on the real profile.
+- The supervisor runs in `$HOME` and `run` starts apps in the caller's directory. Both used to be
+  wherever `start` ran; once that was deleted, bwrap-wrapped apps died with "Can't chdir".
+
+## State is pushed
+
+The supervisor sleeps until Reach's state socket reports a change or a pidfd says an app
+exited, then sends each `watch` client one whole state. A client that connects late or reads
+slowly has nothing to replay. The pane and every `wait` use this. What nothing announces (a
+move or resize, a lapsed claim) is picked up within a second.
+
+## History
+
+`who` is `agent` (with `by` = claim name), `you` (pause, resume, view, runner requests, the
+pane's `note` requests) or `system`. Reads and bare `move` aren't logged, a `move` is folded into
+the next click, `shot` logs once per 10 s because OCR and wait-idle poll it, and a refused request
+carries its error. Attribution follows the command, not the caller: an agent that runs `resume`
+shows as "you".
+
+## Input
+
+- ASCII goes as keysyms over RFB, other text through `wtype`, since WayVNC drops keysyms outside
+  its US keymap. X11 windows get real US-layout keys: Xwayland reads `wtype`'s made-up keycodes in
+  the layout it started with, and they arrive as digits.
+- `key` sends the shifted keysym for Shift chords (`Shift+q` → `Q`, `Shift+Tab` →
+  `ISO_Left_Tab`). WayVNC's `send_key_with_level` otherwise rewrites the modifiers to the keysym's
+  own level, so `Super+Shift+q` arrived as a bare `q`.
+- Literal typing reserves wtype's first generated keycode with an unheld Escape release; without
+  it an Electron editor lost leading spaces.
+- In the pane, a key's release sends the keysym its press sent. egui reports a key it can't name by
+  its physical key and still sends its text, so a special key followed by text in the same frame is
+  dropped (wtype's `!` arrived as Tab).
+
+## Pane
+
+- One writable WayVNC serves all viewers. Take over used to restart it read-write, which dropped
+  every viewer; now `view --control` only sets `manual`, and the pane sends input only while the
+  supervisor says manual. The input server was already an unauthenticated writable socket in the
+  same 0700 directory, so this adds no exposure.
+- `view` starts the pane with `setsid -f`, so stopping a desktop doesn't close it.
+- Hidden tabs ask WayVNC for no frames.
+- A plain `pane` launch with one already open asks for no tab when the session is `main`, so
+  the app launcher doesn't pull you off the tab you are on.
+
+## Session's Reach config
+
+`src/session.zon` is built in, and the host's config is never read. Host binds used to come
+along: `Alt+Left` never reached a browser, `Super+t` opened Zen on the real profile, and an edit
+between two `start`s made `diff` compare different setups.
+
+- `--real-config` copies `~/.config/reach/*.zon` without `monitors.zon`, the brightness and reload
+  binds and kitty's `--single-instance`; binds that call the shell do nothing. Both variants get
+  `zz-agent-desk.zon`, merged last: a private `.env`, no autostart, gamma or shake-to-find.
+- Reach finds its config through a private `XDG_CONFIG_HOME`. Apps must not inherit it: GTK reads
+  dark mode from `$XDG_CONFIG_HOME/dconf/user`, and fontconfig and most apps read theirs there. So
+  `run`, `obsidian` and Reach's own children get the host's config and cache directories.
+
+## Browser helper
+
+`helpers/browser.py` talks to Firefox over Marionette itself; the supervisor's `browser` command is
+only the claim and pause gate. Each verb opens a session and deletes it. Facts that cost time:
+
+- Marionette takes **flat** capabilities. The W3C form `{capabilities: {alwaysMatch: …}}` is
+  accepted and ignored, so every page alert was dismissed before `dialog` could see it.
+- Set `Marionette:SetContext content` each session: one left in chrome scope failed every command
+  with "privileged scope".
+- A killed Firefox loses cookies it hasn't flushed. `stop` uses `Marionette:Quit`, or closes the
+  windows of one without Marionette, and kills only after 15 s.
+- `signin` runs without Marionette because `navigator.webdriver` is true under it.
+- Port 2899 by default, because other workers here use Marionette's 2828+N on the same desktop.
+- Control numbers are a `data-agent-ref` attribute plus a counter in `browser-state-PORT.json` that
+  only grows. Pages clone stamped elements, and a killed command never saves the counter, so a
+  listing restamps duplicates and starts above the highest number on the page.
+- Secret fields are found by type, autocomplete and name or label words, camelCase split:
+  `userPassword` counts, "Passenger" doesn't. WebDriver key codes (U+E000-U+F8FF) inside text are
+  refused, since `ElementSendKeys` would send them as Ctrl+V or Enter. Enter counts as pressing a
+  form's submit button.
+- `upload` goes through `ElementSendKeys`; the native dialog can't be driven. Symlinks are resolved
+  before the path check, and a newline in a path is refused because Marionette would split it.
+- Marionette's pointer never starts an HTML5 drag, so a `draggable=true` source gets synthesized
+  events.
+- The console and net hook runs in the page's global and writes to `sessionStorage`, so it outlives
+  the Marionette session and a reload. The buffer spans the site; entries carry their page.
+- Each verb's history line is built from the command line's names alone; the supervisor strips control
+  characters and caps it at 100.
+- `links --check` uses `fetch` inside the page (its cookies apply), HEAD then GET.
+- `viewport` floats the window through Reach's `geometry` and measures `innerWidth/Height`, because
+  `outerWidth` includes the client-side shadow. A `userChrome.css`, written only when the profile
+  has none, drops Firefox's 500 px minimum. No pixel-density or touch emulation: that needs
+  `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS`, which lets any local process on the port run code as the user.
+- Chromium: one chromedriver stays attached for the browser's lifetime, so a dialog opened between
+  two commands is visible to the next. Extension ids are computed from the path, as Chromium does.
+  chromedriver hides `chrome-extension://` tabs.
+
+## Obsidian
+
+The per-device config override (localStorage `<vaultId>-config` = `.obsidian-agent`) must exist
+**before** the vault first opens in the profile, or Obsidian uses and rewrites the real `.obsidian`.
+
+- The first launch opens a scratch vault (`~/.local/state/agent-desk/vault`), sets the override and
+  plugin trust (`enable-plugin-<vaultId>`), quits cleanly (a killed renderer loses unflushed
+  localStorage) and reads both back in a second process. Every later launch re-reads them there
+  first (about 4 s); a mismatch rewrites and re-verifies them, or refuses.
+- Before a launch with no private Obsidian running, the real `.obsidian` is copied without
+  `workspace*.json` or sync conflicts, with symlinked plugins as files. `plugin-build.json` records
+  the plugin's source, version, vault and hashes.
+- The CLI socket must belong to a live Obsidian process group this supervisor started. Electron
+  rewrites its environment and title memory, so `/proc/PID/environ` can't identify it.
+- Electron registered no AT-SPI app here, even with renderer accessibility on. Assert through the
+  CLI, and use real input for the interaction under test:
+
+  ```sh
+  agent-desk obsidian-cli eval 'code=JSON.stringify({vault:app.vault.adapter.basePath,configDir:app.vault.configDir,file:app.workspace.getActiveFile()?.path})'
+  ```
+
+## Reach and WayVNC
+
+- Sessions use `/usr/bin/reach` (`gui-wm/reach-9999`). The agent socket is `src/agent.zig` in
+  `~/Projects/reach`, opt-in through `REACH_AGENT_SOCKET`; the host's Reach doesn't enable it, and
+  its `reach.sock` is read-only. The live ebuild builds upstream, not the working tree, so try a
+  local build with `agent-desk start --reach PATH`:
+
+  ```sh
+  cd ~/Projects/reach
+  zig build --system zig-pkg -Doptimize=ReleaseSafe
+  zig build test --system zig-pkg --summary all
+  ```
+
+- `send` and `shot --desktop` need a Reach from 2026-12-23 or later.
+- river 0.4.8 panicked on WayVNC 0.10.1's separate cursor-capture session: `Server.zig` assumed
+  every capture source is an output or a window. The private WayVNC skips that session when
+  `WAYVNC_NO_CURSOR_CAPTURE` is set, and `-r` draws the cursor into the output instead. river
+  0.5.2's source ignores cursor sessions, so the patch may no longer be needed; that is untested,
+  and `start` still requires the patched binary.
+- `build-wayvnc.py` records source and binary hashes and the license beside the binary. Another
+  WayVNC version needs its patch reviewed; the script stops if the source doesn't match.
