@@ -4,15 +4,21 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixStream};
+use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 const BATCH: usize = 100; // a bus may allow only 128 unanswered calls
-const LARGEST: usize = 32 << 20;
+const LARGEST: usize = 8 << 20;
+/// How long the other side may take to greet us, and to take the connection at all.
+const GREETING: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 3000 });
+const ACCEPT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1000 });
+/// For everything asked over one connection. An app that keeps answering, but slowly, would
+/// otherwise hold the supervisor for minutes.
+const TOTAL: f64 = 25.0;
 
 #[derive(Clone)]
 pub enum Arg {
@@ -55,6 +61,32 @@ pub struct Bus {
     sock: UnixStream,
     serial: u32,
     buf: Vec<u8>,
+    until: Instant,
+}
+
+/// Connect to a Unix socket, or give up. std's connect waits for ever when the other side
+/// accepts nobody.
+fn dial(name: &[u8], abstract_: bool) -> Result<UnixStream> {
+    let mut to: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    to.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let skip = abstract_ as usize; // its name starts with a zero
+    if name.is_empty() || name.contains(&0) || name.len() + 1 > to.sun_path.len() {
+        bail!("a bad socket name in the bus address");
+    }
+    for (at, b) in to.sun_path[skip..].iter_mut().zip(name) {
+        *at = *b as libc::c_char;
+    }
+    let size = std::mem::offset_of!(libc::sockaddr_un, sun_path) + skip + name.len();
+    let sock = unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        UnixStream::from_raw_fd(fd)
+    };
+    sock.set_write_timeout(Some(ACCEPT))?; // connect() heeds this one
+    let done = unsafe { libc::connect(std::os::fd::AsRawFd::as_raw_fd(&sock), (&raw const to).cast(), size as libc::socklen_t) };
+    if done < 0 { Err(std::io::Error::last_os_error().into()) } else { Ok(sock) }
 }
 
 impl Bus {
@@ -75,13 +107,13 @@ impl Bus {
             let Some(parts) = one.strip_prefix("unix:") else { continue };
             let part = |key: &str| parts.split(',').find_map(|p| p.strip_prefix(key)).map(crate::words::decode);
             let sock = match (part("path="), part("abstract=")) {
-                (Some(path), _) => UnixStream::connect(path),
-                (_, Some(name)) => SocketAddr::from_abstract_name(name).and_then(|a| UnixStream::connect_addr(&a)),
+                (Some(path), _) => dial(path.as_bytes(), false),
+                (_, Some(name)) => dial(name.as_bytes(), true),
                 _ => continue,
             };
             match sock {
                 Ok(sock) => return Bus::greet(sock),
-                Err(e) => last = e.into(),
+                Err(e) => last = e,
             }
         }
         Err(last)
@@ -92,8 +124,13 @@ impl Bus {
         sock.set_write_timeout(Some(Duration::from_secs(3)))?;
         let uid: String = unsafe { libc::getuid() }.to_string().bytes().map(|b| format!("{b:02x}")).collect();
         sock.write_all(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes())?;
-        let mut line = Vec::new();
+        let (mut line, until) = (Vec::new(), Instant::now() + GREETING);
         while !line.ends_with(b"\r\n") {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("the bus did not finish its greeting");
+            }
+            sock.set_read_timeout(Some(left))?;
             let mut byte = [0];
             sock.read_exact(&mut byte)?;
             line.push(byte[0]);
@@ -105,7 +142,11 @@ impl Bus {
             bail!("the bus refused us: {}", String::from_utf8_lossy(&line).trim());
         }
         sock.write_all(b"BEGIN\r\n")?;
-        Ok(Bus { sock, serial: 0, buf: Vec::new() })
+        Ok(Bus::over(sock))
+    }
+
+    fn over(sock: UnixStream) -> Bus {
+        Bus { sock, serial: 0, buf: Vec::new(), until: Instant::now() + Duration::from_secs_f64(TOTAL) }
     }
 
     /// A bus on which nobody ever answers.
@@ -113,7 +154,7 @@ impl Bus {
     pub fn deaf() -> Bus {
         let (sock, other) = UnixStream::pair().unwrap();
         std::mem::forget(other);
-        Bus { sock, serial: 0, buf: Vec::new() }
+        Bus::over(sock)
     }
 
     pub fn call(&mut self, call: Call, timeout: f64) -> Result<Reply> {
@@ -124,6 +165,10 @@ impl Bus {
     pub fn call_all(&mut self, calls: &[Call], timeout: f64) -> Result<Vec<Reply>> {
         let mut out: Vec<Reply> = Vec::with_capacity(calls.len());
         for batch in calls.chunks(BATCH) {
+            if Instant::now() > self.until {
+                out.resize_with(calls.len(), || Reply::Silence);
+                break;
+            }
             let (start, mut bytes) = (out.len(), Vec::new());
             let mut waiting = HashMap::new();
             for (i, call) in batch.iter().enumerate() {
@@ -135,7 +180,7 @@ impl Bus {
             self.sock.write_all(&bytes)?;
             let mut until = Instant::now() + Duration::from_secs_f64(timeout);
             while !waiting.is_empty() {
-                let Some((serial, reply)) = self.next(until)? else { break };
+                let Some((serial, reply)) = self.next(until.min(self.until))? else { break };
                 if let Some(i) = waiting.remove(&serial) {
                     out[i] = reply;
                     until = Instant::now() + Duration::from_secs_f64(timeout);
@@ -371,7 +416,11 @@ impl<'a> Reader<'a> {
                 }
                 let (end, mut items) = (self.at.saturating_add(size), Vec::new());
                 while self.at < end {
+                    let at = self.at;
                     items.push(self.value(&mut &element[..], depth + 1)?);
+                    if self.at == at {
+                        bail!("a D-Bus array of nothing"); // it would never end
+                    }
                 }
                 json!(items)
             }
@@ -447,6 +496,7 @@ mod tests {
         assert_eq!(read_message(&reply("as", &[0; 4])).unwrap(), Some((7, Reply::Ok(json!([])))));
         assert!(read_message(&reply("s", &[200, 0, 0, 0, b'x', 0])).is_err(), "a length past the end");
         assert!(read_message(&reply("a(", &[0; 8])).is_err());
+        assert!(read_message(&reply("a()", &[8, 0, 0, 0, 0, 0, 0, 0])).is_err(), "elements that take no room");
     }
 
     #[test]
@@ -488,5 +538,33 @@ mod tests {
         t.join().unwrap();
         std::fs::remove_file(dir).unwrap();
         assert!(Bus::connect("tcp:host=x").is_err());
+    }
+
+    #[test]
+    fn a_program_that_stalls_holds_nobody() {
+        let path = std::env::temp_dir().join(format!("agent-desk-stall-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let server = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let address = format!("unix:path={}", path.display());
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(60));
+                if s.write_all(b"O").is_err() {
+                    break;
+                }
+            }
+            server
+        });
+        let at = Instant::now();
+        assert!(Bus::peer(&address).is_err(), "a greeting a byte at a time");
+        assert!(at.elapsed() < Duration::from_millis(550), "{:?}", at.elapsed());
+        let server = t.join().unwrap();
+        // Nobody accepts, and the queue is full.
+        unsafe { libc::listen(std::os::fd::AsRawFd::as_raw_fd(&server), 0) };
+        let at = Instant::now();
+        let queue: Vec<_> = (0..3).map(|_| dial(path.to_str().unwrap().as_bytes(), false)).collect();
+        assert!(queue.last().unwrap().is_err() && at.elapsed() < Duration::from_secs(1));
+        std::fs::remove_file(path).unwrap();
     }
 }
