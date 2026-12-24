@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::keys::{chord_symbols, press, us_chord, Rfb};
 use crate::throwaway;
 use crate::util::*;
-use crate::watch::{drain, news, Watcher};
+use crate::watch::{drain, news, waits, Watcher};
 
 mod apps;
 mod boot;
@@ -37,11 +37,13 @@ mod windows;
 
 pub use boot::{host_env, init};
 pub use obsidian::{ask_allowed, prepare, preparing, PREPARE};
-pub use serve::serve;
+pub use procs::end_strays;
+pub use serve::{serve, stopped_state};
 
 use claim::Claim;
 use opening::{opener_env, shim_dir};
 use procs::Procs;
+use serve::{ready, STOP};
 use windows::current_desktop;
 
 pub const MUTATIONS: [&str; 20] = [
@@ -79,6 +81,7 @@ pub fn pane_running(root: &Path) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
 }
 
+#[derive(Default)]
 pub struct Desktop {
     root: PathBuf,
     reach: PathBuf,
@@ -112,6 +115,8 @@ pub struct Desktop {
     build: String,       // this supervisor's own binary, see `outdated`
     activity: u64,       // lines in activity.jsonl, so a watcher knows to read it again
     list_retry: f64,     // monotonic time before which a failed reach isn't asked again
+    healed: u32,         // WayVNCs that were replaced
+    ending: Option<usize>, // what this `kill` is waiting for
 }
 
 impl Desktop {
@@ -123,46 +128,65 @@ impl Desktop {
             height,
             wayvnc: PathBuf::from(wayvnc),
             real_config,
-            claim: None,
-            clip_proc: None,
-            recorder: None,
-            recording_path: String::new(),
-            clip_bridge: Vec::new(),
-            procs: Procs::default(),
-            river: None,
-            vnc: None,
-            viewer_server: None,
-            rfb: None,
-            paused: false,
-            manual: false,
             running: true,
-            env: Env::new(),
-            reach_pid: 0,
-            reach_identity: String::new(),
-            reach_sha256: String::new(),
-            last_move: None,
-            last_shot_logged: 0.0,
             last_windows: json!([]),
-            desktop: None,
             build: build_of(std::process::id() as i64).unwrap_or_default(),
-            activity: 0,
-            last_own: 0.0,
-            last_input: 0.0,
-            list_retry: 0.0,
+            ..Self::default()
         }
     }
 
-    pub fn healthy(&mut self) -> bool {
-        let (river, vnc, view) = (self.river, self.vnc, self.viewer_server);
-        self.procs.alive(river)
-            && self.procs.alive(vnc)
-            && self.procs.alive(view)
-            && process_identity(self.reach_pid).ok().as_deref() == Some(self.reach_identity.as_str())
+    /// Why nothing can be done here any more, None while all is well.
+    fn problem(&mut self) -> Option<String> {
+        for (id, what) in [(self.river, "river"), (self.vnc, "the input server (wayvnc)"), (self.viewer_server, "the view server (wayvnc)")] {
+            if !self.procs.alive(id) {
+                if let Some(why) = self.river_panic() {
+                    return Some(format!("river, the compositor, crashed: {why}; see {}", self.root.join("river.log").display()));
+                }
+                return Some(format!("{what} {}", self.procs.end_of(id, &self.root).unwrap_or_else(|| "isn't running".into())));
+            }
+        }
+        let reach = process_identity(self.reach_pid).ok().as_deref() == Some(self.reach_identity.as_str());
+        (!reach).then(|| format!("Reach, the window manager, has ended; see {}", self.root.join("river.log").display()))
+    }
+
+    /// Why river crashed. It takes a while to print its stack before it ends, and is no use meanwhile.
+    fn river_panic(&self) -> Option<String> {
+        let log = fs::read(self.root.join("river.log")).ok()?;
+        String::from_utf8_lossy(&log).lines().find_map(|l| l.split_once(" panic: ")).map(|(_, why)| why.chars().take(200).collect())
+    }
+
+    /// Replace a WayVNC that ended: the desktop and its windows live on without it. Not for ever;
+    /// one that can't stay up is a problem to show.
+    fn heal(&mut self) {
+        for name in ["input", "view"] {
+            let id = if name == "input" { self.vnc } else { self.viewer_server };
+            if self.healed >= 3 || self.procs.alive(id) || !self.procs.alive(self.river) || self.river_panic().is_some() {
+                continue;
+            }
+            self.healed += 1;
+            let end = self.procs.end_of(id, &self.root).unwrap_or_default();
+            let new = self.start_vnc(name).and_then(|new| {
+                if name == "input" {
+                    self.rfb = Some(Rfb::connect(&self.root.join("input.vnc"))?);
+                }
+                Ok(Some(new))
+            });
+            match new {
+                Ok(new) if name == "input" => self.vnc = new,
+                Ok(new) => self.viewer_server = new,
+                Err(e) => {
+                    say(format!("the {name} server {end}; could not start another: {e}"));
+                    continue;
+                }
+            }
+            say(format!("the {name} server {end}; started another"));
+            let _ = self.log_activity("system", &format!("Restarted the {name} server"), None, None);
+        }
     }
 
     pub fn status(&mut self) -> Result<Value> {
         // A `list` that fails (reach busy or mid-reload, 5 s timeout) keeps the last
-        // window list and says so; a dead reach is `healthy()`'s and river's to catch.
+        // window list and says so; a dead reach is `problem`'s to catch.
         // After a failure, wait 10 s before asking again: each attempt at a hung reach
         // costs the 5 s socket timeout, and the loop refreshes every second.
         let mut stale = Value::Null;
@@ -183,7 +207,7 @@ impl Desktop {
             }
         }
         let windows = self.last_windows.clone();
-        let running = self.healthy();
+        let problem = self.problem();
         let claim = self.claim_info();
         let recording = self.procs.alive(self.recorder);
         let processes: Vec<Value> = self
@@ -196,7 +220,7 @@ impl Desktop {
             .collect();
         self.procs.prune(&[self.river, self.vnc, self.viewer_server]);
         Ok(json!({
-            "ok": true, "session": session_of(&self.root), "desktop": self.desktop, "running": running, "paused": self.paused, "manual": self.manual,
+            "ok": true, "session": session_of(&self.root), "desktop": self.desktop, "running": problem.is_none(), "problem": problem, "paused": self.paused, "manual": self.manual,
             "windows": windows, "runtime": self.root.display().to_string(),
             "width": self.width, "height": self.height, "reach": self.reach.display().to_string(),
             "reach_pid": self.reach_pid, "reach_starttime": self.reach_identity, "reach_sha256": self.reach_sha256,
@@ -218,22 +242,17 @@ impl Desktop {
         let log = OpenOptions::new().create(true).append(true).open(state.join("pane.log"))?;
         // setsid -f: the pane is nobody's child here, so stop never ends it and its
         // exit leaves no zombie in the supervisor.
-        let status = run_timeout(
-            Command::new("setsid")
-                .arg("-f")
-                .arg(exe())
-                .arg("pane")
-                .env("AGENT_DESK_RUNTIME", &self.root)
-                .env_remove("AGENT_DESK_SESSION")
-                .stdout(log.try_clone()?)
-                .stderr(log),
-            Duration::from_secs(5),
-        );
-        match status {
-            Ok(out) if out.status.success() => Ok(()),
-            Ok(out) => bail!("could not start the pane: {}", String::from_utf8_lossy(&out.stderr).trim()),
-            Err(e) => Err(e),
+        let mut pane = Command::new("setsid");
+        pane.arg("-f").arg(exe()).arg("pane").env("AGENT_DESK_RUNTIME", &self.root);
+        for of_the_caller in ["AGENT_DESK_SESSION", "AGENT_DESK_AS", "AGENT_DESK_CLAIM", "AGENT_DESK_AS_USER"] {
+            pane.env_remove(of_the_caller);
         }
+        // To its log, never to a pipe of ours: reading that would wait until the pane closes.
+        let status = pane.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).status().map_err(|e| anyhow!("setsid: {e}"))?;
+        if !status.success() {
+            bail!("could not start the pane; see {}", state.join("pane.log").display());
+        }
+        Ok(())
     }
 
     pub fn handle(&mut self, command: &str, args: &[String], token: Option<&str>, user: bool, cwd: Option<&Path>) -> Result<Value> {
@@ -281,6 +300,16 @@ impl Desktop {
         if is_mutation(command) && !user && command != "clip" {
             self.last_own = monotonic();
         }
+        let result = self.carry_out(command, args, user, cwd);
+        if result.is_err() && is_mutation(command) && !user {
+            // Whoever may act here lost track of what is held. A request that was refused, of a
+            // bystander or not understood, lets go of nothing: the holder may be in a drag.
+            self.release_input();
+        }
+        result
+    }
+
+    fn carry_out(&mut self, command: &str, args: &[String], user: bool, cwd: Option<&Path>) -> Result<Value> {
         match command {
             "pause" | "resume" => self.pause(command == "pause"),
             "view" => self.view(args),
@@ -297,15 +326,15 @@ impl Desktop {
             "controls" | "press" | "fill" => self.controls(command, args),
             "text" => self.terminal_text(args),
             "a11y" => self.a11y(args),
-            "run" | "obsidian" => self.run_app(command, args, cwd),
+            "run" | "obsidian" => self.run_app(command, args, user, cwd),
             "kill" => {
                 // `close` only asks a window to close; an app can answer with a dialog.
                 // Windows carry no PID, so this ends a launched app by the PID
                 // `run`/`obsidian` printed (its whole process group).
                 let [pid] = args else { bail!("kill requires a PID printed by run/obsidian") };
-                let app = pid.parse().ok().and_then(|pid| self.procs.app(pid));
-                app.ok_or_else(|| anyhow!("{pid} is not a running app this desktop launched"))?.terminate();
-                Ok(json!({"ok": true}))
+                let id = pid.parse().ok().and_then(|pid| self.procs.kill(pid, &self.root));
+                self.ending = Some(id.ok_or_else(|| anyhow!("{pid} is not a running app this desktop launched"))?);
+                Ok(json!({"ok": true})) // which `serve` sends once it has ended
             }
             _ => {
                 self.input(command, args)?;
@@ -315,8 +344,8 @@ impl Desktop {
     }
 
     fn must_be_healthy(&mut self) -> Result<()> {
-        if !self.healthy() {
-            bail!("agent desktop is unhealthy; stop and start it again");
+        if let Some(why) = self.problem() {
+            bail!("agent desktop is unhealthy: {why}; `stop` and `start` it");
         }
         Ok(())
     }
@@ -352,6 +381,7 @@ impl Desktop {
             rfb.close();
         }
         self.procs.terminate_all();
+        end_strays(&self.root);
         throwaway::clear(&self.root);
     }
 }

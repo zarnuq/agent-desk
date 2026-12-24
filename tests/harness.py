@@ -21,7 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DESK = os.environ.get('AGENT_DESK_BIN') or str(ROOT / 'target/release/agent-desk')
 BASE = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / f'agent-desk-t{os.getpid()}'
 A, B = f't{os.getpid()}-a', f't{os.getpid()}-b'
-ENV = {k: v for k, v in os.environ.items() if not k.startswith('AGENT_DESK')} | {'AGENT_DESK_RUNTIME': str(BASE)}
+STATE = Path(tempfile.gettempdir()) / f'{BASE.name}-state'  # not the user's: `start` writes there, and profiles land in it
+ENV = {k: v for k, v in os.environ.items() if not k.startswith('AGENT_DESK')} | {'AGENT_DESK_RUNTIME': str(BASE), 'XDG_STATE_HOME': str(STATE)}
 
 
 def desk(*args, ok=True, cwd=None, **env):
@@ -110,7 +111,7 @@ def run_part(part, reach):
     finally:
         for n in (A, B):
             subprocess.run([DESK, '-s', n, 'stop'], env=ENV, capture_output=True)
-            shutil.rmtree(Path.home() / '.local/state/agent-desk/sessions' / n, ignore_errors=True)
+        shutil.rmtree(STATE, ignore_errors=True)
         shutil.rmtree(BASE, ignore_errors=True)
         shutil.rmtree(tmp, ignore_errors=True)
 

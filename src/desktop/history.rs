@@ -20,6 +20,75 @@ fn launched(argv: &[String]) -> Option<String> {
     Some(line.chars().filter(|c| !c.is_control()).take(80).collect())
 }
 
+/// Does this key write a character? The keypad's do too.
+fn writes(symbol: &u32) -> bool {
+    matches!(symbol, 0x20..=0x7e | 0xff80 | 0xffaa..=0xffb9 | 0xffbd)
+}
+
+/// Keys as the history names them. A password can be typed key by key, so only those that write
+/// nothing are named, and chords with Ctrl, Alt or Super; of the rest just how many.
+fn keys(chords: &[String]) -> String {
+    let held = |k: &u32| matches!(k, 0xffe3 | 0xffe4 | 0xffe7..=0xffee);
+    let named: Vec<&str> =
+        chords.iter().filter(|c| chord_symbols(c).is_ok_and(|s| s.iter().any(held) || !s.iter().any(writes))).map(String::as_str).collect();
+    match (chords.len() - named.len(), named.is_empty()) {
+        (0, _) => named.join(" "),
+        (1, true) => "a key".into(),
+        (n, true) => format!("{n} keys"),
+        (n, false) => format!("{} and {n} more", named.join(" ")),
+    }
+}
+
+/// What the history says of a request that failed. An error can quote what was typed or the note a
+/// script read, and what `press` and `fill` print can hold a field's value.
+pub(super) fn error_of<'a>(command: &str, reply: &'a Value) -> Option<&'a str> {
+    match (reply["ok"].as_bool(), reply["code"].as_i64()) {
+        (Some(true), None | Some(0)) => return None,
+        (Some(true), Some(2)) => return Some("typed wrong"),
+        (Some(true), Some(3)) => return Some("not found, ambiguous or changed"),
+        (Some(true), Some(4)) => return Some("refused by a guard"),
+        (Some(true), _) => return Some("it did not take"),
+        _ => {}
+    }
+    let error = reply["error"].as_str().unwrap_or_default();
+    let takes_input = matches!(command, "key" | "type" | "clip" | "press" | "fill" | "obsidian-cli" | "obsidian-reload");
+    let ours = ["agent desktop is ", "agent input is ", "no private Obsidian ", "the private Obsidian "].iter().any(|s| error.starts_with(s));
+    Some(if takes_input && !ours { "it failed" } else { error })
+}
+
+/// The session's directory is in memory, so nothing in it may grow for ever: not what an app prints,
+/// nor the history.
+pub(super) fn trim_logs(root: &Path) {
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let (most, note) = match name.as_ref() {
+            "activity.jsonl" => (2 * KEPT, ""),
+            n if n.ends_with(".log") => (16 * KEPT, "[agent-desk cut the start of this log: it had grown past 16 MB]\n"),
+            _ => continue,
+        };
+        if entry.metadata().is_ok_and(|m| m.is_file() && m.len() > most) {
+            if let Err(e) = keep_end(&entry.path(), note) {
+                say(format!("{name}: {e}"));
+            }
+        }
+    }
+}
+
+const KEPT: u64 = 1024 * 1024;
+
+/// Cut a log to its last MB of whole lines, in place: the app goes on appending to this file.
+fn keep_end(path: &Path, note: &str) -> Result<()> {
+    let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+    file.seek(SeekFrom::End(-(KEPT as i64)))?;
+    let mut end = Vec::new();
+    (&mut file).take(KEPT).read_to_end(&mut end)?; // it may be growing faster than we read
+    let line = end.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+    file.set_len(0)?;
+    file.write_all(&[note.as_bytes(), &end[line..]].concat())?;
+    Ok(())
+}
+
 /// The names given to `press` or `fill`, without options and their values.
 pub(super) fn operands(args: &[String]) -> Vec<&String> {
     let valued = |a: &String| a == "--action" || a == "--app";
@@ -84,11 +153,7 @@ impl Desktop {
                 let (opts, rest) = leading_options(args, &["--down", "--up"], &["--hold", "--delay", "--repeat"]).ok()?;
                 let verb = if opts.contains_key("--down") { "Held" } else if opts.contains_key("--up") { "Released" } else { "Pressed" };
                 let times = opts.get("--repeat").map(|r| format!(" \u{d7}{r}")).unwrap_or_default();
-                // One character after another is typing by another name.
-                if rest.iter().filter(|c| c.chars().count() == 1).count() > 2 {
-                    return Some(("agent".into(), format!("{verb} {} keys", rest.len()), self.claim_info()["name"].as_str().map(str::to_owned)));
-                }
-                Some(format!("{verb} {}{times}", rest.join(" ")))
+                Some(format!("{verb} {}{times}", keys(&rest)))
             }
             "click" => {
                 let at = match &self.last_move {
@@ -96,7 +161,7 @@ impl Desktop {
                     _ => String::new(),
                 };
                 let times = match args.get(1).map(String::as_str) { Some("2") => "Double-clicked", Some("3") => "Triple-clicked", _ => "Clicked" };
-                let held = args.get(2).map(|k| format!("{k}+")).unwrap_or_default();
+                let held = args.get(2).map(|k| format!("{}+", keys(std::slice::from_ref(k)))).unwrap_or_default();
                 Some(format!("{times} {held}{}{at}", args.first().map(String::as_str).unwrap_or("left")))
             }
             "scroll" => Some(format!("Scrolled {}", args.join(" "))),
@@ -105,21 +170,15 @@ impl Desktop {
                 let options = args.iter().take_while(|a| ["--throwaway", "--offline"].contains(&a.as_str())).count();
                 let mut rest = &args[options..];
                 rest = rest.strip_prefix(&["--".to_owned()]).unwrap_or(rest);
-                // `env VAR=x … prog`: name the program, not the environment.
-                if rest.first().map(String::as_str) == Some("env") {
-                    let skip = 1 + rest[1..].iter().take_while(|a| a.contains('=') || a.starts_with('-')).count();
-                    rest = &rest[skip.min(rest.len())..];
-                }
-                // The pane's launcher runs what was typed there through a shell.
-                let script: Vec<String> = match rest {
-                    [sh, c, script] if sh == "sh" && c == "-c" => script.split_whitespace().skip_while(|w| *w == "exec" || w.contains('=')).map(str::to_owned).collect(),
-                    _ => Vec::new(),
-                };
-                launched(if script.is_empty() { rest } else { &script }).map(|line| format!("Opened {line}"))
+                // Name the program, not the environment or shell it starts from.
+                launched(&apps::unwrapped(rest).1).map(|line| format!("Opened {line}"))
             }
             "obsidian" => Some("Opened Obsidian".into()),
             "obsidian-reload" => Some("Reloaded the Obsidian plugin".into()),
-            "obsidian-cli" => Some(format!("Ran Obsidian command {}", args.first().map(String::as_str).unwrap_or(""))),
+            "obsidian-cli" => Some(match args.first().filter(|a| a.chars().all(|c| c.is_ascii_alphanumeric() || "-:_".contains(c))) {
+                Some(name) => format!("Ran Obsidian command {name}"),
+                None => "Ran an Obsidian command".into(),
+            }),
             "send" if args.len() == 2 => Some(format!("Sent window {} to desktop {}", args[0], args[1])),
             "focus" | "close" | "geometry" | "kill" | "desktop" if !args.is_empty() => Some(format!(
                 "{}{}",
@@ -189,5 +248,46 @@ mod tests {
         assert_eq!(line(&["firefox", "--new-window", "https://me:pw@x.test/a/b?token=abc#frag"]), "firefox https://x.test/a/b");
         assert_eq!(line(&["gimp", "/tmp/a.png"]), "gimp /tmp/a.png");
         assert_eq!(launched(&[]), None);
+    }
+
+    #[test]
+    fn what_was_typed_key_by_key_is_only_counted() {
+        for (chords, said) in [
+            ("hunter2", "a key"), ("h", "a key"), ("Shift+h Shift+u", "2 keys"), ("h u n t e r 2 Return", "Return and 7 more"), ("KP_1 KP_2 space exclam", "4 keys"),
+            ("Ctrl+hunter2", "a key"), ("Ctrl+s", "Ctrl+s"), ("Alt+F4 Super+1", "Alt+F4 Super+1"), ("Shift+Tab Escape F5 KP_Enter", "Shift+Tab Escape F5 KP_Enter"), ("AltGr+q", "a key"),
+        ] {
+            assert_eq!(keys(&strings(&chords.split(' ').collect::<Vec<_>>())), said, "{chords}");
+        }
+    }
+
+    #[test]
+    fn an_error_is_kept_without_what_was_typed() {
+        let failed = |error: &str| json!({"ok": false, "error": error});
+        assert_eq!(error_of("key", &failed("unknown key \"hunter2\"")), Some("it failed"));
+        assert_eq!(error_of("obsidian-cli", &failed("Error: my note's text")), Some("it failed"));
+        assert_eq!(error_of("key", &failed("agent desktop is claimed by x")), Some("agent desktop is claimed by x"));
+        assert_eq!(error_of("focus", &failed("no window 9")), Some("no window 9"));
+        assert_eq!(error_of("key", &json!({"ok": true})), None);
+    }
+
+    #[test]
+    fn a_log_is_cut_to_its_end() {
+        let dir = std::env::temp_dir().join(format!("ad-logs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let line = |i: usize| format!("{i:0>99}\n");
+        let long: String = (0..180_000).map(line).collect();
+        for name in ["app-1.log", "activity.jsonl", "keep.png"] {
+            fs::write(dir.join(name), &long).unwrap();
+        }
+        fs::write(dir.join("river.log"), "short\n").unwrap();
+        let mut app = OpenOptions::new().append(true).open(dir.join("app-1.log")).unwrap();
+        trim_logs(&dir);
+        app.write_all(b"more\n").unwrap();
+        let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+        let (log, history) = (read("app-1.log"), read("activity.jsonl"));
+        assert!(log.starts_with("[agent-desk cut") && log.ends_with(&format!("{}more\n", line(179_999))) && log.len() < 1_100_000);
+        assert!(history.len() <= KEPT as usize && history.lines().all(|l| l.len() == 99));
+        assert_eq!((read("river.log").as_str(), read("keep.png").len()), ("short\n", long.len()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

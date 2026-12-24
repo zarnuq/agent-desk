@@ -22,10 +22,27 @@ fn data_home() -> PathBuf {
     env_dir("XDG_DATA_HOME", ".local/share")
 }
 
-/// What marks an app as one of a session's, besides the shim in PATH.
-pub(super) fn opener_env() -> [(&'static str, String); 1] {
-    [("XDG_CURRENT_DESKTOP", "agent-desk:river".into())]
+/// What marks an app as one of a session's, besides the shim in PATH. Python and git ask BROWSER first.
+pub(super) fn opener_env() -> [(&'static str, String); 2] {
+    [("XDG_CURRENT_DESKTOP", "agent-desk:river".into()), ("BROWSER", shim_dir().join("xdg-open").display().to_string())]
 }
+
+/// Logs what it is given, one line each: a link without its sign-in, query and fragment, which can
+/// hold secrets, and nothing that would start a line of its own.
+const LOGGER: &str = r##"#!/bin/sh
+for a; do
+  case $a in
+    data:*) a=data: ;;
+    mailto:*) a=${a%%\?*} ;;
+    *://*)
+      a=${a%%[?#]*}
+      rest=${a#*://}
+      host=${rest%%/*}
+      a=${a%%://*}://${host##*@}${rest#"$host"} ;;
+  esac
+  printf '%s\t%s\n' "$(date -Is)" "$(printf %s "$a" | tr '\000-\037\177' ' ')" >> "${AGENT_DESK_RUNTIME:?}/opened.log"
+done
+"##;
 
 /// Every type and link scheme an app here could look up.
 fn known_types() -> BTreeSet<String> {
@@ -63,7 +80,7 @@ fn put(path: &Path, text: &str) -> Result<()> {
 pub(super) fn install() -> Result<PathBuf> {
     let (shim, opened) = (shim_dir().join("xdg-open"), data_home().join("agent-desk/opened"));
     for script in [&shim, &opened] {
-        put(script, "#!/bin/sh\nprintf '%s\\t%s\\n' \"$(date -Is)\" \"$*\" >> \"${AGENT_DESK_RUNTIME:?}/opened.log\"\n")?;
+        put(script, LOGGER)?;
         fs::set_permissions(script, fs::Permissions::from_mode(0o700))?;
     }
     // No quotes unless it needs them, as xdg-open can't read them. No MimeType, or file managers
@@ -81,6 +98,18 @@ pub(super) fn install() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opened_links_are_logged_without_their_secrets() {
+        let dir = std::env::temp_dir().join(format!("ad-opened-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let links = ["https://me:pw@x.test/a@b?token=1#frag", "/tmp/what?.png", "mailto:a@x.test?body=secret", "https://x.test#t", "data:text/html,secret", "/tmp/a\nforged"];
+        assert!(Command::new("sh").args(["-c", LOGGER, "opened"]).args(links).env("AGENT_DESK_RUNTIME", &dir).status().unwrap().success());
+        let log = fs::read_to_string(dir.join("opened.log")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let said: Vec<&str> = log.lines().map(|l| l.split_once('\t').unwrap().1).collect();
+        assert_eq!(said, ["https://x.test/a@b", "/tmp/what?.png", "mailto:a@x.test", "https://x.test", "data:", "/tmp/a forged"]);
+    }
 
     #[test]
     fn every_type_that_has_an_app_is_covered() {

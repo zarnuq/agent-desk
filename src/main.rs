@@ -196,7 +196,8 @@ fn carry_out(name: &str, p: &Parsed, args: &[String]) -> Result<i32> {
             }
             connected(request("scroll", &p.rest))?;
         }
-        "status" | "stop" => return status_or_stop(name, p.flag("--json")),
+        "status" => return status(p.flag("--json")),
+        "stop" => sessions::stop(&runtime()).map(|_| ())?, // works without a supervisor that answers
         _ => return supervisor_command(name, p),
     }
     Ok(0)
@@ -226,20 +227,12 @@ fn forward(p: &Parsed, flags: &[&str], options: &[&str]) -> Vec<String> {
     out
 }
 
-fn status_or_stop(name: &str, json_out: bool) -> Result<i32> {
-    let mut status = match request(name, &[]) {
+fn status(json_out: bool) -> Result<i32> {
+    let mut status = match request("status", &[]) {
         Err(e) if not_running(&e) => json!({"ok": true, "running": false, "paused": false, "manual": false, "windows": []}),
         other => other?,
     };
-    if name == "stop" {
-        let deadline = monotonic() + 15.0;
-        while runtime().join("control.sock").exists() && monotonic() < deadline {
-            sleep(0.05);
-        }
-        if runtime().join("control.sock").exists() {
-            return Err(anyhow!("session is still stopping; inspect its log"));
-        }
-    } else if json_out {
+    if json_out {
         if status["running"].as_bool() == Some(true) {
             status["outdated"] = outdated(&runtime(), &status).into();
         }

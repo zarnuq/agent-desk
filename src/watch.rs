@@ -66,7 +66,8 @@ impl Watcher {
     }
 }
 
-fn waits(e: &std::io::Error) -> bool {
+/// Nothing to read or no room to write just now, rather than an end.
+pub fn waits(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted)
 }
 

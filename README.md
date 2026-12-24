@@ -4,13 +4,15 @@ A second, headless desktop for agents. An agent runs real GUI apps there, with
 its own screen, mouse, keyboard and clipboard, while you keep using yours. Watch
 it in a window, take over when you want, and hand it back.
 
-One Rust binary holds the command line, the supervisor that owns each desktop,
-the browser and native-app drivers, and the viewer (`agent-desk pane`). Each desktop is a river compositor with the
+One Rust binary holds the command line, the supervisor that owns each desktop, the browser and
+native-app drivers, and the viewer (`agent-desk pane`). Each desktop is a river compositor with the
 Reach window manager, on Wayland.
 
 - [Quick start](#quick-start) · [Install](#install) · [Sessions](#sessions) · [Pane](#the-pane)
-- [Commands](#commands) · [Browser](docs/browser.md) · [Obsidian](#obsidian) · [Settings and files](#settings-and-files)
-- [Limits](#limits) · [Troubleshooting](#troubleshooting) · Working on the code: [CLAUDE.md](CLAUDE.md)
+- [Commands](#commands) · [Browser](docs/browser.md) · [Obsidian](#obsidian) · [Settings and
+  files](#settings-and-files)
+- [Limits](#limits) · [Troubleshooting](#troubleshooting) · Working on the code:
+  [CLAUDE.md](CLAUDE.md)
 
 ## Quick start
 
@@ -75,7 +77,7 @@ say when one should be restarted.
 
 Each session is a desktop of its own: screen, input, clipboard, D-Bus, claim,
 history and browser. Commands without a name use `main`. An idle session costs
-about 100 MB and starts in 0.3 s.
+about 100 MB and starts in 0.2 s.
 
 ```sh
 agent-desk -s fix-42 start                 # any command takes -s NAME (or $AGENT_DESK_SESSION)
@@ -160,8 +162,8 @@ for a moment. View, pause, resume and stop stay yours and are never refused.
 | `changes PID` | What a `--throwaway` app added, changed or deleted in its copy of the home, and where the copies are |
 | `ps [--json]` | The apps started here, running and exited, with their exit codes |
 | `logs [PID] [--tail N] [--follow]` | The last N (40) lines of an app's stdout/stderr, the newest app's without PID; `--follow` keeps printing until it exits |
-| `kill PID` | End an app `run`/`obsidian` launched (its process group); `close` only asks |
-| `opened` | Links and files apps tried to open in another app: logged, never opened |
+| `kill PID` | End an app `run`/`obsidian` launched (its process group), by force after 3 s; `close` only asks |
+| `opened` | Links and files apps tried to open in another app: logged, never opened. A link is logged without its query, fragment and sign-in |
 | `windows [--json]` / `focus ID` | List windows / focus one, going to its desktop |
 | `desktop N` / `send ID N` | Select desktop 1–9 / move a window to one |
 | `geometry ID X Y W H` | Float and place a window using output-local geometry |
@@ -173,12 +175,22 @@ double-clicked file, goes to a log (`opened`) and not to your browser or Obsidia
 start on their real profiles. To see a file, `run` a viewer on it. An app you pick yourself, as in
 a file manager's Open With, does start.
 
-**Throwaway home.** `run --throwaway` lets an app read your real home while its writes land
-in the session's runtime directory. `changes PID` lists them and `stop` deletes them. Only
-the home is covered: `/tmp` and other mounts are the real ones, so it protects against mess,
-not malice. Don't change the same files in the real home meanwhile. `--offline` takes the
-network away, localhost included. Apps from a grabbit environment (Chromium, Nemo) set up
-their own sandbox and are refused in both.
+**Your own profiles.** `run` refuses Firefox, Zen, LibreWolf, Waterfox, Floorp, Thunderbird,
+Chromium, Chrome, Brave, Vivaldi and Obsidian unless the command names a profile (`--profile DIR` or
+`-P NAME`; `--user-data-dir=DIR` for Chromium and Obsidian): they would open yours, sign-ins
+included, or hand over to the one you have open. Use `browser start`, `obsidian`, or a profile of
+its own. It sees through `env VAR=x`, `sh -c` and full paths, not through other wrappers, and it
+can't know every app: Signal, Discord, VS Code and other Electron apps do open your own profile, so
+give those `--user-data-dir=DIR` too. A `--throwaway` app may read your profile, but doesn't change
+it. What you start yourself in the pane is not refused.
+
+**Throwaway home.** `run --throwaway` lets an app read your real home while its writes land in the
+session's runtime directory. `changes PID` lists them and `stop` deletes them. Only the home is
+covered: `/tmp` and other mounts are the real ones, so it protects against mess, not malice. Don't
+change the same files in the real home meanwhile. The copies are in memory, so not for an app that
+writes gigabytes. `--offline` takes the network away, localhost included, and gives the app a D-Bus
+of its own; programs outside that it reaches through a socket file still have the network. Apps from
+a grabbit environment (Chromium, Nemo) set up their own sandbox and are refused in both.
 
 ### Looking and waiting
 
@@ -284,6 +296,13 @@ the app. `start --real-config` uses a copy of `~/.config/reach/*.zon` instead, t
 itself or a bind of yours. With it, binds that start an app (Zen, Signal) start it on its
 real profile.
 
+**Environment.** Apps get the environment `start` was run in, without what leads back to your own
+desktop: `BROWSER` (it names the logger instead), `SSH_AUTH_SOCK`, `TMUX`, kitty's remote control
+and agent-desk's own variables. For git over ssh in a desktop terminal, `run env SSH_AUTH_SOCK=…
+kitty`.
+
+**Logs** are in memory too: one that grows past 16 MB is cut to its last MB, the history past 2 MB.
+
 **For a bar or script.** `status.json` in a session's runtime directory is its whole state,
 replaced on every change; `watch --json` prints the same as a stream. `pane.json` in the base
 directory names the tab last open in the pane (`{"session": "s2"}`), also after it closes.
@@ -306,8 +325,9 @@ directory names the tab last open in the pane (`{"session": "s2"}`), also after 
 | `build the private WayVNC compatibility binary first` | `python3 scripts/build-wayvnc.py` |
 | `agent input is paused` | You have control, or paused it: `agent-desk resume` |
 | `agent desktop is claimed by …` | Wait, or use another session: `agent-desk -s NAME start` |
-| `river crashed: reached unreachable code` | river 0.5.2 ends when a window closes before it was first drawn, on any desktop. Copy [the patch](patches/river/focus-of-unmapped-window.patch) to `/etc/portage/patches/gui-wm/river/` and rebuild river |
-| `agent desktop is unhealthy` | `agent-desk stop`, then `start`; the reason is in `river.log` or `supervisor.log` |
+| `river, the compositor, exited …: reached unreachable code` | river 0.5.2 ends when a window closes before it was first drawn, on any desktop. Copy [the patch](patches/river/focus-of-unmapped-window.patch) to `/etc/portage/patches/gui-wm/river/` and rebuild river |
+| `agent desktop is unhealthy: …` | It says which part ended and why. `agent-desk stop`, then `start`. A WayVNC that ends is replaced up to three times |
+| `its supervisor was killed` | `agent-desk stop` or `start` ends what it left running |
 | `start` fails | `supervisor.log` and `error.json` in the runtime directory |
 | An app doesn't open | `agent-desk logs` |
 | `controls` lists nothing in a Qt app | Gentoo builds Qt without it: USE `accessibility` for `dev-qt/qtbase` |

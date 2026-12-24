@@ -446,6 +446,26 @@ def check_run(name, kitty, tmp):
     check('only a real Chromium gets another argument', 'args: file.txt' in desk(*s, 'logs', app))
     check('changes needs a throwaway app', 'throwaway' in desk(*s, 'changes', '1', ok=False))
 
+    # Never the real ones: every way to start them here finds these first.
+    fakes = tmp / 'fakes'
+    fakes.mkdir()
+    for n in ('firefox', 'chromium', 'obsidian', 'thunderbird'):
+        (fakes / n).write_text('#!/bin/sh\necho "started: $*"\n')
+        (fakes / n).chmod(0o755)
+    found = ('env', f'PATH={fakes}:/usr/bin')
+    for args, right in (([fakes / 'firefox'], 'browser start URL'), ([*found, 'firefox', 'https://x.test'], 'browser start URL'),
+                        ([*found, 'sh', '-c', 'exec firefox x'], 'browser start URL'), ([fakes / 'chromium', '--incognito'], 'browser start --binary chromium URL'),
+                        ([fakes / 'obsidian'], 'agent-desk obsidian'), ([fakes / 'thunderbird'], '--profile DIR'), (['--offline', '--', fakes / 'firefox'], 'browser start URL')):
+        c, said = code(*s, 'run', *args)
+        check(f'{" ".join(map(str, args)).replace(str(fakes), "")}: the user\'s own profile is refused, with the way to do it', c == 1 and "the user's own profile" in said and right in said)
+    for args in ([fakes / 'firefox', '--profile', tmp / 'p'], [fakes / 'chromium', f'--user-data-dir={tmp}/p'], ['--throwaway', '--', fakes / 'firefox'], [*found, 'echo', 'firefox']):
+        app = desk(*s, 'run', *args).strip()
+        desk(*s, 'wait', 'exit', app)
+        check('a profile of its own, or a throwaway, is not', 'started:' in desk(*s, 'logs', app) or args[-1] == 'firefox')
+    app = desk(*s, 'run', fakes / 'firefox', AGENT_DESK_AS_USER='1').strip()
+    desk(*s, 'wait', 'exit', app)
+    check('nor is what the user starts from the pane', 'started:' in desk(*s, 'logs', app))
+
 
 def check_chromium(name, tmp):
     if not shutil.which('chromium'):
@@ -622,7 +642,7 @@ def part_two(tmp, reach):
     desk('-s', B, 'run', '--wait-window', 'rawkeys', '--', *KITTY, '--title', 'rawkeys', 'sh', '-c', f'stty raw -echo; exec cat > {tmp}/raw')
     time.sleep(.3)
     desk('-s', B, 'key', 'Alt+Left', 'Alt+Up')
-    until('Alt+arrows reach the app', lambda: (tmp / 'raw').read_bytes() == b'\x1b[1;3D\x1b[1;3A')
+    until('Alt+arrows reach the app', lambda: (tmp / 'raw').exists() and (tmp / 'raw').read_bytes() == b'\x1b[1;3D\x1b[1;3A')
     desk('-s', B, 'key', 'Super+Shift+p')
     desk('-s', B, 'key', 'Super+Shift+q')
     until('Super+Shift+q closes the window, Super+Shift+p does not quit', lambda: len(status(B)['windows']) == 1 and status(B)['running'])
@@ -661,6 +681,267 @@ def part_watch(tmp, reach):
     check('main cannot be removed', "can't be removed" in desk('remove', ok=False))
 
 
+def running(name):
+    """Every process with the session's private runtime directory: {pid: command line}."""
+    mark, found = f'XDG_RUNTIME_DIR={BASE}/sessions/{name}/session'.encode(), {}
+    for p in Path('/proc').glob('[0-9]*'):
+        try:
+            if mark in (p / 'environ').read_bytes().split(b'\0'):
+                found[int(p.name)] = (p / 'cmdline').read_bytes().replace(b'\0', b' ').decode()
+        except OSError:
+            pass
+    return found
+
+
+def supervisor(name):
+    return json.loads((BASE / 'sessions' / name / 'supervisor.json').read_text())['pid']
+
+
+def part_lifecycle(tmp, reach):
+    s = ('-s', A)
+    up = lambda: desk(*s, 'start', *(['--reach', reach] if reach else []))
+    up()
+    # Out of the group in every way there is, and deaf to the request to end.
+    deaf = 'import os, signal, time\nif os.fork(): os._exit(0)\nos.setsid()\nif os.fork(): os._exit(0)\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(700)'
+    for args in (['sh', '-c', 'sleep 700 & exit 0'], ['setsid', '-f', 'sleep', '700'], ['/usr/bin/python3', '-c', deaf]):
+        desk(*s, 'wait', 'exit', desk(*s, 'run', '--', *args).strip())
+    for _ in range(4):
+        desk(*s, 'run', '--', 'sh', '-c', "trap '' TERM; while :; do sleep 1; done")
+    until('apps left their groups', lambda: sum('700' in c for c in running(A).values()) == 3)
+    at = time.monotonic()
+    desk(*s, 'stop')
+    check(f'stop ends every one of them, the deaf ones at once ({time.monotonic() - at:.1f} s)', not running(A) and time.monotonic() - at < 9)
+
+    for command in ('stop', 'start'):
+        up()
+        desk(*s, 'run', '--wait-window', 'kitty', '--', *KITTY, 'cat')
+        before = running(A)
+        os.kill(supervisor(A), signal.SIGKILL)
+        until('a killed supervisor is noticed', lambda: 'supervisor was killed' in desk(*s, 'status'))
+        check('and named to who acts', 'supervisor was killed' in desk(*s, 'key', 'a', ok=False))
+        at = time.monotonic()
+        desk(*s, command)
+        check(f'{command} ends what it left ({time.monotonic() - at:.1f} s)', len(before) > 5 and not before.keys() & running(A).keys() and time.monotonic() - at < 6)
+    desk(*s, 'stop')
+
+    many = [subprocess.Popen([DESK, *s, 'start'], env=ENV, stdout=subprocess.DEVNULL) for _ in range(10)]
+    check('ten starts at once make one desktop', [p.wait(30) for p in many] == [0] * 10 and sum('_init' in c and c.startswith('river') for c in running(A).values()) == 1)
+    stopping = subprocess.Popen([DESK, *s, 'stop'], env=ENV)
+    time.sleep(.02)
+    check('a start while it stops waits for that', up() and stopping.wait(20) == 0 and status(A)['running'])
+    desk(*s, 'stop')
+    starting = subprocess.Popen([DESK, *s, 'start'], env=ENV, stderr=subprocess.PIPE, text=True)
+    until('a desktop is starting', lambda: (BASE / 'sessions' / A / 'supervisor.json').exists())
+    desk(*s, 'stop')
+    check('a stop while it starts holds', 'stopped' in starting.communicate(timeout=20)[1] and desk(*s, 'status') .startswith('stopped') and not running(A))
+
+    up()
+    window = desk(*s, 'run', '--wait-window', 'kitty', '--', *KITTY, 'cat').split()
+    for server in ('input', 'view'):
+        pid = next(p for p, c in running(A).items() if f'{server}.vnc' in c and 'wayvnc' in c)
+        os.kill(pid, signal.SIGKILL)
+        until(f'another {server} server takes over', lambda: any(p != pid and f'{server}.vnc' in c for p, c in running(A).items()) and status(A)['running'])
+    desk(*s, 'type', '--', 'still here')
+    until('with the windows and input as before', lambda: 'still here' in desk(*s, 'text', window[0]))
+    os.kill(status(A)['reach_pid'], signal.SIGKILL)
+    until('a dead window manager is no healthy desktop', lambda: 'unhealthy: Reach' in desk(*s, 'status'))
+    check('which every refusal explains', 'Reach' in desk(*s, 'key', 'a', ok=False) and 'Reach' in desk(*s, 'start', ok=False) and 'Reach' in status(A)['problem'])
+    desk(*s, 'stop')
+
+    up()
+    os.kill(supervisor(A), signal.SIGSTOP)
+    check('stop ends a desktop whose supervisor hangs', 'was killed' in desk(*s, 'stop', ok=None) and not running(A) and desk(*s, 'status') == 'stopped\n')
+
+    # `remove` deletes no more than its own: a mount in there can show the user's files.
+    desk(*s, 'remove')
+    check('nothing of it stays', not (BASE / 'sessions' / A).exists())
+    long = BASE / ('x' * 60)
+    p = subprocess.run([DESK, 'start'], env=ENV | {'AGENT_DESK_RUNTIME': str(long)}, capture_output=True, text=True)
+    check('a runtime path too long for sockets is refused with the limit', p.returncode == 1 and 'bytes at most' in p.stderr and not long.exists())
+
+
+def part_requests(tmp, reach):
+    s = ('-s', A)
+    desk(*s, 'start', *(['--reach', reach] if reach else []))
+
+    def call():
+        c = socket.socket(socket.AF_UNIX)
+        c.settimeout(15)
+        c.connect(str(BASE / 'sessions' / A / 'control.sock'))
+        return c
+
+    def took():
+        at = time.monotonic()
+        raw(A, 'status')
+        return time.monotonic() - at
+
+    took()
+    silent = [call() for _ in range(20)]
+    silent[0].sendall(b'{"command":"sta')
+    late = took()
+    check(f'callers that say nothing hold up nobody ({late:.3f} s)', late < .5)
+    slow = silent[1]
+    for part in (b'{"command":', b'"status"', b'}'):
+        slow.sendall(part)
+        time.sleep(.2)
+        check('nor does one that talks slowly', took() < .5)
+    slow.sendall(b'\n')
+    check('which is answered all the same', '"ok":true' in slow.makefile().readline())
+    for c in silent:
+        c.close()
+    for sent, said in ((b'\0\xff garbage', 'line of JSON'), (b'', 'line of JSON'), (b'[1]', '"command"'), (b'{"command":5}', '"command"'), (b'[' * 5000, 'line of JSON'),
+                       (b'{"command":"focus","args":"3"}', 'must be a list'), (b'{"command":"nope"}', 'unknown command nope'), (b'x' * 1100000, 'exceeds 1024 KB')):
+        c = call()
+        try:
+            c.sendall(sent + b'\n')
+        except OSError:
+            pass  # refused before it was all sent
+        try:
+            answer = json.loads(c.makefile().readline())
+            check(f'{sent[:20]} is refused with the reason', not answer['ok'] and said in answer['error'])
+        except OSError:
+            check('a caller cut short is one that sent too much', len(sent) > 1000000)
+    check('and the desktop runs on', status(A)['running'])
+
+    # A bystander's mistakes let go of nothing the holder holds.
+    token = desk(*s, 'claim', 'holder').strip().split('=')[1]
+    mine = {'AGENT_DESK_CLAIM': token}
+    desk(*s, 'key', '--down', 'Shift_L', **mine)
+    desk(*s, 'key', 'a', ok=False)
+    raw(A, 'nope')
+    desk(*s, 'focus', 999, ok=False)
+    check('a refused agent does not release the keys of the one at work', 'release held input' in desk(*s, 'type', '--', 'x', ok=False, **mine))
+    last = json.loads(desk(*s, 'history', 3, '--json').splitlines()[0])
+    check('nor is it in the history as the one at work', 'claimed by holder' in last['error'] and 'by' not in last)
+    desk(*s, 'unclaim', **mine)
+    for _ in range(5):
+        both = [subprocess.Popen([DESK, *s, '--as', 'twin', 'move', '5', '5'], env=ENV, stderr=subprocess.PIPE, text=True) for _ in range(4)]
+        check('several first uses of one name at once all pass', [p.wait(10) for p in both] == [0] * 4)
+        desk(*s, '--as', 'twin', 'unclaim')
+        (BASE / 'sessions' / A / 'claim-twin').unlink()
+
+    deaf = desk(*s, 'run', '--', 'sh', '-c', "trap '' TERM; while :; do sleep 1; done").strip()
+    time.sleep(.3)
+    kill = subprocess.Popen([DESK, *s, 'kill', deaf], env=ENV)
+    time.sleep(.2)
+    check('an app that ignores kill holds up nobody', took() < .5 and kill.poll() is None)
+    check('and is gone when kill returns', kill.wait(10) == 0 and desk(*s, 'wait', 'exit', deaf).strip() == '-9')
+    lost = desk(*s, 'run', '--', 'sh', '-c', 'sleep 701 & exit 0').strip()
+    desk(*s, 'wait', 'exit', lost)
+    desk(*s, 'kill', lost)
+    until('kill reaches the children of an app that has exited', lambda: not any('701' in c for c in running(A).values()))
+    check('and then finds nothing more', 'not a running app' in desk(*s, 'kill', lost, ok=False))
+
+    root = BASE / 'sessions' / A
+    loud = desk(*s, 'run', '--', 'sh', '-c', 'yes "a line of output" | head -n 2400000; echo the end; sleep 60').strip()
+    until('an app that prints without end has its log cut', lambda: 'the end' in desk(*s, 'logs', loud) and (root / f'app-{loud}.log').stat().st_size < 17 << 20)
+    check('to whole lines, and says so', (root / f'app-{loud}.log').read_text().splitlines()[0].startswith('[agent-desk cut the start') and set(desk(*s, 'logs', loud).splitlines()) == {'a line of output', 'the end'})
+
+    # What a full disk does: status.json can't be written.
+    (root / 'status.json').unlink()
+    (root / 'status.json').mkdir()
+    (root / 'status.json/x').write_text('')
+    raw(A, 'key', 'Shift_L')
+    time.sleep(1.3)
+    check('a state that cannot be written does not end the desktop', raw(A, 'status')['running'] and 'status.json' in (root / 'supervisor.log').read_text())
+    shutil.rmtree(root / 'status.json')
+    until('and is written again when it can', lambda: (root / 'status.json').exists() and status(A)['running'])
+
+
+HOST = {'BROWSER': 'host-browser', 'SSH_AUTH_SOCK': '/host/ssh', 'KITTY_LISTEN_ON': 'unix:/host/kitty', 'TMUX': '/host/tmux', 'AGENT_DESK_AS': 'host-agent',
+        'AGENT_DESK_CLAIM': 'aabb', 'AGENT_DESK_AS_USER': '1'}
+
+
+def part_environment(tmp, reach):
+    s = ('-s', A)
+    subprocess.run([DESK, *s, 'start', *(['--reach', reach] if reach else [])], env=ENV | HOST, check=True, umask=0o022)
+    root = BASE / 'sessions' / A
+    services = root / 'session/dbus-1/services'
+    services.mkdir(parents=True, exist_ok=True)
+    (services / 'test.agentdesk.service').write_text(f"[D-BUS Service]\nName=test.agentdesk\nExec=/bin/sh -c 'env > {tmp}/activated.new; mv {tmp}/activated.new {tmp}/activated'\n")
+    ask = lambda name, method: desk(*s, 'wait', 'exit', desk(*s, 'run', '--', 'gdbus', 'call', '--session', '--timeout', '2', '--dest', name, '--object-path', '/', '--method', method).strip())
+    ask('org.freedesktop.DBus', 'org.freedesktop.DBus.ReloadConfig')
+    ask('test.agentdesk', 'test.agentdesk.Go')
+    until('the private bus starts a service', (tmp / 'activated').exists)
+    app = desk(*s, 'run', '--', 'sh', '-c', f'env > {tmp}/app.new; echo x > {tmp}/saved; mv {tmp}/app.new {tmp}/app').strip()
+    desk(*s, 'wait', 'exit', app)
+    for who in ('app', 'activated'):
+        env = dict(x.split('=', 1) for x in (tmp / who).read_text().splitlines() if '=' in x)
+        shims = env['PATH'].split(':')[0]
+        check(f'{who}: nothing of the host comes along', not {k: env[k] for k in HOST if env.get(k) == HOST[k]} and not env.keys() & (HOST.keys() - {'BROWSER'}))
+        check(f'{who}: links go to the logger, by path, by BROWSER and by type', env['BROWSER'] == f'{shims}/xdg-open' and 'agent-desk/bin' in shims
+              and env['XDG_CURRENT_DESKTOP'].startswith('agent-desk:') and env['XDG_CONFIG_HOME'] == ENV.get('XDG_CONFIG_HOME', str(Path.home() / '.config')))
+    check("files an app saves have the caller's permissions", (tmp / 'saved').stat().st_mode & 0o777 == 0o644)
+    app = desk(*s, 'run', '--', '/usr/bin/python3', '-m', 'webbrowser', 'https://me:pw@webbrowser.invalid/page?token=hunter2').strip()
+    desk(*s, 'wait', 'exit', app)
+    until("Python's webbrowser is logged, without what is secret", lambda: 'https://webbrowser.invalid/page\n' in desk(*s, 'opened') and 'hunter2' not in desk(*s, 'opened'))
+    offline = desk(*s, 'run', '--offline', '--', 'sh', '-c', 'echo "bus $DBUS_SESSION_BUS_ADDRESS"').strip()
+    desk(*s, 'wait', 'exit', offline)
+    bus = json.loads((root / 'environment.json').read_text())['DBUS_SESSION_BUS_ADDRESS']
+    check("an offline app can't ask the session's bus to go online", 'bus unix:' in desk(*s, 'logs', offline) and bus.split(',')[0] not in desk(*s, 'logs', offline))
+    # Started, never written to: a mistake here must not reach the user's own settings.
+    dconf = ("gdbus call --session --dest org.freedesktop.DBus --object-path / --method org.freedesktop.DBus.StartServiceByName ca.desrt.dconf 0; "
+             "for p in $(pidof dconf-service); do tr '\\0' '\\n' < /proc/$p/environ | grep -E '^XDG_(CONFIG_HOME|RUNTIME_DIR)=' | sort | tr '\\n' ' '; echo; done")
+    home = ENV.get('XDG_CONFIG_HOME', str(Path.home() / '.config'))
+    for how, where in ([], f'{root}/config'), (['--throwaway'], home):
+        pid = desk(*s, 'run', *how, '--', 'sh', '-c', dconf).strip()
+        desk(*s, 'wait', 'exit', pid)
+        check(f'settings saved by an app go to the {"throwaway home" if how else "session"}', f'XDG_CONFIG_HOME={where} XDG_RUNTIME_DIR={root}/session' in desk(*s, 'logs', pid))
+
+    for keys in (['hunter2'], ['h'], ['u'], ['Shift+h', 'Shift+u'], ['KP_1', 'KP_2'], ['Ctrl+s', 'Return']):
+        desk(*s, 'key', *keys, ok=None)
+    said = desk(*s, 'history', 6)
+    check('history names no key that writes', 'hunter2' not in said and 'Shift+' not in said and 'KP_' not in said and said.count('Pressed a key') == 3 and 'Pressed Ctrl+s Return' in said)
+
+
+def part_bridge(tmp, reach):
+    """The clipboard under manual control. The host here is a session of its own, never the user's desktop."""
+    a = ('-s', A)
+    desk(*a, 'start', *(['--reach', reach] if reach else []))
+    host = {k: v for k, v in json.loads((BASE / 'sessions' / A / 'environment.json').read_text()).items() if not k.startswith('AGENT_DESK')}
+    inner = host | {'AGENT_DESK_RUNTIME': f'{BASE}n'}
+    paste = lambda **env: desk('clip', 'get', ok=None, **env) if env else desk(*a, 'clip', 'get', ok=None)
+    watchers = lambda: [p for p in Path('/proc').glob('[0-9]*') if b'DST_RT=' in readable(p / 'environ') and str(BASE).encode() in readable(p / 'environ') and b'--watch' in readable(p / 'cmdline')]
+    try:
+        desk('start', **inner)
+        desk('clip', 'set', '--', 'from inside', **inner)
+        desk(*a, 'clip', 'set', '--', 'from the host')
+        check('without control the clipboards are separate', paste(**inner) == 'from inside')
+        desk('view', '--control', **inner)
+        until("taking over brings the host's text in", lambda: paste(**inner) == 'from the host')
+        time.sleep(1.2)  # the way out opens a second later
+        desk('clip', 'set', '--', 'λ copied\n\n', AGENT_DESK_AS_USER='1', **inner)
+        until('what is copied inside reaches the host, byte for byte', lambda: paste() == 'λ copied\n\n')
+        desk('clip', 'set', '--type', 'image/png', '--file', shot(tmp, a), AGENT_DESK_AS_USER='1', **inner)
+        time.sleep(.5)
+        check('an image inside leaves the host its text', paste() == 'λ copied\n\n')
+        desk('resume', **inner)
+        time.sleep(.5)
+        check('the host keeps it when control is handed back', paste() == 'λ copied\n\n')
+        desk(*a, 'clip', 'set', '--', 'a password')
+        time.sleep(.5)
+        check('and what it copies then stays there', paste(**inner) != 'a password' and not watchers())
+        desk('view', '--control', **inner)
+        until('taking over again syncs again', lambda: paste(**inner) == 'a password' and len(watchers()) == 2)
+        os.kill(json.loads(Path(f'{BASE}n/supervisor.json').read_text())['pid'], 9)
+        until('the bridge ends with a killed supervisor', lambda: not watchers())
+    finally:
+        desk('stop', ok=None, **inner)
+        shutil.rmtree(f'{BASE}n', ignore_errors=True)
+
+
+def readable(path):
+    try:
+        return path.read_bytes()
+    except OSError:
+        return b''
+
+
+def shot(tmp, session):
+    desk(*session, 'shot', tmp / 'screen.png')
+    return tmp / 'screen.png'
+
+
 def part_two_browsers(tmp, reach):
     both = f'{A},{B}'
     start(both, reach, tmp)
@@ -692,6 +973,10 @@ def part_binary(binary):
 PARTS = {
     'two': part_two,
     'watch': part_watch,
+    'lifecycle': part_lifecycle,
+    'requests': part_requests,
+    'environment': part_environment,
+    'bridge': part_bridge,
     'look': on_one(check_look, KITTY),
     'do': on_one(check_do, KITTY),
     'native': on_one(check_native, KITTY),

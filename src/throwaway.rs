@@ -3,8 +3,9 @@
 //! says what it would have changed. Only the home is covered, not the rest of the disk.
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
@@ -13,6 +14,8 @@ use crate::util::*;
 
 const DIR: &str = "throwaway";
 const LIMIT: usize = 200;
+/// Services the session's bus starts in place of the system's.
+pub const DCONF: &str = "session/dbus-1/services";
 
 /// The command that runs ARGV with a throwaway home and/or no network. The overlay's
 /// folder is called NAME until `named` links it to the PID.
@@ -37,12 +40,12 @@ pub fn wrap(root: &Path, name: &str, throwaway: bool, offline: bool, argv: Vec<S
         let home = home().display().to_string();
         out.extend(["--overlay-src".into(), home.clone(), "--overlay".into()]);
         out.extend([dir.join("up").display().to_string(), dir.join("work").display().to_string(), home]);
+        if root.join(DCONF).exists() {
+            out.extend(["--tmpfs".into(), root.join(DCONF).display().to_string()]); // its settings go to its own home
+        }
     }
-    out.push("--".into());
-    if throwaway {
-        // Its own bus: services the session's bus starts (dconf) write to the real home.
-        out.extend(["dbus-run-session".into(), "--".into()]);
-    }
+    // Its own bus: what the session's starts for it (dconf, a portal) has the real home and the network.
+    out.extend(["--", "dbus-run-session", "--"].map(str::to_owned));
     out.extend(argv);
     Ok(out)
 }
@@ -51,21 +54,13 @@ pub fn named(root: &Path, name: &str, pid: i32) -> Result<()> {
     Ok(symlink(name, root.join(DIR).join(format!("pid-{pid}")))?)
 }
 
-/// Remove every overlay. The kernel leaves a folder in each that not even its owner may
-/// open, and apps make read-only ones, so open them all first.
+/// Remove every overlay.
 pub fn clear(root: &Path) {
     let dir = root.join(DIR);
-    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        return;
-    }
-    let mut todo = vec![dir.clone()];
-    while let Some(d) = todo.pop() {
-        let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
-        // file_type() is the entry's own: a link to a folder is not one.
-        todo.extend(fs::read_dir(&d).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
-    }
-    if let Err(e) = fs::remove_dir_all(&dir) {
-        eprintln!("throwaway homes left in {}: {e}", dir.display());
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if let Err(e) = remove_tree(&dir) {
+            say(format!("throwaway homes left behind: {e}"));
+        }
     }
 }
 
@@ -84,9 +79,23 @@ fn same(a: &Path, b: &Path) -> bool {
     match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
         (Ok(x), Ok(y)) if x.is_symlink() && y.is_symlink() => fs::read_link(a).ok() == fs::read_link(b).ok(),
         (Ok(x), Ok(y)) => {
-            x.is_file() && y.is_file() && x.len() == y.len() && x.mode() == y.mode() && fs::read(a).ok() == fs::read(b).ok()
+            x.is_file() && y.is_file() && x.len() == y.len() && x.mode() == y.mode() && same_bytes(a, b).unwrap_or(false)
         }
         _ => false,
+    }
+}
+
+/// By pieces: a disk image that was only touched is copied whole.
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    loop {
+        (x.clear(), y.clear());
+        (&mut a).take(1 << 20).read_to_end(&mut x)?;
+        (&mut b).take(1 << 20).read_to_end(&mut y)?;
+        if x != y || x.is_empty() {
+            return Ok(x == y);
+        }
     }
 }
 
@@ -139,7 +148,7 @@ pub fn changes(root: &Path, pid: &str) -> Result<String> {
     let (cache, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, p)| p.starts_with(".cache"));
     let mut out = format!("its copies are in {}\n", upper.display());
     for (what, path) in rest.iter().take(LIMIT) {
-        out.push_str(&format!("{what} ~/{}\n", path.display()));
+        out.push_str(&format!("{what} ~/{}\n", shown(&path.display().to_string())));
     }
     if rest.is_empty() {
         out.push_str("nothing changed\n");
@@ -155,6 +164,8 @@ pub fn changes(root: &Path, pid: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
@@ -174,6 +185,7 @@ mod tests {
         let got: Vec<String> = differences(&up, &home).iter().map(|(w, p)| format!("{w} {}", p.display())).collect();
         fs::set_permissions(up.join("shut"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+        assert!(!wrap(&dir, "x", false, true, vec!["true".into()]).is_ok_and(|w| !w.contains(&"dbus-run-session".to_owned())), "offline has a bus of its own");
         assert_eq!(got, ["changed the permissions of a/", "changed a/other", "added new/", "added new/f", "added shut/", "unreadable shut"]);
     }
 }

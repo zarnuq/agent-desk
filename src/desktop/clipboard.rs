@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// From the host, and to it.
+pub(super) const BRIDGE: [&str; 2] = ["clip-in", "clip-out"];
+
 impl Desktop {
     /// Sync text between the host clipboard and the private one while the user has control.
     /// Direct Wayland-to-Wayland: the VNC clipboard depends on the host's Xwayland bridge,
@@ -26,13 +29,13 @@ impl Desktop {
             printf %s \"${new%x}\" | WAYLAND_DISPLAY=\"$DST_WD\" XDG_RUNTIME_DIR=\"$DST_RT\" $OWN wl-copy --type text/plain";
         let host = host_env();
         let private = self.env.clone();
-        for (name, src, dst, delay) in [("clip-in", &host, &private, "0"), ("clip-out", &private, &host, "1")] {
+        for (name, src, dst, delay) in [(BRIDGE[0], &host, &private, "0"), (BRIDGE[1], &private, &host, "1")] {
             let mut env = src.clone();
             env.insert("DST_WD".into(), dst.get("WAYLAND_DISPLAY").cloned().unwrap_or_default());
             env.insert("DST_RT".into(), dst.get("XDG_RUNTIME_DIR").cloned().unwrap_or_default());
             // What was copied here for the host outlives the bridge, whose process group ends when the
             // person hands back. What came from the host, a password perhaps, doesn't.
-            env.insert("OWN".into(), if name == "clip-out" { "setsid" } else { "" }.into());
+            env.insert("OWN".into(), if name == BRIDGE[1] { "setsid" } else { "" }.into());
             // The outbound watcher starts a second later, so its first event sees the synced value.
             let script = format!("sleep {delay}; exec wl-paste --type text --watch sh -c '{sync}'");
             let i = self.spawn(&strings(&["sh", "-c", &script]), &env, name)?;
@@ -62,10 +65,23 @@ impl Desktop {
         match (words.as_slice(), file, out) {
             (["set"], Some(file), None) => {
                 let file = PathBuf::from(file);
-                let data = fs::read(&file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
-                self.clip_set(&data, &mime.unwrap_or_else(|| mime_of(&file)))
+                // Not blocking: opening a pipe waits for its writer.
+                let data = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+                if !data.metadata()?.is_file() {
+                    bail!("{} is not a regular file", file.display());
+                }
+                self.clip_set(data, &mime.unwrap_or_else(|| mime_of(&file)))
             }
-            (["set", text], None, None) => self.clip_set(text.as_bytes(), &mime.unwrap_or_else(|| TEXT.into())),
+            (["set", text], None, None) => {
+                // Through a file, not an argument: /proc shows those to every user, and 128 KB is
+                // the most one can hold.
+                let path = self.root.join("clip.data");
+                let _ = fs::remove_file(&path);
+                OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path)?.write_all(text.as_bytes())?;
+                let data = File::open(&path)?;
+                fs::remove_file(&path)?;
+                self.clip_set(data, &mime.unwrap_or_else(|| TEXT.into()))
+            }
             (["get"], None, out) => {
                 let mime = mime.unwrap_or_else(|| TEXT.into());
                 let data = self.wl_paste(&["--no-newline", "--type", &mime])?;
@@ -94,6 +110,9 @@ impl Desktop {
 
     fn wl_paste(&self, args: &[&str]) -> Result<Vec<u8>> {
         let out = run_timeout(Command::new("wl-paste").args(args).env_clear().envs(&self.env), Duration::from_secs(5))?;
+        if out.stdout.len() >= MOST_OUTPUT {
+            bail!("the clipboard holds more than {} MB", MOST_OUTPUT >> 20);
+        }
         if !out.status.success() {
             let e = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             bail!("{}", if e.is_empty() || e == "Nothing is copied" { "clipboard is empty".to_owned() } else { e });
@@ -101,15 +120,8 @@ impl Desktop {
         Ok(out.stdout)
     }
 
-    fn clip_set(&mut self, data: &[u8], mime: &str) -> Result<Value> {
+    fn clip_set(&mut self, input: File, mime: &str) -> Result<Value> {
         self.procs.terminate(self.clip_proc);
-        // Through a file, not an argument: /proc shows those to every user, and 128 KB is
-        // the most one can hold.
-        let path = self.root.join("clip.data");
-        let _ = fs::remove_file(&path);
-        OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path)?.write_all(data)?;
-        let input = File::open(&path)?;
-        fs::remove_file(&path)?;
         let env = self.env.clone();
         self.clip_proc = Some(self.spawn_reading(&strings(&["wl-copy", "--foreground", "--type", mime]), &env, "clip", input)?);
         let base = mime.split(';').next().unwrap_or_default();

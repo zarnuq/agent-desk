@@ -2,25 +2,33 @@
 //! servers, and what river runs first (`init`).
 
 use super::*;
-pub(super) const HOST_ENDPOINTS: [&str; 16] = [
+/// What leads an app back to the user's own desktop, browser, keys or terminal, and what whoever ran
+/// `start` had set for agent-desk itself.
+const HOST_ENDPOINTS: [&str; 27] = [
     "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "SWAYSOCK",
     "REACH_AGENT_SOCKET", "YDOTOOL_SOCKET", "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE", "SESSION_MANAGER",
     "XAUTHORITY", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN", "QT_IM_MODULE", "GTK_IM_MODULE",
+    "BROWSER", "SSH_AUTH_SOCK", "KITTY_LISTEN_ON", "KITTY_PID", "KITTY_WINDOW_ID", "KITTY_PUBLIC_KEY", "TMUX",
+    "AGENT_DESK_AS", "AGENT_DESK_CLAIM", "AGENT_DESK_AS_USER",
+    "AGENT_DESK_SESSION", // would outrank the AGENT_DESK_RUNTIME apps get
 ];
 
 pub fn host_env() -> Env {
     std::env::vars().collect()
 }
 
+/// For everything in the session, the compositor and what the private bus starts included: a portal
+/// asked to open a link looks for its handler and config where an app would.
 pub fn base_env() -> Env {
     let mut env = host_env();
     for key in HOST_ENDPOINTS {
         env.remove(key);
     }
-    env.remove("AGENT_DESK_SESSION"); // would outrank the AGENT_DESK_RUNTIME apps get
+    let path = env.get("PATH").cloned().unwrap_or_default();
+    env.insert("PATH".into(), format!("{}:{path}", shim_dir().display()));
+    env.extend(app_dirs().into_iter().chain(opener_env()).map(|(k, v)| (k.to_owned(), v)));
     for (k, v) in [
         ("XDG_SESSION_TYPE", "wayland"),
-        ("XDG_CURRENT_DESKTOP", "river"),
         ("QT_QPA_PLATFORM", "wayland"),
         ("GDK_BACKEND", "wayland"),
         ("ELECTRON_OZONE_PLATFORM_HINT", "wayland"),
@@ -31,7 +39,8 @@ pub fn base_env() -> Env {
 }
 
 /// `_init`, run by river inside the private session: publish the session
-/// environment, then become Reach.
+/// environment, then become Reach. That one alone gets a config directory of the session's: GTK reads
+/// dark mode from there, and fontconfig and most apps their settings.
 pub fn init(root: &Path, reach: &str) -> Result<()> {
     let keys: Vec<&str> = session_keys().filter(|k| std::env::var_os(k).is_some()).collect();
     // Update only the private bus created by dbus-run-session so its activated
@@ -40,8 +49,19 @@ pub fn init(root: &Path, reach: &str) -> Result<()> {
     let published: serde_json::Map<String, Value> =
         keys.iter().map(|k| (k.to_string(), Value::from(std::env::var(k).unwrap_or_default()))).collect();
     write_json(&root.join("environment.json"), &Value::Object(published))?;
-    let err = std::os::unix::process::CommandExt::exec(&mut Command::new(reach));
+    let err = std::os::unix::process::CommandExt::exec(Command::new(reach).env("XDG_CONFIG_HOME", root.join("config")).env("XDG_CACHE_HOME", root.join("cache")));
     Err(anyhow!("cannot exec {reach}: {err}"))
+}
+
+/// Settings apps change through dconf stay in the session, or `gsettings set` here would restyle the
+/// host's desktop. The bus looks in its runtime directory first for what to start.
+fn own_dconf(root: &Path) -> Result<()> {
+    let Ok(service) = fs::read_to_string("/usr/share/dbus-1/services/ca.desrt.dconf.service") else { return Ok(()) };
+    let Some(exec) = service.lines().find_map(|l| l.strip_prefix("Exec=")) else { return Ok(()) };
+    let dir = root.join(throwaway::DCONF);
+    fs::create_dir_all(&dir)?;
+    let config = shell_quote(&format!("XDG_CONFIG_HOME={}", root.join("config").display()));
+    Ok(fs::write(dir.join("ca.desrt.dconf.service"), format!("[D-BUS Service]\nName=ca.desrt.dconf\nExec=/usr/bin/env {config} {exec}\n"))?)
 }
 
 impl Desktop {
@@ -64,10 +84,14 @@ impl Desktop {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        let config = self.root.join("config/reach");
-        if config.exists() {
-            fs::remove_dir_all(&config)?;
+        for old in [self.root.join("session"), self.root.join("config/reach")] {
+            if old.exists() {
+                if let Err(e) = remove_tree(&old) {
+                    say(format!("left from before: {e}"));
+                }
+            }
         }
+        let config = self.root.join("config/reach");
         fs::create_dir_all(&config)?;
         if self.real_config {
             // The host's top-level *.zon (Reach merges them by name). monitors.zon names
@@ -95,12 +119,11 @@ impl Desktop {
         // BROWSER) and puts the logging xdg-open first for apps a bind starts; the host's
         // autostart runs runsvdir and loads dconf; shake reads host /dev/input; headless
         // outputs have no gamma LUT.
-        let path = format!("{}:{}", shim_dir().display(), std::env::var("PATH").unwrap_or_default());
+        let mut env = base_env();
         let dirs: String = app_dirs()
-            .iter()
-            .cloned()
+            .into_iter()
             .chain(opener_env())
-            .chain([("PATH", path)])
+            .chain([("PATH", env["PATH"].clone())])
             .map(|(k, v)| format!("  .{{ \"{k}\", {} }},\n", serde_json::to_string(&v).unwrap()))
             .collect();
         fs::write(
@@ -110,12 +133,10 @@ impl Desktop {
             ),
         )?;
         private_dir(&self.root.join("session"))?;
+        own_dconf(&self.root)?;
         throwaway::clear(&self.root); // left by a supervisor that was killed
         let root = self.root.display().to_string();
-        let mut env = base_env();
         env.insert("XDG_RUNTIME_DIR".into(), format!("{root}/session"));
-        env.insert("XDG_CONFIG_HOME".into(), format!("{root}/config"));
-        env.insert("XDG_CACHE_HOME".into(), format!("{root}/cache"));
         env.insert("REACH_AGENT_SOCKET".into(), format!("{root}/session/agent.sock"));
         env.insert("AGENT_DESK_RUNTIME".into(), root.clone());
         env.insert("WLR_BACKENDS".into(), "headless".into());

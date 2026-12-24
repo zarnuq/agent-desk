@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -96,9 +97,14 @@ pub fn session_names(base: &Path) -> Vec<String> {
 
 /// status.json and control.sock outlive a killed supervisor; its process does not.
 pub fn supervisor_alive(root: &Path) -> bool {
-    let Ok(record) = read_json(&root.join("supervisor.json")) else { return false };
-    let (Some(pid), Some(start)) = (record["pid"].as_i64(), record["starttime"].as_str()) else { return false };
-    process_identity(pid).ok().as_deref() == Some(start)
+    supervisor(root).is_some()
+}
+
+/// The pid of the session's supervisor, while that runs.
+pub fn supervisor(root: &Path) -> Option<i64> {
+    let record = read_json(&root.join("supervisor.json")).ok()?;
+    let (pid, start) = (record["pid"].as_i64()?, record["starttime"].as_str()?);
+    process_identity(pid).is_ok_and(|now| now == start).then_some(pid)
 }
 
 /// Where a session keeps what must outlast it (browser and Obsidian profiles):
@@ -138,23 +144,58 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomic: a temp file beside it (same name, `.tmp` suffix), mode 0600, renamed over.
+/// Atomic: a temp file beside it, mode 0600, renamed over. Of its own, or two writers at once would
+/// mix theirs.
 pub fn write_json(path: &Path, value: &Value) -> Result<()> {
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, serde_json::to_vec(value)?)?;
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&temp, path)?;
-    Ok(())
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_extension(format!("{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+    let written = fs::write(&temp, serde_json::to_vec(value)?)
+        .and_then(|()| fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)))
+        .and_then(|()| fs::rename(&temp, path));
+    written.map_err(|e| {
+        let _ = fs::remove_file(&temp); // half of it, on a full disk
+        anyhow!("{}: {e}", path.display())
+    })
+}
+
+/// A line for the log. `eprintln!` panics when it can't write, as on a full disk, and that would
+/// end the supervisor.
+pub fn say(line: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr(), "agent-desk: {line}");
+}
+
+/// Delete a folder and all in it, but nothing mounted there: a document portal's mount shows the
+/// user's own files, and deleting them there deletes them. Read-only folders are opened first, and
+/// the one the kernel leaves in an overlay that not even its owner may enter.
+pub fn remove_tree(dir: &Path) -> Result<()> {
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    let mounted = |l: &str| Some(PathBuf::from(l.split(' ').nth(4)?.replace("\\040", " "))).filter(|m| m.starts_with(dir));
+    if let Some(m) = mounts.lines().find_map(mounted) {
+        bail!("{} is still mounted; `fusermount3 -u` it first", m.display());
+    }
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        if fs::symlink_metadata(&d).is_ok_and(|m| m.mode() & 0o700 != 0o700) {
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+        }
+        // file_type() is the entry's own: a link to a folder is not one.
+        todo.extend(fs::read_dir(&d).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+    }
+    fs::remove_dir_all(dir).map_err(|e| anyhow!("{}: {e}", dir.display()))
 }
 
 pub fn read_json(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-/// starttime from /proc/PID/stat: disambiguates reused PIDs (comm may hold spaces or ')').
+/// starttime from /proc/PID/stat: disambiguates reused PIDs (comm may hold spaces or ')'). An
+/// error for one that has ended, also while its parent hasn't noticed (river never does for Reach).
 pub fn process_identity(pid: i64) -> Result<String> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let rest = stat.rsplit_once(')').map(|(_, r)| r).ok_or_else(|| anyhow!("bad /proc/{pid}/stat"))?;
+    let rest = stat.rsplit_once(')').map(|(_, r)| r.trim_start()).ok_or_else(|| anyhow!("bad /proc/{pid}/stat"))?;
+    if rest.starts_with(['Z', 'X']) {
+        bail!("process {pid} has ended");
+    }
     rest.split_whitespace().nth(19).map(str::to_owned).ok_or_else(|| anyhow!("bad /proc/{pid}/stat"))
 }
 
@@ -173,48 +214,6 @@ pub fn receive_line(sock: &mut impl Read, limit: usize) -> Result<Value> {
     }
     let line = data.split(|&b| b == b'\n').next().unwrap_or_default();
     Ok(serde_json::from_slice(line)?)
-}
-
-/// A socket whose reads and writes share one deadline. Per-call timeouts reset on
-/// every byte, so a client dripping one byte at a time could hold a single-threaded
-/// server for hours; this caps the whole exchange.
-pub struct Deadline<'a> {
-    pub sock: &'a UnixStream,
-    pub until: Instant,
-}
-
-impl Deadline<'_> {
-    fn arm(&self, write: bool) -> io::Result<()> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "client too slow: deadline passed"));
-        }
-        if write { self.sock.set_write_timeout(Some(left)) } else { self.sock.set_read_timeout(Some(left)) }
-    }
-
-    fn timed<T>(r: io::Result<T>) -> io::Result<T> {
-        r.map_err(|e| match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(io::ErrorKind::TimedOut, "client too slow: deadline passed"),
-            _ => e,
-        })
-    }
-}
-
-impl Read for Deadline<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.arm(false)?;
-        Self::timed((&mut &*self.sock).read(buf))
-    }
-}
-
-impl Write for Deadline<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.arm(true)?;
-        Self::timed((&mut &*self.sock).write(buf))
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Did connecting fail because no supervisor is listening (stopped desktop)?
@@ -259,8 +258,10 @@ fn request_with(root: &Path, command: &str, args: &[String], claim: Option<&str>
     if msg.len() > REQUEST_LIMIT {
         bail!("too long for one request ({} KB); for the clipboard use `clip set --file PATH`", msg.len() / 1024);
     }
-    sock.write_all(msg.as_bytes())?;
-    let result = receive_line(&mut sock, 1024 * 1024)?;
+    let result = sock.write_all(msg.as_bytes()).map_err(Into::into).and_then(|()| receive_line(&mut sock, 1024 * 1024)).map_err(|e: anyhow::Error| {
+        let late = e.downcast_ref::<io::Error>().is_some_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+        if late { anyhow!("the desktop did not answer within {timeout} s: it is busy with a long command, or stuck; `stop` ends it either way") } else { e }
+    })?;
     if result["ok"].as_bool() != Some(true) {
         bail!("{}", result["error"].as_str().unwrap_or("session request failed"));
     }
@@ -281,10 +282,19 @@ pub fn connected<T>(r: Result<T>) -> Result<T> {
     r.map_err(|e| if not_running(&e) { stopped() } else { e })
 }
 
+/// What is odd about a session that doesn't answer, None if it was simply stopped.
+pub fn without_supervisor(root: &Path) -> Option<&'static str> {
+    match (supervisor_alive(root), root.join("supervisor.json").exists()) {
+        (true, _) => Some("it is starting or stopping just now"),
+        (_, true) => Some("its supervisor was killed; `stop` or `start` ends what is left of it"),
+        _ => None,
+    }
+}
+
 fn stopped() -> anyhow::Error {
     let root = runtime();
     let error = read_json(&root.join("error.json")).unwrap_or_default();
-    let why = error["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
+    let why = error["error"].as_str().or(without_supervisor(&root)).map(|e| format!(" ({e})")).unwrap_or_default();
     match session_of(&root).as_str() {
         MAIN => anyhow!("agent desktop is stopped{why}; run agent-desk start"),
         name => anyhow!("session {name} is stopped{why}; run agent-desk -s {name} start"),
@@ -341,18 +351,7 @@ pub fn run_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output> {
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("cannot run {program}"))?;
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let out_t = thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = out.read_to_end(&mut v);
-        v
-    });
-    let err_t = thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = err.read_to_end(&mut v);
-        v
-    });
+    let (out, err) = (gather(child.stdout.take()), gather(child.stderr.take()));
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -363,9 +362,46 @@ pub fn run_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output> {
             let _ = child.wait();
             bail!("{program} timed out after {} s", timeout.as_secs_f64());
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(2));
     };
-    Ok(Output { status, stdout: out_t.join().unwrap_or_default(), stderr: err_t.join().unwrap_or_default() })
+    // What it left running may hold the pipes for as long as it likes.
+    let end = Instant::now() + Duration::from_millis(300);
+    while !(out.is_finished() && err.is_finished()) && Instant::now() < end {
+        thread::sleep(Duration::from_millis(2));
+    }
+    Ok(Output { status, stdout: out.said(), stderr: err.said() })
+}
+
+/// What a program may print before it is cut off: an app can offer a clipboard without end.
+pub const MOST_OUTPUT: usize = 256 << 20;
+
+/// A pipe read by a thread of its own; what came so far can be had before it closes.
+struct Gathered(std::sync::Arc<std::sync::Mutex<Vec<u8>>>, thread::JoinHandle<()>);
+
+fn gather(pipe: Option<impl Read + Send + 'static>) -> Gathered {
+    let all = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (to, mut block) = (all.clone(), vec![0u8; 65536]);
+    let reader = thread::spawn(move || {
+        let Some(mut pipe) = pipe else { return };
+        while let Ok(n @ 1..) = pipe.read(&mut block) {
+            let mut all = to.lock().unwrap();
+            all.extend_from_slice(&block[..n]);
+            if all.len() >= MOST_OUTPUT {
+                break; // the closed pipe ends it
+            }
+        }
+    });
+    Gathered(all, reader)
+}
+
+impl Gathered {
+    fn is_finished(&self) -> bool {
+        self.1.is_finished()
+    }
+
+    fn said(&self) -> Vec<u8> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
 }
 
 /// run_timeout that fails on a non-zero exit, with the program's stderr.
@@ -495,6 +531,13 @@ pub fn py_float(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e16 { format!("{v:.1}") } else { format!("{v}") }
 }
 
+/// A name that came from an app or a file: quoted when it holds anything that could pass for more
+/// than a name.
+pub fn shown(name: &str) -> String {
+    let quoted = crate::words::quote(name);
+    if quoted[1..quoted.len() - 1] == *name { name.to_owned() } else { quoted }
+}
+
 pub fn get_str<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
@@ -511,6 +554,38 @@ mod tests {
         assert_eq!(named, Path::new("/run/user/1/agent-desk/sessions/fix-42"));
         assert_eq!((session_of(&named).as_str(), base_of(&named).as_path()), ("fix-42", base));
         assert_eq!((session_of(base).as_str(), base_of(base).as_path()), (MAIN, base));
+    }
+
+    #[test]
+    fn writers_at_once_do_not_mix() {
+        let dir = std::env::temp_dir().join(format!("ad-write-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.json");
+        thread::scope(|s| {
+            for n in 0..8 {
+                let path = &path;
+                s.spawn(move || (0..200).for_each(|_| write_json(path, &serde_json::json!(vec![n; 500 * n + 1])).unwrap()));
+            }
+        });
+        let all = read_json(&path).unwrap();
+        assert!(all.as_array().is_some_and(|a| a.iter().all(|x| x == &a[0])));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file stays");
+        assert!(write_json(&dir.join("no/such.json"), &all).unwrap_err().to_string().contains("such.json"));
+        remove_tree(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_cannot_pass_for_a_line() {
+        assert_eq!((shown("org.kde.kate").as_str(), shown("it's").as_str()), ("org.kde.kate", "it's"));
+        assert_eq!(shown("a\nadded ~/x"), "'a\\nadded ~/x'");
+    }
+
+    #[test]
+    fn a_program_that_leaves_something_running_does_not_hold_us() {
+        let began = Instant::now();
+        let out = run_timeout(Command::new("sh").args(["-c", "echo said; sleep 4 & exit 3"]), Duration::from_secs(10)).unwrap();
+        assert_eq!((out.stdout.as_slice(), out.status.code()), (b"said\n".as_slice(), Some(3)));
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
     }
 
     #[test]

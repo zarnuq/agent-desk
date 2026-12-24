@@ -41,7 +41,7 @@ python3 tests/sessions.py         # several sessions, on a runtime base of its o
 | --- | --- |
 | `src/main.rs` | Dispatch: which command runs in the client and which goes to the supervisor |
 | `src/cli.rs` | The command table. Parsing, `--help`, zsh completions and "did you mean" come from it, so a new command starts here |
-| `src/sessions.rs` | `-s` and running a command in several sessions, `start`, `sessions`, `remove` |
+| `src/sessions.rs` | `-s` and running a command in several sessions, `start`, `stop`, `sessions`, `remove` |
 | `src/steps.rs`, `src/waits.rs` | Commands made of several requests (`do`, `look`, `click`, `diff`, `ask`); `wait` and `watch` |
 | `src/doctor.rs` | `doctor` |
 | `src/desktop/` | The supervisor: `mod.rs` state and `handle()`, `boot.rs` startup, `serve.rs` the loop, `procs.rs`/`apps.rs` launched apps, `history.rs`, `claim.rs`, `input.rs`, `clipboard.rs`, `capture.rs`, `windows.rs`, `native.rs`, `obsidian.rs` |
@@ -63,17 +63,30 @@ Reach's agent socket (windows), WayVNC's `input.vnc` or `wtype` (input), or grim
 
 ## Rules a change must keep
 
-- **Never touch the host desktop.** `HOST_ENDPOINTS` are stripped from the environment, private
-  D-Bus activation is updated only inside the new bus, and there is no host-input fallback and no
-  uinput. A missing endpoint is an error.
+- **Never touch the host desktop.** `HOST_ENDPOINTS` are stripped from the environment
+  (`SSH_AUTH_SOCK` too: an app here must not sign with the user's keys unasked, though git over ssh
+  in a desktop terminal then needs it passed on), private D-Bus activation is updated only inside
+  the new bus, and there is no host-input fallback and no uinput. A missing endpoint is an error.
 - **Unix sockets only** for WayVNC and control, in 0700 directories; WayVNC has no
   authentication of its own. The browser's automation ports are the only TCP, on 127.0.0.1.
 - **Gate every command that acts.** A new one belongs in `MUTATIONS` (claim and pause checks).
   `USER_COMMANDS` may skip the gates when the request says `"user": true`
   (`AGENT_DESK_AS_USER=1`: the pane's runner, a bar). View, pause, resume and stop are never gated.
   All of this is advisory between same-UID processes, not a security boundary.
-- **Never log typed text, field values, script source or query strings** in `activity.jsonl`.
+- **Never log typed text, field values, script source or query strings** in `activity.jsonl`. A key
+  that writes a character is typed text (`history::keys`), and an error can quote any of them
+  (`error_of`).
 - **Commands are serialized.** Nothing slow may run in the supervisor that could run in the client.
+  It waits for no client either: half a request, an unread reply and a `kill` that isn't obeyed are
+  entries in the loop's lists (`serve.rs`).
+- **Nothing in the supervisor may end it but river's end and `stop`.** A failed write, a panic in
+  one command or a client's mistake costs that command. Log with `say`: `eprintln!` panics on a full
+  disk.
+- **Everything of a session has `XDG_RUNTIME_DIR=ROOT/session`** in its environment. `end_strays`
+  finds by it what left its process group or outlived a killed supervisor; `stop`, `start` and
+  `remove` all call it.
+- **Delete session folders with `remove_tree`.** It refuses where something is mounted: a document
+  portal's mount shows the user's real files, and deleting them there deletes them.
 - **Identify processes by pid and starttime**, never by name; pids get reused.
 - **Requests stay compatible** with supervisors from before an update: they keep running.
   See the fallbacks for `watch` (`watch::pushes`) and multi-token claims (`request_within`).
@@ -92,7 +105,7 @@ Reach's agent socket (windows), WayVNC's `input.vnc` or `wtype` (input), or grim
 | `activity.jsonl` | History, one line per request |
 | `supervisor.log`, `river.log`, `input.log`, `view.log`, `app-PID.log` | Logs, fresh on every `start` |
 | `error.json` | Why startup failed |
-| `lifecycle.lock` | Held by `start` and `remove` |
+| `lifecycle.lock` | Held by `start`, `remove` and the end of `stop` |
 | base only: `pane.lock`, `pane.show`, `pane.json` | One pane at a time; the tab it is asked to show (read once, then deleted); the tab it has open |
 
 - `status.json` and `pane.json` are read by the host's quickshell bar
@@ -196,9 +209,12 @@ between two `start`s made `diff` compare different setups.
 - `--real-config` copies `~/.config/reach/*.zon` without `monitors.zon`, the brightness and reload
   binds and kitty's `--single-instance`; binds that call the shell do nothing. Both variants get
   `zz-agent-desk.zon`, merged last: a private `.env`, no autostart, gamma or shake-to-find.
-- Reach finds its config through a private `XDG_CONFIG_HOME`. Apps must not inherit it: GTK reads
-  dark mode from `$XDG_CONFIG_HOME/dconf/user`, and fontconfig and most apps read theirs there. So
-  `run`, `obsidian` and Reach's own children get the host's config and cache directories.
+- Reach finds its config through a private `XDG_CONFIG_HOME`, which `_init` sets for it alone.
+  Everything else has the host's: GTK reads dark mode from `$XDG_CONFIG_HOME/dconf/user`, fontconfig
+  and most apps read theirs there, and a portal looks there for what opens a link (it found Zen
+  while it had Reach's). What an app saves
+  through dconf goes to the session's own directory (`own_dconf`), or `gsettings set` would restyle
+  the host.
 
 ## Browser
 
@@ -233,8 +249,8 @@ come from it, and a test wants a history line for each. What runs in the page is
   temporary add-on, so `start` opens about:blank, installs it and only then goes to the URL.
 - Chromium: never send `Browser.setDownloadBehavior allow`. It saves over a file of the same name,
   so `download` saw no new file. The profile's preferences set the folder instead.
-- Each verb's history line is built from the command line's names alone; the supervisor strips control
-  characters and caps it at 100.
+- Each verb's history line is built from the command line's names alone; the supervisor strips
+  control characters and caps it at 100.
 - `links --check` uses `fetch` inside the page (its cookies apply), HEAD then GET.
 - `viewport` floats the window through Reach's `geometry` and measures `innerWidth/Height`, because
   `outerWidth` includes the client-side shadow. A `userChrome.css`, written only when the profile
@@ -249,10 +265,10 @@ come from it, and a test wants a history line for each. What runs in the page is
 The per-device config override (localStorage `<vaultId>-config` = `.obsidian-agent`) must exist
 **before** the vault first opens in the profile, or Obsidian uses and rewrites the real `.obsidian`.
 
-- All of this happens in the launched process (`agent-desk _obsidian`, `obsidian::prepare`), which then
-  execs Obsidian and so keeps its pid. In the supervisor it held up every request, a pause included,
-  for seconds. Until the exec, `preparing(pid)` refuses other launches and CLI requests: a scratch
-  Obsidian that is handed the vault would open it without the override.
+- All of this happens in the launched process (`agent-desk _obsidian`, `obsidian::prepare`), which
+  then execs Obsidian and so keeps its pid. In the supervisor it held up every request, a pause
+  included, for seconds. Until the exec, `preparing(pid)` refuses other launches and CLI requests: a
+  scratch Obsidian that is handed the vault would open it without the override.
 - The first launch opens a scratch vault (`~/.local/state/agent-desk/vault`), sets the override and
   plugin trust (`enable-plugin-<vaultId>`), quits cleanly (a killed renderer loses unflushed
   localStorage) and reads both back in a second process. Every later launch re-reads them there
@@ -298,6 +314,7 @@ The per-device config override (localStorage `<vaultId>-config` = `.obsidian-age
 - river 0.5.2 (and `main` on 2026-12-24) panics when a focused window is destroyed before it was
   mapped: only `Window.unmap()` clears the focus. `patches/river/` has the fix and a reproducer.
   Reach's `mapped` means "has dimensions", which river also sends when an app is slow to draw, so it
-  doesn't tell. The scratch Obsidian is asked for two animation frames before it is closed.
+  doesn't tell. The scratch Obsidian therefore has no window (`--ozone-platform=headless`): on a
+  busy machine it closed undrawn 9 times out of 9.
 - `build-wayvnc.py` records source and binary hashes and the license beside the binary. Another
   WayVNC version needs its patch reviewed; the script stops if the source doesn't match.

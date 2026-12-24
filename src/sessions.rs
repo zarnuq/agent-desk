@@ -1,10 +1,11 @@
 //! Sessions from the outside: which ones a command is for, running it in several at once,
 //! starting and forgetting them.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{anyhow, bail, Result};
@@ -13,7 +14,7 @@ use serde_json::{json, Value};
 use crate::cli::{self, usage};
 use crate::util::*;
 use crate::waits::state_word;
-use crate::{look, throwaway};
+use crate::{desktop, look, throwaway};
 
 /// `-s NAMES`, else `$AGENT_DESK_SESSION`; what is left is the command. `None`:
 /// no session was named, so `$AGENT_DESK_RUNTIME` or main decides. The flag: fan
@@ -128,12 +129,13 @@ pub fn print_sessions(json_out: bool) -> Result<()> {
     }
     for r in &rows {
         if r["running"].as_bool() != Some(true) {
-            println!("{:<24} stopped", get_str(r, "name"));
+            let why = without_supervisor(&session_root(&base, get_str(r, "name"))).map(|why| format!(": {why}")).unwrap_or_default();
+            println!("{:<24} stopped{why}", get_str(r, "name"));
             continue;
         }
         let state = if r["manual"] == true { "manual control" } else if r["paused"] == true { "paused" } else { "agent input enabled" };
-        let claim = r["claim"].as_str().map(|c| format!(" \u{b7} claimed by {c}")).unwrap_or_default();
-        let apps: Vec<&str> = r["windows"].as_array().into_iter().flatten().map(|w| get_str(w, "appId")).collect();
+        let claim = r["claim"].as_str().map(|c| format!(" \u{b7} claimed by {}", shown(c))).unwrap_or_default();
+        let apps: Vec<String> = r["windows"].as_array().into_iter().flatten().map(|w| shown(get_str(w, "appId"))).collect();
         println!("{:<24} {}x{} \u{b7} {state}{claim} \u{b7} {}", get_str(r, "name"), r["width"], r["height"], if apps.is_empty() { "no windows".into() } else { apps.join(", ") });
     }
     // A removed session's sign-ins outlast it until someone asks for them to go.
@@ -167,13 +169,12 @@ pub fn remove(profiles: bool) -> Result<()> {
         bail!("no session {name}{kept}");
     }
     if root.exists() {
-        let lock = OpenOptions::new().create(true).append(true).open(root.join("lifecycle.lock"))?;
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }; // not under a `start`
+        let _lock = lock(&root, true)?; // not under a `start`
         if supervisor_alive(&root) {
             bail!("session {name} is running; stop it first");
         }
-        throwaway::clear(&root);
-        fs::remove_dir_all(&root)?;
+        clean_up(&root);
+        remove_tree(&root)?;
     }
     if profiles && state.exists() {
         fs::remove_dir_all(&state)?;
@@ -192,8 +193,10 @@ pub fn print_status(result: &Value) {
         let state = state_word(result);
         let stale = if result["stale"].is_string() { " \u{b7} reach not answering (window list is old)" } else { "" };
         println!("running {}x{} \u{b7} {state}{stale}", result["width"], result["height"]);
+    } else if let Some(why) = result["problem"].as_str() {
+        println!("unhealthy: {why}; `stop` and `start` it");
     } else {
-        println!("stopped");
+        println!("stopped{}", without_supervisor(&runtime()).map(|why| format!(": {why}")).unwrap_or_default());
     }
 }
 
@@ -218,42 +221,117 @@ fn mismatch(info: &Value, want: &Start) -> Option<String> {
     (!differs.is_empty()).then(|| format!("already running with {}; `stop` it first to change that", differs.join(" and ")))
 }
 
+/// Hold the session against another `start`, `stop` or `remove`. None: someone does, and WAIT is off.
+fn lock(root: &Path, wait: bool) -> Result<Option<File>> {
+    loop {
+        private_dir(root)?;
+        let path = root.join("lifecycle.lock");
+        let lock = OpenOptions::new().create(true).append(true).open(&path)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB }) } != 0 {
+            let e = std::io::Error::last_os_error();
+            match e.kind() {
+                std::io::ErrorKind::WouldBlock => return Ok(None),
+                std::io::ErrorKind::Interrupted => continue,
+                _ => return Err(e.into()),
+            }
+        }
+        // A `remove` that held it deleted this file with the dir: lock the new one.
+        if fs::metadata(&path).is_ok_and(|now| lock.metadata().is_ok_and(|ours| ours.ino() == now.ino())) {
+            return Ok(Some(lock));
+        }
+    }
+}
+
+/// End and forget what a supervisor that was killed left: river, the apps, its sockets, and a
+/// status.json that says it runs. Under the lock, with no supervisor alive.
+fn clean_up(root: &Path) {
+    desktop::end_strays(root);
+    throwaway::clear(root);
+    if root.join("supervisor.json").exists() {
+        desktop::stopped_state(root, Some("its supervisor was killed"));
+    }
+}
+
+/// Is this process gone within so many seconds?
+fn ends_within(pid: i64, seconds: f64) -> bool {
+    let (start, until) = (process_identity(pid).ok(), monotonic() + seconds);
+    while start.is_some() && process_identity(pid).ok() == start {
+        if monotonic() > until {
+            return false;
+        }
+        sleep(0.005);
+    }
+    true
+}
+
+/// End the desktop whatever state it is in, and return once nothing of it runs.
+pub fn stop(root: &Path) -> Result<Value> {
+    let until = monotonic() + 30.0;
+    let mut ended = false;
+    while root.exists() {
+        if let Some(pid) = supervisor(root).filter(|_| !ended) {
+            let heard = request_within(root, "stop", &[], 10.0).is_ok();
+            if !heard {
+                // It is starting, and looks at this between its steps, or it is stuck.
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            }
+            if !ends_within(pid, if heard { 15.0 } else { 5.0 }) {
+                eprintln!("agent-desk: the supervisor did not stop when asked and was killed");
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                ends_within(pid, 2.0);
+            }
+            ended = true;
+        }
+        if let Some(_lock) = lock(root, false)? {
+            if !supervisor_alive(root) {
+                clean_up(root);
+            }
+            break;
+        }
+        if ended {
+            break; // whoever holds it is a `start` that waited for this
+        }
+        if monotonic() > until {
+            bail!("a `start` or `remove` of this session is still at work; see {}", root.join("supervisor.log").display());
+        }
+        sleep(0.02);
+    }
+    Ok(json!({"ok": true}))
+}
+
+/// The longest path a session makes a socket of is this much longer than its directory
+/// (`/session/.obsidian-cli.sock`), and a socket's may have 107 bytes.
+const LONGEST_ROOT: usize = 107 - 27;
+
 pub fn start(want: &Start) -> Result<Value> {
     let (width, height) = (want.width.unwrap_or(1920), want.height.unwrap_or(1200));
     if !((320..=7680).contains(&width) && (240..=4320).contains(&height)) {
         return usage("output size must be 320..7680 by 240..4320");
     }
     let root = runtime();
+    if root.as_os_str().len() > LONGEST_ROOT {
+        bail!("{} is too long for the sockets in it: {LONGEST_ROOT} bytes at most, not {}", root.display(), root.as_os_str().len());
+    }
     private_dir(&base_of(&root))?;
-    let _lock = loop {
-        private_dir(&root)?;
-        let path = root.join("lifecycle.lock");
-        let lock = OpenOptions::new().create(true).append(true).open(&path)?;
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
-        // A `remove` that held it deleted this file with the dir: lock the new one.
-        if fs::metadata(&path).is_ok_and(|now| lock.metadata().is_ok_and(|ours| ours.ino() == now.ino())) {
-            break lock;
-        }
-    };
-    match request_at(&root, "status", &[]) {
-        Ok(info) if info["running"].as_bool() == Some(true) => {
-            if let Some(m) = mismatch(&info, want) {
-                eprintln!("agent-desk: {m}");
+    let _lock = lock(&root, true)?;
+    let until = monotonic() + 20.0;
+    loop {
+        match request_at(&root, "status", &[]) {
+            Ok(info) if info["running"].as_bool() == Some(true) => {
+                if let Some(m) = mismatch(&info, want) {
+                    eprintln!("agent-desk: {m}");
+                }
+                return Ok(info);
             }
-            return Ok(info);
-        }
-        Ok(_) => bail!("existing desktop is unhealthy; stop it before restarting"),
-        Err(e) if not_running(&e) => {}
-        Err(e) => return Err(e),
-    }
-    let record = root.join("supervisor.json");
-    if let Ok(old) = read_json(&record) {
-        if let (Some(pid), Some(start)) = (old["pid"].as_i64(), old["starttime"].as_str()) {
-            if process_identity(pid).ok().as_deref() == Some(start) {
-                bail!("supervisor is still starting or stopping; inspect its log");
-            }
+            Ok(info) => bail!("the desktop is unhealthy: {}; `stop` it before restarting", info["problem"].as_str().unwrap_or("see its logs")),
+            Err(e) if !not_running(&e) => return Err(e),
+            Err(_) if !supervisor_alive(&root) => break,
+            // On its way down, or up for a `start` that was interrupted.
+            Err(_) if monotonic() < until => sleep(0.01),
+            Err(_) => bail!("the last desktop here is still starting or stopping; see {}", root.join("supervisor.log").display()),
         }
     }
+    clean_up(&root);
     for name in [look::MEMORY, "control.sock", "environment.json", "error.json", "session/agent.sock"] {
         let _ = fs::remove_file(root.join(name));
     }
@@ -292,10 +370,11 @@ pub fn start(want: &Start) -> Result<Value> {
                 std::mem::forget(child);
                 return Ok(info);
             }
-            Err(e) if not_running(&e) => sleep(0.1),
+            Err(e) if not_running(&e) => sleep(0.005),
             Err(e) => return Err(e),
         }
     }
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     bail!("startup timed out; inspect {}/supervisor.log", root.display())
 }
 
@@ -309,8 +388,16 @@ pub fn private_wayvnc() -> PathBuf {
 /// kept in the session's private dir, as are the sockets a claim guards. `acts`: claim it
 /// when it isn't ours yet; a command that only looks just shows whose it is.
 pub fn hold_claim(name: &str, acts: bool) -> Result<()> {
-    let file = runtime().join(format!("claim-{name}"));
-    let saved = fs::read_to_string(&file).ok();
+    let path = runtime().join(format!("claim-{name}"));
+    let mut file = match OpenOptions::new().read(true).write(true).create(acts).truncate(false).mode(0o600).open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        file => file.map_err(|e| anyhow!("{}: {e}", path.display()))?,
+    };
+    // Of two first uses at once, the second waits here and finds the token of the first.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    let mut saved = Vec::new();
+    file.read_to_end(&mut saved)?;
+    let saved = String::from_utf8(saved).ok().filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit()));
     if let Some(token) = &saved {
         add_token(token);
     }
@@ -320,9 +407,9 @@ pub fn hold_claim(name: &str, acts: bool) -> Result<()> {
     }
     let reply = connected(request("claim", &[name.to_owned()]))?;
     let token = get_str(&reply, "token");
-    let temp = runtime().join(format!("claim-{name}.tmp"));
-    fs::write(&temp, token)?;
-    fs::rename(&temp, &file)?;
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(token.as_bytes())?;
     add_token(token);
     Ok(())
 }
