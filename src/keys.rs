@@ -16,23 +16,42 @@ use crate::util::monotonic;
 unsafe extern "C" {
     fn xkb_keysym_from_name(name: *const c_char, flags: c_int) -> u32;
     fn xkb_keysym_to_utf32(keysym: u32) -> u32;
+    fn xkb_utf32_to_keysym(ucs: u32) -> u32;
 }
 
+const CASE_INSENSITIVE: c_int = 1;
+
+/// What people call a key, in lower case without `_` or `-`, and XKB's name for it.
+const ALIASES: [(&str, &str); 32] = [
+    ("ctrl", "Control_L"), ("control", "Control_L"), ("alt", "Alt_L"), ("option", "Alt_L"), ("shift", "Shift_L"),
+    ("super", "Super_L"), ("win", "Super_L"), ("meta", "Super_L"), ("cmd", "Super_L"), ("altgr", "ISO_Level3_Shift"),
+    ("enter", "Return"), ("return", "Return"), ("esc", "Escape"), ("escape", "Escape"), ("space", "space"), ("tab", "Tab"),
+    ("backspace", "BackSpace"), ("del", "Delete"), ("delete", "Delete"), ("ins", "Insert"), ("insert", "Insert"),
+    ("pageup", "Prior"), ("pgup", "Prior"), ("pagedown", "Next"), ("pgdn", "Next"), ("pgdown", "Next"),
+    ("arrowup", "Up"), ("arrowdown", "Down"), ("arrowleft", "Left"), ("arrowright", "Right"), ("printscreen", "Print"), ("contextmenu", "Menu"),
+];
+
+/// A key by its XKB name, by what people call it, or by the character on it.
 pub fn keysym(name: &str) -> Result<u32> {
-    let name = match name {
-        "Ctrl" | "Control" => "Control_L",
-        "Alt" => "Alt_L",
-        "Super" => "Super_L",
-        "Shift" => "Shift_L",
-        "Enter" => "Return",
-        "Esc" => "Escape",
-        "Space" => "space",
-        other => other,
+    let unknown = || anyhow!("unknown key {name:?}; a key is one character or a name like Return, Page_Down, F5 or plus");
+    let lookup = |name: &str, flags: c_int| -> Option<u32> {
+        let c = CString::new(name).ok()?;
+        Some(unsafe { xkb_keysym_from_name(c.as_ptr(), flags) }).filter(|k| *k != 0)
     };
-    let c = CString::new(name).map_err(|_| anyhow!("unknown key {name:?}; use XKB key names"))?;
-    match unsafe { xkb_keysym_from_name(c.as_ptr(), 0) } {
-        0 => bail!("unknown key {name:?}; use XKB key names"),
-        value => Ok(value),
+    let mut chars = name.chars();
+    let symbol = match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_ascii_alphanumeric() => unsafe { xkb_utf32_to_keysym(c as u32) },
+        _ => {
+            let plain: String = name.chars().filter(|c| !matches!(c, '_' | '-')).collect::<String>().to_lowercase();
+            let alias = ALIASES.iter().find(|(a, _)| *a == plain).and_then(|(_, x)| lookup(x, 0));
+            alias.or_else(|| lookup(name, 0)).or_else(|| lookup(name, CASE_INSENSITIVE)).ok_or_else(unknown)?
+        }
+    };
+    // WayVNC drops what its US keymap has no key for, without a word.
+    match char::from_u32(unsafe { xkb_keysym_to_utf32(symbol) }) {
+        _ if symbol == 0 => Err(unknown()),
+        Some(c) if !c.is_ascii() => bail!("{name:?} is on no US keyboard, which `key` presses; use `type`"),
+        _ => Ok(symbol),
     }
 }
 
@@ -48,18 +67,49 @@ pub const SHIFTED: [(&str, &str); 22] = [
     ("comma", "less"), ("period", "greater"), ("slash", "question"), ("Tab", "ISO_Left_Tab"),
 ];
 
+/// `Ctrl+Shift+p`, `Ctrl++` and `+` into their keys.
+fn chord_names(chord: &str) -> Result<Vec<String>> {
+    let (held, last) = match chord.strip_suffix('+') {
+        Some("") => ("", "+"),
+        Some(rest) => match rest.strip_suffix('+') {
+            Some(held) => (held, "+"),
+            None => bail!("{chord:?} names no key after its +; the plus key is Ctrl++ or Ctrl+plus"),
+        },
+        None => chord.rsplit_once('+').unwrap_or(("", chord)),
+    };
+    let held = held.split('+').filter(|_| !held.is_empty()).map(str::to_owned);
+    Ok(held.chain([last.to_owned()]).collect())
+}
+
+/// The keysyms to press in order for a chord.
 pub fn chord_symbols(chord: &str) -> Result<Vec<u32>> {
-    let mut names: Vec<String> = chord.split('+').map(str::to_owned).collect();
-    let n = names.len();
-    if names[..n - 1].iter().any(|m| m == "Shift") {
-        let last = &names[n - 1];
-        let mut chars = last.chars();
-        names[n - 1] = match (chars.next(), chars.next()) {
-            (Some(c), None) if c.is_alphabetic() => c.to_uppercase().collect(),
-            _ => SHIFTED.iter().find(|(b, _)| b == last).map(|(_, s)| s.to_string()).unwrap_or_else(|| last.clone()),
-        };
-    }
-    names.iter().map(|n| keysym(n)).collect()
+    let names = chord_names(chord)?;
+    let mut symbols: Vec<u32> = names.iter().map(|n| keysym(n)).collect::<Result<_>>()?;
+    let last = symbols.pop().unwrap_or_default();
+    let shift = keysym("Shift_L")?;
+    let char_of = |k: u32| char::from_u32(unsafe { xkb_keysym_to_utf32(k) }).filter(|c| c.is_ascii_graphic());
+    let shifted = |k: u32| SHIFTED.iter().find(|(base, _)| keysym(base).is_ok_and(|b| b == k)).map(|(_, s)| keysym(s));
+    let last = if symbols.contains(&shift) {
+        match char_of(last) {
+            Some(c) if c.is_ascii_lowercase() => keysym(&c.to_ascii_uppercase().to_string())?,
+            _ => shifted(last).unwrap_or(Ok(last))?,
+        }
+    } else if symbols.is_empty() {
+        last
+    } else {
+        match char_of(last) {
+            // Ctrl+C as it is printed on menus: the C key, no Shift.
+            Some(c) if c.is_ascii_uppercase() => keysym(&c.to_ascii_lowercase().to_string())?,
+            // Ctrl+plus: Shift is how the key gives a plus.
+            Some(c) if us_chord(c).is_ok_and(|u| u.starts_with("Shift+")) => {
+                symbols.push(shift);
+                last
+            }
+            _ => last,
+        }
+    };
+    symbols.push(last);
+    Ok(symbols)
 }
 
 /// The US-layout chord that types CHAR on a real keyboard: `Shift+grave` for ~.
@@ -195,4 +245,48 @@ pub fn press(rfb: &mut Rfb, symbols: &[u32], hold: f64) -> Result<()> {
         rfb.key(s, false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same(a: &str, b: &str) {
+        assert_eq!(chord_symbols(a).unwrap(), chord_symbols(b).unwrap(), "{a} and {b}");
+    }
+
+    #[test]
+    fn keys_go_by_character_and_by_what_people_call_them() {
+        for (a, b) in [("enter", "Return"), ("esc", "Escape"), ("PageDown", "Next"), ("pgup", "Page_Up"), ("Del", "Delete"), ("ctrl+c", "Ctrl+c"),
+            ("Backspace", "BackSpace"), ("f5", "F5"), ("/", "slash"), (".", "period"), ("ArrowUp", "Up"), ("Win+a", "Super+a"), ("home", "Home")] {
+            same(a, b);
+        }
+        assert_ne!(chord_symbols("a").unwrap(), chord_symbols("A").unwrap(), "a lone letter keeps its case");
+    }
+
+    #[test]
+    fn the_plus_key_can_be_in_a_chord() {
+        same("+", "plus");
+        same("Ctrl++", "Ctrl+plus");
+        same("Ctrl++", "Ctrl+Shift+equal");
+        same("Ctrl+-", "Ctrl+minus");
+        same("Ctrl+Shift++", "Ctrl+Shift+plus");
+        assert!(chord_symbols("Ctrl+").is_err() && chord_symbols("").is_err());
+    }
+
+    #[test]
+    fn shift_sends_the_symbol_a_real_key_would() {
+        same("Shift+q", "Shift+Q");
+        same("Shift+1", "Shift+exclam");
+        same("Ctrl+C", "Ctrl+c");
+        assert_eq!(chord_symbols("Shift+Tab").unwrap()[1], keysym("ISO_Left_Tab").unwrap());
+    }
+
+    #[test]
+    fn a_key_no_us_keyboard_has_is_refused() {
+        for bad in ["\u{e9}", "eacute", "NoSuchKey", "\u{1f600}"] {
+            assert!(keysym(bad).is_err(), "{bad}");
+        }
+        assert!(keysym("XF86AudioMute").is_ok() && keysym("KP_1").is_ok());
+    }
 }

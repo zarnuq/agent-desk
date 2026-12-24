@@ -35,14 +35,14 @@ pub fn capture(at: &Where) -> Result<(RgbImage, (i64, i64))> {
     let image = image?;
     let offset = match at {
         Where::Screen => (0, 0),
-        Where::Region(r) => (r[0], r[1]),
+        Where::Region(r) => (r[0].max(0), r[1].max(0)), // `shot` cuts it to the screen
         Where::Window(id) => {
             let list = request("windows", &[])?;
             let w = list["windows"]
                 .as_array()
                 .and_then(|ws| ws.iter().find(|w| w["id"].as_i64() == Some(*id)).cloned())
                 .ok_or_else(|| anyhow!("window {id} is gone"))?;
-            (w["x"].as_i64().unwrap_or(0), w["y"].as_i64().unwrap_or(0))
+            (w["x"].as_i64().unwrap_or(0).max(0), w["y"].as_i64().unwrap_or(0).max(0))
         }
     };
     Ok((image, offset))
@@ -90,12 +90,12 @@ pub fn wait_idle(at: &Where, timeout: f64, quiet: f64, threshold: f64) -> Result
 /// (per channel; absorbs antialiasing noise). Writes a diff image (changes in red
 /// over a dimmed copy of A) when asked. Returns (report, over tolerance).
 pub fn compare(a: &str, b: &str, tolerance: f64, level: u8, diff: Option<&str>) -> Result<(String, bool)> {
-    let a = image::open(a)?.to_rgb8();
-    let b = image::open(b)?.to_rgb8();
+    let read = |path: &str| Ok::<_, anyhow::Error>(image::open(path).map_err(|e| anyhow!("{path}: {e}"))?.to_rgb8());
+    let (a, b) = (read(a)?, read(b)?);
     let fraction = changed_fraction(&a, &b, level);
     if let Some(out) = diff {
         if a.dimensions() == b.dimensions() {
-            diff_image(&a, &b, level)?.save(out)?;
+            write(&diff_image(&a, &b, level)?, out)?;
         }
     }
     let note = if a.dimensions() == b.dimensions() {
@@ -104,6 +104,11 @@ pub fn compare(a: &str, b: &str, tolerance: f64, level: u8, diff: Option<&str>) 
         format!(" (sizes differ: {:?} vs {:?})", a.dimensions(), b.dimensions())
     };
     Ok((format!("{fraction:.5} of pixels differ{note}"), fraction > tolerance))
+}
+
+/// Save an image, naming the path when that fails.
+pub fn write(image: &RgbImage, path: &str) -> Result<()> {
+    image.save(path).map_err(|e| anyhow!("{path}: {e}"))
 }
 
 /// Changes in red over a dimmed copy of A.
@@ -383,6 +388,9 @@ fn find_in(image: &RgbImage, (ox, oy): (i64, i64), text: &str, all: bool, whole:
 /// whole blink cycle (GTK/Chromium: ~1.2 s). `timeout` keeps trying longer, for
 /// content wait-idle can't see coming (network loads).
 pub fn find_text(text: &str, window: Option<i64>, all: bool, timeout: f64) -> Result<Vec<(i64, i64)>> {
+    if fold(text).trim().is_empty() {
+        bail!("there is no text to look for");
+    }
     let deadline = crate::util::monotonic() + timeout;
     let at = window.map(Where::Window).unwrap_or(Where::Screen);
     let mut read: Option<RgbImage> = None;

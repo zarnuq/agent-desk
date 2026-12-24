@@ -168,7 +168,7 @@ pub fn receive_line(sock: &mut impl Read, limit: usize) -> Result<Value> {
         }
         data.extend_from_slice(&block[..n]);
         if data.len() > limit {
-            bail!("session response exceeds limit");
+            bail!("message exceeds {} KB", limit / 1024);
         }
     }
     let line = data.split(|&b| b == b'\n').next().unwrap_or_default();
@@ -242,6 +242,9 @@ pub fn request_within(root: &Path, command: &str, args: &[String], timeout: f64)
     }
 }
 
+/// The longest request a supervisor reads (64 KB before API 2).
+pub const REQUEST_LIMIT: usize = 1024 * 1024;
+
 fn request_with(root: &Path, command: &str, args: &[String], claim: Option<&str>, timeout: f64) -> Result<Value> {
     let mut sock = UnixStream::connect(root.join("control.sock"))?;
     sock.set_read_timeout(Some(Duration::from_secs_f64(timeout)))?;
@@ -252,7 +255,11 @@ fn request_with(root: &Path, command: &str, args: &[String], claim: Option<&str>
     // `run` starts the app here, not wherever the desktop happened to be started.
     let cwd = std::env::current_dir().ok().map(|d| d.display().to_string());
     let msg = serde_json::json!({"command": command, "args": args, "claim": claim, "user": user, "cwd": cwd});
-    sock.write_all(format!("{msg}\n").as_bytes())?;
+    let msg = format!("{msg}\n");
+    if msg.len() > REQUEST_LIMIT {
+        bail!("too long for one request ({} KB); for the clipboard use `clip set --file PATH`", msg.len() / 1024);
+    }
+    sock.write_all(msg.as_bytes())?;
     let result = receive_line(&mut sock, 1024 * 1024)?;
     if result["ok"].as_bool() != Some(true) {
         bail!("{}", result["error"].as_str().unwrap_or("session request failed"));
@@ -262,6 +269,23 @@ fn request_with(root: &Path, command: &str, args: &[String], claim: Option<&str>
 
 pub fn request(command: &str, args: &[String]) -> Result<Value> {
     request_at(&runtime(), command, args)
+}
+
+/// The supervisor has its own working directory, so paths leave the client absolute.
+pub fn absolute(path: &str) -> Result<String> {
+    Ok(std::path::absolute(path)?.display().to_string())
+}
+
+/// A request's result, saying which session is stopped when none answers.
+pub fn connected<T>(r: Result<T>) -> Result<T> {
+    r.map_err(|e| if not_running(&e) { stopped() } else { e })
+}
+
+fn stopped() -> anyhow::Error {
+    match session_of(&runtime()).as_str() {
+        MAIN => anyhow!("agent desktop is stopped; run agent-desk start"),
+        name => anyhow!("session {name} is stopped; run agent-desk -s {name} start"),
+    }
 }
 
 pub fn strings<S: AsRef<str>>(items: &[S]) -> Vec<String> {

@@ -2549,7 +2549,7 @@ def controls(b, all_, find, role, limit):
     return '\n'.join(lines) or '(no controls; try --all, `read`, or `frames` for an iframe)'
 
 
-HELP = """agent-desk browser VERB …   (a GUI Firefox on the agent desktop, driven over Marionette)
+HELP = """usage: agent-desk browser VERB …   (a GUI Firefox on the agent desktop, driven over Marionette)
   start [--profile DIR] [--binary firefox|zen-browser|chromium] [--extension DIR]… [--plain] [URL]
                                        chromium: driven through chromedriver; --extension loads an unpacked one
   extensions                           (chromium) loaded extensions: id, name, popup/options/worker pages
