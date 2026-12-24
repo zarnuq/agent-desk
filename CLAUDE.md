@@ -119,6 +119,9 @@ Reach's agent socket (windows), WayVNC's `input.vnc` or `wtype` (input), or grim
   it, and grabbit environments replace `PATH` and `XDG_DATA_DIRS`: a file opened in Nemo started
   Obsidian on the real vault. So `XDG_CURRENT_DESKTOP` is `agent-desk:river`, for which
   `~/.config/agent-desk-mimeapps.list` makes a logger the default app for every type.
+- `run` starts the user's own apps on purpose (they asked for no limits but keys and passwords). It
+  stops only where their profile is open outside the session (`open_elsewhere`, by the lock's pid).
+  What prints text that an agent reads goes through `words::hide_keys`; a new command that does, too.
 - The supervisor runs in `$HOME` and `run` starts apps in the caller's directory. Both used to be
   wherever `start` ran; once that was deleted, bwrap-wrapped apps died with "Can't chdir".
 
@@ -213,8 +216,8 @@ shows as "you".
 
 ## Session's Reach config
 
-`src/session.zon` is built in, and the host's config is never read. Host binds used to come
-along: `Alt+Left` never reached a browser, `Super+t` opened Zen on the real profile, and an edit
+`src/session.zon` is built in, and of the host's config only `colors.zon` is read (the border's
+colours). Host binds used to come along: `Alt+Left` never reached a browser, `Super+t` opened Zen on the real profile, and an edit
 between two `start`s made `diff` compare different setups.
 
 - `--real-config` copies `~/.config/reach/*.zon` without `monitors.zon`, the brightness and reload
@@ -243,6 +246,8 @@ come from it, and a test wants a history line for each. What runs in the page is
   with "privileged scope".
 - A killed Firefox loses cookies it hasn't flushed. `stop` uses `Marionette:Quit`, or closes the
   windows of one without Marionette, and kills only after 15 s.
+- `--signed-in` (`signed_in.rs`) copies by a list of what to take, so a new Firefox file with secrets
+  stays behind. It needs `storage.sqlite` beside `storage/`, or Firefox migrates the folder.
 - `signin` runs without Marionette because `navigator.webdriver` is true under it.
 - Port 2899 by default, because other workers here use Marionette's 2828+N on the same desktop.
 - Control numbers are a `data-agent-ref` attribute plus a counter in `browser-state-PORT.json` that

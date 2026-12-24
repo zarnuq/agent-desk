@@ -30,6 +30,7 @@ use cli::{usage, Parsed, Usage};
 use sessions::{print_status, warn_outdated};
 use util::*;
 use waits::wait_window;
+use words::hide_keys;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -190,7 +191,7 @@ fn carry_out(name: &str, p: &Parsed, args: &[String]) -> Result<i32> {
             let (timeout, quiet) = (p.seconds("--timeout", 15.0)?, p.seconds("--quiet", 0.5)?);
             println!("{}", vision::wait_idle(&where_of(p)?, timeout, quiet, p.f64("--threshold", 0.0005)?)?);
         }
-        "ocr" => println!("{}", vision::ocr(&where_of(p)?, p.i64("--psm")?.unwrap_or(6))?),
+        "ocr" => println!("{}", hide_keys(&vision::ocr(&where_of(p)?, p.i64("--psm")?.unwrap_or(6))?)),
         "find-text" => {
             for at in vision::find_text(operand(0), p.i64("--window")?, p.flag("--all"), p.seconds("--timeout", 0.0)?)? {
                 println!("{} {}", at.x, at.y);
@@ -206,8 +207,8 @@ fn carry_out(name: &str, p: &Parsed, args: &[String]) -> Result<i32> {
         "text" => {
             let args = forward(p, &["--all"], &[]);
             match p.value("--wait") {
-                Some(text) => print!("{}", waits::wait_output(&args, text, p.seconds("--timeout", 20.0)?)?),
-                None => print!("{}", get_str(&connected(request("text", &args))?, "output")),
+                Some(text) => print!("{}", hide_keys(&waits::wait_output(&args, text, p.seconds("--timeout", 20.0)?)?)),
+                None => print!("{}", hide_keys(get_str(&connected(request("text", &args))?, "output"))),
             }
         }
         "scroll" => {
@@ -315,7 +316,7 @@ fn plugin_dir(p: &Parsed) -> Result<Vec<String>> {
 fn supervisor_command(name: &str, p: &Parsed) -> Result<i32> {
     let args = request_args(name, p)?;
     if name.starts_with("obsidian-") {
-        print!("{}", steps::when_loaded(name, &args)?);
+        print!("{}", hide_keys(&steps::when_loaded(name, &args)?));
         return Ok(0);
     }
     let result = connected(request(name, &args))?;
@@ -334,7 +335,7 @@ fn supervisor_command(name: &str, p: &Parsed) -> Result<i32> {
             }
         }
         "controls" | "press" | "fill" => {
-            let (said, code) = (get_str(&result, "output"), result["code"].as_i64().unwrap_or(1) as i32);
+            let (said, code) = (hide_keys(get_str(&result, "output")), result["code"].as_i64().unwrap_or(1) as i32);
             if code == 0 || name == "controls" {
                 print!("{said}");
             } else {

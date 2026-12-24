@@ -102,13 +102,13 @@ impl Desktop {
         }
         let config = self.root.join("config/reach");
         fs::create_dir_all(&config)?;
+        let host = PathBuf::from(app_dirs()[0].1.clone()).join("reach");
         if self.real_config {
             // The host's top-level *.zon (Reach merges them by name). monitors.zon names
             // physical heads. Dropped: brightness binds (Reach drives the host's real
             // backlight even when headless), the reload bind (it would re-read the host's
             // config, as .env below names its XDG_CONFIG_HOME), and kitty's
             // --single-instance (its socket is per user: the window opens on the host).
-            let host = PathBuf::from(app_dirs()[0].1.clone()).join("reach");
             for entry in fs::read_dir(&host).map_err(|e| anyhow!("--real-config: {}: {e}", host.display()))?.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !name.ends_with(".zon") || name == "monitors.zon" {
@@ -123,6 +123,10 @@ impl Desktop {
             }
         } else {
             fs::write(config.join("config.zon"), include_str!("../session.zon"))?;
+            // Only the border's colours, so that it follows the theme. Reach skips a broken one.
+            if let Ok(colors) = fs::read(host.join("colors.zon")) {
+                fs::write(config.join("colors.zon"), colors)?;
+            }
         }
         // Loaded last ("zz"): what holds for both. .env replaces the host's (its bus, its
         // BROWSER) and puts the logging xdg-open first for apps a bind starts; the host's

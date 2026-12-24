@@ -38,32 +38,67 @@ const FIREFOXES: [&str; 11] = [
 const CHROMIUMS: [&str; 9] =
     ["chromium", "chromium-browser", "chrome", "google-chrome", "google-chrome-stable", "brave", "brave-browser", "brave-bin", "vivaldi"];
 
-/// Why `run` won't start this: a browser, a mail program or Obsidian that isn't told which profile
-/// to use opens the user's own, with its sign-ins or notes.
-fn opens_own_profile(argv: &[String]) -> Option<String> {
+/// Where these keep the user's profiles below HOME, each with a link to the process that has it open.
+fn profile_locks(name: &str, home: &Path) -> Vec<PathBuf> {
+    let inside = |dirs: &[&str]| {
+        let all = dirs.iter().filter_map(|d| fs::read_dir(home.join(d)).ok()).flatten().flatten();
+        all.map(|e| e.path().join("lock")).collect()
+    };
+    match name.split('-').next().unwrap_or_default() {
+        "firefox" => inside(&[".mozilla/firefox", ".config/mozilla/firefox"]),
+        "zen" => inside(&[".zen", ".config/zen"]),
+        "librewolf" => inside(&[".librewolf", ".config/librewolf/librewolf"]),
+        "waterfox" => inside(&[".waterfox"]),
+        "floorp" => inside(&[".floorp"]),
+        "thunderbird" => inside(&[".thunderbird"]),
+        "chromium" => vec![home.join(".config/chromium/SingletonLock")],
+        "chrome" | "google" => vec![home.join(".config/google-chrome/SingletonLock")],
+        "brave" => vec![home.join(".config/BraveSoftware/Brave-Browser/SingletonLock")],
+        "vivaldi" => vec![home.join(".config/vivaldi/SingletonLock")],
+        "obsidian" => vec![home.join(".config/obsidian/SingletonLock")],
+        _ => vec![],
+    }
+}
+
+/// Why `run` can't start this: the user has the app open, and it opens a profile only once. The new
+/// window would come up on their desktop, or only say that it is already running.
+fn open_elsewhere(argv: &[String], home: &Path, ours: impl Fn(i64) -> bool) -> Option<String> {
     let (set, argv) = unwrapped(argv);
     let words: Vec<&str> = argv.iter().map(|a| a.trim_matches(['\'', '"', ';', '&'])).collect();
     let (name, args) = (name_of(words.first()?), &words[1..]);
     // As each reads it: Firefox in any case, after one dash or two and a space; Chromium only with `=`.
-    let (named, option) = if FIREFOXES.contains(&name) {
+    let named = if FIREFOXES.contains(&name) {
         let profile = |a: &str| ["-profile", "-p"].contains(&a.replacen("--", "-", 1).to_ascii_lowercase().as_str());
-        (args.windows(2).any(|w| profile(w[0]) && !w[1].is_empty() && !w[1].starts_with('-')), "--profile DIR")
+        args.windows(2).any(|w| profile(w[0]) && !w[1].is_empty() && !w[1].starts_with('-'))
     } else if CHROMIUMS.contains(&name) || name == "obsidian" {
-        (args.iter().any(|a| a.strip_prefix("--user-data-dir=").is_some_and(|dir| !dir.is_empty())), "--user-data-dir=DIR")
+        args.iter().any(|a| a.strip_prefix("--user-data-dir=").is_some_and(|dir| !dir.is_empty()))
     } else {
         return None;
     };
-    let elsewhere = set.iter().any(|v| v.strip_prefix("HOME=").is_some_and(|h| Path::new(h) != home()));
+    let elsewhere = set.iter().any(|v| v.strip_prefix("HOME=").is_some_and(|h| Path::new(h) != home));
     if named || elsewhere || args.iter().any(|a| ["--version", "-v", "--help", "-h"].contains(a)) {
         return None;
     }
+    // Firefox writes `127.0.0.1:+PID`, Chromium `HOST-PID`.
+    let holder = |lock: PathBuf| fs::read_link(lock).ok()?.to_str()?.rsplit(['+', '-']).next()?.parse::<i64>().ok();
+    let pid = profile_locks(name, home).into_iter().filter_map(holder).find(|&pid| process_identity(pid).is_ok() && !ours(pid))?;
     let instead = match name {
-        "obsidian" => "use `agent-desk obsidian`, or ".to_owned(),
-        "firefox" => "use `agent-desk browser start URL`, or ".to_owned(),
-        "thunderbird" | "thunderbird-bin" => String::new(),
-        _ => format!("use `agent-desk browser start --binary {name} URL`, or "),
+        "obsidian" => "use `agent-desk obsidian`",
+        "thunderbird" | "thunderbird-bin" => "close it there first",
+        _ if FIREFOXES.contains(&name) => "use `agent-desk browser start --signed-in URL`, which has a copy of its sign-ins",
+        _ => "close it there first",
     };
-    Some(format!("{name} would open the user's own profile, sign-ins included; {instead}give it one of its own with {option}"))
+    Some(format!("{name} is open on the user's own desktop (pid {pid}), and it opens a profile only once: the window would come up there; {instead}"))
+}
+
+/// Is PID an app of the session at ROOT? By its environment, or, as Chromium overwrites that, by its parents.
+fn in_session(root: &Path, pid: i64) -> bool {
+    let mark = format!("XDG_RUNTIME_DIR={}/session", root.display());
+    if fs::read(format!("/proc/{pid}/environ")).unwrap_or_default().split(|b| *b == 0).any(|v| v == mark.as_bytes()) {
+        return true;
+    }
+    let parent = |pid: i64| -> Option<i64> { fs::read_to_string(format!("/proc/{pid}/stat")).ok()?.rsplit(')').next()?.split_whitespace().nth(1)?.parse().ok() };
+    std::iter::successors(Some(pid), |&p| parent(p).filter(|&p| p > 1)).any(|p| p == std::process::id() as i64)
 }
 
 impl Desktop {
@@ -88,9 +123,9 @@ impl Desktop {
         if argv.is_empty() {
             bail!("run requires a command");
         }
-        // What the user picks in the pane is theirs to open, and a throwaway leaves theirs alone.
+        // What the user picks in the pane may come up on their desktop; a throwaway has a home of its own.
         if command == "run" && !user && !opts.contains_key("--throwaway") {
-            if let Some(why) = opens_own_profile(&argv) {
+            if let Some(why) = open_elsewhere(&argv, &home(), |pid| in_session(&self.root, pid)) {
                 bail!("{why}");
             }
         }
@@ -137,23 +172,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_browser_without_a_profile_is_refused() {
-        let refused = |line: &str| opens_own_profile(&strings(&line.split('|').collect::<Vec<_>>()));
-        for line in [
-            "firefox", "/usr/bin/firefox|https://x.test", "env|A=1|-u|B|/opt/zen/zen", "sh|-c|firefox", "sh|-c|exec A=1 firefox 'https://x.test' &",
-            "env|A=1|bash|-lc|librewolf", "firefox|-P", "firefox|--profile", "firefox|--profile=/tmp/p", "chromium|--user-data-dir|/tmp/p", "chromium|--user-data-dir=",
-            "brave|--profile-directory=Default", "thunderbird|-mail", "obsidian", "obsidian|obsidian://open?vault=x",
+    fn what_the_user_has_open_is_not_started_twice() {
+        let home = PathBuf::from(format!("/tmp/agent-desk-open-{}", std::process::id()));
+        let (me, gone) = (std::process::id(), 1 << 30);
+        for (dir, lock, to) in [
+            (".config/mozilla/firefox/a.default", "lock", format!("127.0.0.1:+{me}")), (".zen/b", "lock", format!("127.0.0.1:+{me}")), (".thunderbird/c", "lock", format!("127.0.0.1:+{me}")),
+            (".config/chromium", "SingletonLock", format!("my-host-{me}")), (".config/obsidian", "SingletonLock", format!("my-host-{me}")),
+            (".librewolf/d", "lock", format!("127.0.0.1:+{gone}")),
         ] {
-            assert!(refused(line).is_some_and(|why| why.contains("the user's own profile")), "{line}");
+            fs::create_dir_all(home.join(dir)).unwrap();
+            std::os::unix::fs::symlink(to, home.join(dir).join(lock)).unwrap();
+        }
+        let refused = |line: &str| open_elsewhere(&strings(&line.split('|').collect::<Vec<_>>()), &home, |_| false);
+        for line in [
+            "firefox", "/usr/bin/firefox|https://x.test", "env|A=1|-u|B|/opt/zen/zen", "zen-browser", "sh|-c|firefox", "sh|-c|exec A=1 firefox 'https://x.test' &",
+            "env|A=1|bash|-lc|thunderbird", "firefox|-P", "firefox|--profile", "firefox|--profile=/tmp/p", "chromium|--user-data-dir|/tmp/p", "chromium|--user-data-dir=",
+            "thunderbird|-mail", "obsidian", "obsidian|obsidian://open?vault=x",
+        ] {
+            assert!(refused(line).is_some_and(|why| why.contains("open on the user's own desktop")), "{line}");
         }
         for line in [
             "firefox|--profile|/tmp/p", "firefox|-P|work", "env|A=1|firefox|--no-remote|--marionette|-profile|/tmp/p|about:blank", "firefox|--version",
             "sh|-c|firefox --profile \"/tmp/p\" x", "env|HOME=/tmp/h|firefox", "sh|-c|HOME=/tmp/h exec firefox", "chromium|--user-data-dir=/tmp/p", "obsidian|--user-data-dir=/tmp/p",
             "kitty", "kitty|firefox", "gimp|/tmp/firefox", "/tmp/firefox/run.sh", "firefox-notes", "sh|-c|echo firefox", "sh|-c|cat ~/chromium", "env", "env|A=1", "sh|-c|", "sh",
+            "librewolf", "waterfox", "brave", // left over from a crash, and not open at all
         ] {
             assert_eq!(refused(line), None, "{line}");
         }
-        assert!(refused("firefox").unwrap().contains("browser start URL") && refused("brave").unwrap().contains("--binary brave URL"));
-        assert!(refused("obsidian").unwrap().contains("agent-desk obsidian") && !refused("thunderbird").unwrap().contains("browser start"));
+        assert_eq!(open_elsewhere(&strings(&["firefox"]), &home, |pid| pid == me as i64), None, "open here is no reason");
+        assert!(refused("zen").unwrap().contains("--signed-in") && refused("obsidian").unwrap().contains("agent-desk obsidian") && !refused("thunderbird").unwrap().contains("browser start"));
+        assert!(in_session(Path::new("/nowhere"), me as i64) && !in_session(Path::new("/nowhere"), 1));
+        remove_tree(&home).unwrap();
     }
 }

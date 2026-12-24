@@ -183,14 +183,18 @@ double-clicked file, goes to a log (`opened`) and not to your browser or Obsidia
 start on their real profiles. To see a file, `run` a viewer on it. An app you pick yourself, as in
 a file manager's Open With, does start.
 
-**Your own profiles.** `run` refuses Firefox, Zen, LibreWolf, Waterfox, Floorp, Thunderbird,
-Chromium, Chrome, Brave, Vivaldi and Obsidian unless the command names a profile (`--profile DIR` or
-`-P NAME`; `--user-data-dir=DIR` for Chromium and Obsidian): they would open yours, sign-ins
-included, or hand over to the one you have open. Use `browser start`, `obsidian`, or a profile of
-its own. It sees through `env VAR=x`, `sh -c` and full paths, not through other wrappers, and it
-can't know every app: Signal, Discord, VS Code and other Electron apps do open your own profile, so
-give those `--user-data-dir=DIR` too. A `--throwaway` app may read your profile, but doesn't change
-it. What you start yourself in the pane is not refused.
+**Your own apps.** `run` starts anything, on your real profiles. Firefox, Chromium, Thunderbird,
+Obsidian and programs like them open a profile only once. While you have yours open, `run` says so
+instead, because the window would come up on your desktop. For websites use
+`browser start --signed-in`, which has a copy of your sign-ins; for notes, `obsidian`. The keyring
+is out of reach here, so a Chromium that locked its cookies with it starts signed out, and may drop
+those cookies for good: give it `--user-data-dir=DIR`.
+
+**Keys and passwords.** Secret fields are never filled, and listings leave out what they hold.
+Whatever prints text (`browser`, `controls`, `text`, `ocr`, `clip get`, `logs`) shows `[hidden key]`
+for private keys and for tokens with a known look: GitHub, GitLab, OpenAI, Anthropic, AWS, Google,
+Slack, Stripe, npm and the like, and JSON web tokens. It can't know others, and a screenshot shows
+all that is on the screen. `AGENT_DESK_SECRET_FIELDS=allow` turns both off.
 
 **Throwaway home.** `run --throwaway` lets an app read your real home while its writes land in the
 session's runtime directory. `changes PID` lists them and `stop` deletes them. Only the home is
@@ -297,8 +301,9 @@ not found, stale or ambiguous, 4 for refused until `--confirmed`.
 | `~/.config/agent-desk-mimeapps.list`, `~/.local/share/agent-desk/opened`, `~/.local/share/applications/agent-desk-opened.desktop` | Written by `start`; what makes `opened` work. Apps outside a session ignore them |
 | `~/.cache/agent-desk/wayvnc-compat/`, `~/.cache/agent-desk/river/` | The private WayVNC and river |
 
-**Window manager.** Sessions don't read your Reach config. They use a built-in one with
-click-to-focus, no gaps, borders or rules, and a few binds: Super+1..9, Super+Shift+1..9,
+**Window manager.** Sessions don't read your Reach config, only its `colors.zon`, at `start`: the
+window with the keys has a border in your theme's colour where it meets another. The config is a
+built-in one with click-to-focus, no rules, and a few binds: Super+1..9, Super+Shift+1..9,
 Super+Tab for a terminal, focus, zoom, float, fullscreen, close. Every other chord reaches
 the app. `start --real-config` uses a copy of `~/.config/reach/*.zon` instead, to test Reach
 itself or a bind of yours. With it, binds that start an app (Zen, Signal) start it on its

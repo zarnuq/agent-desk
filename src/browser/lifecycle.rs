@@ -14,12 +14,15 @@ use serde_json::{json, Value};
 use super::engine::{is_chromium, targets, unpacked_id, ChromeDriver, Engine, Marionette};
 use super::page::path_name;
 use super::text::*;
-use super::{scripts, Browser};
+use super::{scripts, signed_in, Browser};
 use crate::cli::usage;
 use crate::util::*;
 
 pub const LOAD_MS: u64 = 40_000; // a dev server's first answer can take half a minute
 const DEFAULT_PORT: u16 = 2899; // other workers use Marionette's 2828+N on the same desktop
+
+/// What the profiles with a copy of the user's sign-ins are called.
+const SIGNED_IN: &str = "signed-in-";
 
 const USER_JS: &str = "// agent-desk: rewritten on every start";
 
@@ -43,6 +46,8 @@ pub struct Launch<'a> {
     pub extensions: &'a [PathBuf],
     /// What pages are told to look like, whatever the desktop is: light or dark.
     pub scheme: Option<&'a str>,
+    /// In a profile with a copy of the user's sign-ins.
+    pub signed_in: bool,
 }
 
 /// What a control's number stood for when it was last printed: its role, its name, and the row it is in where
@@ -230,7 +235,12 @@ impl Browser {
 
     /// What it said, and whether a browser was already running.
     pub fn start(&mut self, want: Launch) -> Result<(String, bool)> {
-        let Launch { profile, binary, plain, url, extensions, scheme } = want;
+        let Launch { mut profile, binary, plain, url, extensions, scheme, signed_in } = want;
+        if signed_in && profile.is_some() {
+            return usage("--signed-in has a profile of its own: leave out --profile");
+        }
+        let own = signed_in.then(|| signed_in::own(&home(), binary)).transpose()?;
+        let binary = binary.or(own.as_ref().map(|(command, _)| command.as_str()));
         if !self.running() && self.pid() != 0 {
             self.end_driver();
             self.info = json!({}); // it died without `browser stop`: its browser and profile are no default
@@ -248,10 +258,11 @@ impl Browser {
         let mut wanted: Vec<String> = extensions.iter().map(|e| e.display().to_string()).collect();
         wanted.sort();
         let recolour = running && scheme.is_some_and(|s| self.info["scheme"] != s);
-        // The same page again, if only its colours were to change.
-        let shown = Some(self.state.url.clone()).filter(|u| recolour && url.is_none() && !u.is_empty());
-        if recolour || (running && ((!wanted.is_empty() && json!(wanted) != self.info["extensions"]) || self.plain_run() != plain)) {
-            if recolour && wanted.is_empty() {
+        let sign_in = signed_in && !(running && self.has_sign_ins());
+        // The same page again, if only its colours or its sign-ins were to change.
+        let shown = Some(self.state.url.clone()).filter(|u| (recolour || (running && sign_in)) && url.is_none() && !u.is_empty());
+        if recolour || (running && sign_in) || (running && ((!wanted.is_empty() && json!(wanted) != self.info["extensions"]) || self.plain_run() != plain)) {
+            if (recolour || sign_in) && wanted.is_empty() {
                 wanted = self.info["extensions"].as_array().into_iter().flatten().filter_map(|e| Some(e.as_str()?.to_owned())).collect();
             }
             self.stop()?; // extensions load, and colours are chosen, at startup only
@@ -279,6 +290,11 @@ impl Browser {
         }
         let binary = binary.unwrap_or(self.binary()).to_owned();
         let chromium = is_chromium(&binary);
+        if let Some((_, theirs)) = own.as_ref().filter(|_| sign_in) {
+            let ours = session_state(&self.root).join(format!("{SIGNED_IN}{}", binary_name(&binary)));
+            signed_in::copy(theirs, &ours)?;
+            profile = Some(ours);
+        }
         let last = Some(get_str(&self.info, "profile")).filter(|p| !p.is_empty() && self.chromium() == chromium).map(PathBuf::from);
         let profile = profile.or(last).unwrap_or_else(|| default_profile(&self.root, chromium));
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&profile)?;
@@ -291,10 +307,16 @@ impl Browser {
         self.info["scheme"] = json!(scheme);
         self.save_info()?;
         let said = said + &scheme.map(|s| format!("\npages see a {s} desktop")).unwrap_or_default();
+        let said = said + if sign_in { "\nsigned in where the user is, as of now; no saved passwords" } else { "" };
         if chromium && !plain {
             self.drawn();
         }
         Ok((said, false))
+    }
+
+    /// Does it work with the user's sign-ins?
+    pub fn has_sign_ins(&self) -> bool {
+        binary_name(get_str(&self.info, "profile")).starts_with(SIGNED_IN)
     }
 
     /// Until the page has had two frames. river ends the whole session when a window closes that it never

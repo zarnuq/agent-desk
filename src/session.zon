@@ -4,11 +4,15 @@
 // no Alt or bare-key binds, no host apps, no quit (`agent-desk stop` does that).
 // Super+1..9 and Super+Shift+1..9 (view, send) are built into Reach.
 .{
-    // A parked pointer must not steal focus; windows fill the output.
+    // A parked pointer must not steal focus.
     .sloppy_focus = false,
     .outer_gap = 0,
-    .inner_gap = 0,
-    .border_thickness = 0,
+    // Shows which window has the keys, only on the sides it shares with another: one window
+    // alone fills the output. The host's colors.zon, if there is one, is copied over these.
+    .inner_gap = 5,
+    .border_thickness = 5,
+    .border_active = 0xcba6f7,
+    .border_inactive = 0x45475a,
     .mfact = 0.6,
 
     .binds = .{

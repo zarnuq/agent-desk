@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::cli::{usage, Parsed};
 use crate::util::*;
+use crate::words::hide_keys;
 use crate::{vision, watch};
 
 /// The last `n` lines of a log, ending in a newline.
@@ -296,7 +297,7 @@ pub fn logs(p: &Parsed) -> Result<i32> {
     };
     let n = p.i64("--tail")?.unwrap_or(40).max(1) as usize;
     let text = fs::read(&path)?;
-    print!("{}", tail_lines(&String::from_utf8_lossy(&text), n));
+    print!("{}", hide_keys(&tail_lines(&String::from_utf8_lossy(&text), n)));
     if p.flag("--follow") {
         let pid = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("app-")).and_then(|s| s.parse().ok()).unwrap_or(0);
         follow(&path, text.len(), pid)?;

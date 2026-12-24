@@ -13,6 +13,7 @@ mod format;
 mod lifecycle;
 mod page;
 mod scripts;
+mod signed_in;
 mod table;
 mod text;
 
@@ -77,7 +78,7 @@ pub struct Browser {
 
 /// Print what a verb found before it fails.
 fn show(text: &str) {
-    println!("{text}");
+    println!("{}", hide_keys(text));
     let _ = std::io::stdout().flush();
 }
 
@@ -172,7 +173,7 @@ fn carry_out(args: &[String]) -> Result<()> {
     if matches!(verb.name, "start" | "stop" | "status" | "signin") {
         let out = b.offline(verb.name, &p);
         b.close();
-        println!("{}", out?);
+        println!("{}", hide_keys(&out?));
         return Ok(());
     }
     b.connect()?;
@@ -202,7 +203,7 @@ fn carry_out(args: &[String]) -> Result<()> {
         b.hook(); // and in the page it led to
     }
     b.close();
-    println!("{}", out?);
+    println!("{}", hide_keys(&out?));
     Ok(())
 }
 
@@ -303,7 +304,8 @@ impl Browser {
                 let plain = p.flag("--plain");
                 let extensions: Vec<PathBuf> = p.each("--extension").into_iter().map(expand).collect();
                 let (profile, binary, scheme) = (p.value("--profile").map(expand), p.value("--binary"), p.value("--scheme"));
-                let (said, running) = self.start(Launch { profile, binary, plain, url: url.as_deref(), extensions: &extensions, scheme })?;
+                let signed_in = p.flag("--signed-in");
+                let (said, running) = self.start(Launch { profile, binary, plain, url: url.as_deref(), extensions: &extensions, scheme, signed_in })?;
                 match url {
                     Some(url) if running && !plain => {
                         self.connect()?;
@@ -422,7 +424,15 @@ impl Browser {
                 self.answer(accept, p.value("--text"), confirmed)
             }
             "js" => {
-                let text = self.js(word, json!([]))?.to_string();
+                let mut text = self.js(word, json!([]))?.to_string();
+                // A cookie is as good as a password where the user is signed in.
+                if self.has_sign_ins() && std::env::var("AGENT_DESK_SECRET_FIELDS").as_deref() != Ok("allow") {
+                    for c in self.cmd("WebDriver:GetCookies", json!({})).unwrap_or_default().as_array().into_iter().flatten() {
+                        if let Some(value) = c["value"].as_str().filter(|v| v.len() >= 8) {
+                            text = text.replace(value, "[hidden cookie]");
+                        }
+                    }
+                }
                 if text == "null" && !word.contains("return") {
                     eprintln!("(null: the script has no `return`)");
                 }

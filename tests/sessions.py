@@ -6,8 +6,10 @@
 Each part starts sessions of its own, so they run side by side. AGENT_DESK_BIN
 is the binary under test, else this checkout's release build.
 """
+import http.server
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -460,19 +462,14 @@ def check_run(name, kitty, tmp):
     # Never the real ones: every way to start them here finds these first.
     fakes = tmp / 'fakes'
     fakes.mkdir()
-    for n in ('firefox', 'chromium', 'obsidian', 'thunderbird'):
+    for n in ('firefox', 'waterfox'):
         (fakes / n).write_text('#!/bin/sh\necho "started: $*"\n')
         (fakes / n).chmod(0o755)
     found = ('env', f'PATH={fakes}:/usr/bin')
-    for args, right in (([fakes / 'firefox'], 'browser start URL'), ([*found, 'firefox', 'https://x.test'], 'browser start URL'),
-                        ([*found, 'sh', '-c', 'exec firefox x'], 'browser start URL'), ([fakes / 'chromium', '--incognito'], 'browser start --binary chromium URL'),
-                        ([fakes / 'obsidian'], 'agent-desk obsidian'), ([fakes / 'thunderbird'], '--profile DIR'), (['--offline', '--', fakes / 'firefox'], 'browser start URL')):
-        c, said = code(*s, 'run', *args)
-        check(f'{" ".join(map(str, args)).replace(str(fakes), "")}: the user\'s own profile is refused, with the way to do it', c == 1 and "the user's own profile" in said and right in said)
-    for args in ([fakes / 'firefox', '--profile', tmp / 'p'], [fakes / 'chromium', f'--user-data-dir={tmp}/p'], ['--throwaway', '--', fakes / 'firefox'], [*found, 'echo', 'firefox']):
+    for args in ([fakes / 'waterfox'], [*found, 'sh', '-c', 'exec waterfox x'], [fakes / 'firefox', '--profile', tmp / 'p'], ['--throwaway', '--', fakes / 'firefox']):
         app = desk(*s, 'run', *args).strip()
         desk(*s, 'wait', 'exit', app)
-        check('a profile of its own, or a throwaway, is not', 'started:' in desk(*s, 'logs', app) or args[-1] == 'firefox')
+        check(f'{args[-1]}: a browser of the user starts', 'started:' in desk(*s, 'logs', app))
     app = desk(*s, 'run', fakes / 'firefox', AGENT_DESK_AS_USER='1').strip()
     desk(*s, 'wait', 'exit', app)
     check('nor is what the user starts from the pane', 'started:' in desk(*s, 'logs', app))
@@ -665,7 +662,8 @@ def part_two(tmp, reach):
     check('shot writes relative to the caller', all((tmp / f'{n}.png').exists() for n in (A, B)))
 
     config = {n: sorted(p.name for p in (BASE / 'sessions' / n / 'config/reach').iterdir()) for n in (A, B)}
-    check('the host Reach config is not copied', config == {n: ['config.zon', 'zz-agent-desk.zon'] for n in (A, B)}
+    colours = ['colors.zon'] * (Path(ENV.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'reach/colors.zon').exists()
+    check('of the host Reach config only the colours are copied', config == {n: [*colours, 'config.zon', 'zz-agent-desk.zon'] for n in (A, B)}
           and (BASE / 'sessions' / A / 'config/reach/config.zon').read_text() == (ROOT / 'src/session.zon').read_text())
     desk('-s', B, 'run', '--wait-window', 'rawkeys', '--', *KITTY, '--title', 'rawkeys', 'sh', '-c', f'stty raw -echo; exec cat > {tmp}/raw')
     time.sleep(.3)
@@ -992,6 +990,61 @@ def part_two_browsers(tmp, reach):
     desk('-s', both, 'browser', 'stop', ok=None)
 
 
+def check_signed_in(tmp, reach, binary, profiles):
+    """A's browser is the user's, open and signed in; B's starts with a copy."""
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            signed = 'sid=secret-cookie-77' in self.headers.get('Cookie', '')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            if self.path == '/login':
+                self.send_header('Set-Cookie', 'sid=secret-cookie-77; Max-Age=9999; HttpOnly')
+                self.send_header('Set-Cookie', 'seen=visible-cookie-88; Max-Age=9999')
+            self.end_headers()
+            self.wfile.write(f'<title>site</title><p>{"signed in" if signed else "who are you"}</p><p>token ghp_a1B2c3D4e5F6g7H8i9J0k1L2</p>'.encode())
+
+        def log_message(self, *_):
+            pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    site = f'http://127.0.0.1:{server.server_port}'
+    start(f'{A},{B}', reach, tmp)
+    a, b = ('-s', A, 'browser'), ('-s', B, 'browser')
+    desk(*a, 'start', '--binary', binary, f'{site}/login')
+    desk(*a, 'js', "localStorage.setItem('who', 'user'); return 1")
+    theirs = Path(json.loads((BASE / 'sessions' / A / 'browser.json').read_text())['profile'])
+    home = tmp / 'home' / profiles
+    home.mkdir(parents=True)
+    (home / 'installs.ini').write_text(f'[4F96]\nDefault={theirs}\n')
+    (theirs / 'logins.json').write_text('{"saved": "passwords"}')
+    as_user = {'HOME': str(tmp / 'home')}
+    desk(*b, 'start', '--binary', binary, site)
+    check('a browser of its own is signed in nowhere', 'who are you' in desk(*b, 'read'))
+    # The user's browser writes a cookie within a second or so, and a site's storage within five.
+    until('--signed-in: it is, while the user has theirs open', lambda: (desk(*b, 'stop'), desk(*b, 'start', '--signed-in', '--binary', binary, site, **as_user), desk(*b, 'read'))[2].count('signed in'))
+    until("with what the site kept", lambda: desk(*b, 'js', "return localStorage.getItem('who')").strip() == '"user"' or (desk(*b, 'stop'), desk(*b, 'start', '--signed-in', '--binary', binary, site, **as_user), False)[2])
+    ours = Path(json.loads((BASE / 'sessions' / B / 'browser.json').read_text())['profile'])
+    check('in a profile of its own, without saved passwords', ours.name == f'signed-in-{binary}' and not (ours / 'logins.json').exists() and (theirs / 'logins.json').exists())
+    said = desk(*b, 'js', 'return document.cookie')
+    check('a cookie is not told', 'visible-cookie' not in said and '[hidden cookie]' in said)
+    check('nor a key on the page', 'a1B2c3D4' not in desk(*b, 'read') and '[hidden key]' in desk(*b, 'read'))
+    check('unless asked for', 'a1B2c3D4' in desk(*b, 'read', AGENT_DESK_SECRET_FIELDS='allow'))
+    said = desk(*b, 'start', '--scheme', 'dark')
+    check('another start keeps them', 'signed in' in desk(*b, 'read') and f'signed-in-{binary}' in desk(*b, 'status'))
+    desk(*b, 'stop')
+    desk(*b, 'start', '--binary', binary, site)
+    check('and a plain one after it is its own again', 'who are you' in desk(*b, 'read'))
+    server.shutdown()
+
+
+def part_signed_in(binary, profiles):
+    def part(tmp, reach):
+        if not shutil.which(binary):
+            return print(f'skipped {binary}: not installed')
+        check_signed_in(tmp, reach, binary, profiles)
+    return part
+
+
 def part_binary(binary):
     def part(tmp, reach):
         if not (shutil.which(binary) and (binary == 'firefox' or shutil.which('chromedriver'))):
@@ -1002,6 +1055,29 @@ def part_binary(binary):
         if binary == 'chromium':
             check_chromium(A, tmp)
     return part
+
+
+def check_looks(name, tmp):
+    """The window with the keys has a border in the colour of the user's theme."""
+    s = ('-s', name)
+    windows, whole = lambda: json.loads(desk(*s, 'windows', '--json'))['windows'], status(name)
+    check('one window alone fills the desktop', [(w['width'], w['height']) for w in windows()] == [(whole['width'], whole['height'])])
+    for title in ('two', 'three'):
+        desk(*s, 'run', '--wait-window', title, '--', *KITTY, '--title', title, 'sleep', '1000')
+    host = Path(ENV.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'reach/colors.zon'
+    config = host if host.exists() else Path(__file__).parent.parent / 'src/session.zon'
+    active, inactive = (bytes.fromhex(re.search(rf'border_{k} = 0x(\w+)', config.read_text())[1]) for k in ('active', 'inactive'))
+
+    def colours(at):
+        desk(*s, 'shot', tmp / 'border.png')
+        raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', tmp / 'border.png', '-vf', f'crop=1:{whole["height"]}:{at}:0', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True, check=True).stdout
+        return raw[30:33], raw[-33:-30]
+    main = max(windows(), key=lambda w: w['width'] * w['height'])
+    edge = main['x'] + main['width'] + 2
+    desk(*s, 'focus', main['id'])
+    until('the focused window has a border in the colour of the theme', lambda: colours(edge) == (active, active))
+    desk(*s, 'focus', next(w['id'] for w in windows() if w['id'] != main['id']))
+    until('only along the window that has the keys', lambda: sorted(colours(edge)) == sorted((active, inactive)))
 
 
 def check_record(name, tmp):
@@ -1041,9 +1117,11 @@ PARTS = {
     'native': on_one(check_native, KITTY),
     'run': on_one(check_run, KITTY),
     'record': on_one(check_record),
+    'looks': on_one(check_looks),
     'outdated': on_one(check_outdated),
 }
-BROWSER_PARTS = {'two-browsers': part_two_browsers, 'firefox': part_binary('firefox'), 'chromium': part_binary('chromium')}
+BROWSER_PARTS = {'two-browsers': part_two_browsers, 'signed-in': part_signed_in('firefox', '.mozilla/firefox'), 'signed-in-zen': part_signed_in('zen-browser', '.zen'),
+                 'firefox': part_binary('firefox'), 'chromium': part_binary('chromium')}
 
 
 if __name__ == '__main__':

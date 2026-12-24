@@ -23,6 +23,11 @@ ambiguous or timed out, 4 refused by a guard.
 
 - **Profile:** each session has its own, and it keeps its cookies. `browser stop` closes the
   browser cleanly; killing it can lose a sign-in.
+- **As you:** `start --signed-in` begins with a copy of the sign-ins in your own Zen, Firefox or
+  LibreWolf (the one used last, or `--binary`), which may stay open. It copies cookies and what
+  sites keep, not saved passwords, cards, certificates, Sync, history or extensions. The copy is as of
+  that start, in a profile of its own; the next `start --signed-in` takes a new one. Signing out in it
+  ends the sign-in in yours as well, since they are the same one.
 - **Signing in:** Google and Cloudflare refuse automated browsers. `signin URL` restarts the
   browser without automation, asks you to sign in under Take over, then restarts it.
 - **Chromium:** `start --binary chromium` uses it instead of Firefox, with the same commands.
@@ -162,6 +167,6 @@ service workers are untouched.
 | --- | --- |
 | `AGENT_DESK_BROWSER_PORT` (or `--port`) | Control port for `start`; default 2899 for `main`, a free one for other sessions. `start` refuses a port in use. The other commands use the port their session's browser was started with; `--port` names another |
 | `AGENT_DESK_CHROMEDRIVER` | chromedriver to use, else `PATH`, else grabbit's |
-| `AGENT_DESK_SECRET_FIELDS=allow` | Allow typing into secret fields |
+| `AGENT_DESK_SECRET_FIELDS=allow` | Allow typing into secret fields, and print keys, tokens and (with `--signed-in`) cookie values instead of `[hidden …]` |
 
 The session's history names what was pressed or filled, never the values typed.

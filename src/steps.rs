@@ -14,6 +14,7 @@ use crate::cli::{self, missing, split_words, usage, Parsed};
 use crate::util::*;
 use crate::waits::{state_word, wait_state, window_list};
 use crate::vision::image_path;
+use crate::words::hide_keys;
 use crate::{look, run, vision, watch};
 
 /// A step of `do`: where it was written, for one with a mistake, and its words.
@@ -189,7 +190,7 @@ pub fn look(p: &Parsed) -> Result<i32> {
         look::remember(&runtime(), &seen.frame)?; // a bystander's look must not use up the agent's
     }
     if let (true, Some(image)) = (p.flag("--text"), &seen.image) {
-        println!("{}", vision::read_image(image, 6)?);
+        println!("{}", hide_keys(&vision::read_image(image, 6)?));
     }
     Ok(0)
 }
@@ -337,7 +338,7 @@ pub fn clip(p: &Parsed) -> Result<i32> {
     if let Some(path) = stdin {
         let _ = fs::remove_file(path);
     }
-    print!("{}", get_str(&result?, "output"));
+    print!("{}", hide_keys(get_str(&result?, "output")));
     Ok(0)
 }
 
