@@ -49,6 +49,7 @@ pub fn command(address: &str, root: &Path, front: Option<(String, String)>, name
     let file = root.join("controls.json");
     let (app, confirmed) = (p.value("--app"), p.flag("--confirmed"));
     let mut s = Session { desk: Desk::open(address)?, numbers: Numbers::load(&file), app, confirmed, out: String::new() };
+    s.desk.focus = front.clone();
     let found = s.desk.controls(app)?;
     let (windows, texts) = (s.desk.windows.clone(), s.desk.texts.clone());
     let usable = |c: &Control| !c.actions.is_empty() || c.selects.is_some();
@@ -57,7 +58,7 @@ pub fn command(address: &str, root: &Path, front: Option<(String, String)>, name
         "fill" => s.fill_all(&p.rest, &found),
         _ => {
             // An app that shows no controls would go unnoticed behind the ones that do.
-            let mute = front.filter(|(_, title)| app.is_none() && !s.desk.windows.iter().any(|w| w.front || w.title == squeeze(title)));
+            let mute = front.filter(|_| app.is_none() && !s.desk.windows.iter().any(|w| w.front));
             if let Some((id, title)) = mute.filter(|_| !found.is_empty()) {
                 s.say(format!("{id} {}, the window in front, shows none: use look. Behind it:", quote(&title)));
             }
@@ -150,7 +151,7 @@ mod tests {
 
     #[test]
     fn a_press_nobody_answered_may_have_happened() {
-        let desk = Desk { bus: Bus::deaf(), apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], texts: vec![], until: 0.0 };
+        let desk = Desk { bus: Bus::deaf(), focus: None, apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], texts: vec![], until: 0.0 };
         let numbers = Numbers { file: Path::new("/dev/null"), last: 0, refs: vec![] };
         let mut s = Session { desk, numbers, app: None, confirmed: false, out: String::new() };
         s.press(&Control { actions: vec!["Set Focus".into(), "Press".into()], ..control("Send", 1) }, None).unwrap();

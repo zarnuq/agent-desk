@@ -478,16 +478,33 @@ def check_run(name, kitty, tmp):
     check('nor is what the user starts from the pane', 'started:' in desk(*s, 'logs', app))
 
 
+BEHIND = """import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk
+w = Gtk.Window(title='behind')
+w.add(Gtk.Button(label='Page button'))
+w.show_all()
+Gtk.main()
+"""
+
+
 def check_chromium(name, tmp):
     if not shutil.which('chromium'):
         return print('skip chromium is not installed')
     s = ('-s', name)
+    behind = desk(*s, 'run', '--wait-window', 'behind', '--', '/usr/bin/python3', '-c', BEHIND).split()[0]
     (tmp / 'typing.html').write_text(PAGE % json.dumps(TYPED), encoding='utf-8')
     pid = desk(*s, 'run', '--wait-window', 'typing', '--', 'chromium', f'--user-data-dir={tmp}/chromium', '--no-first-run',
                '--no-default-browser-check', f'file://{tmp}/typing.html').split()[0]
-    until('controls sees into a Chromium page', lambda: "'Page button'" in desk(*s, 'controls', '--find', 'page'))
+    until('controls sees into a Chromium page', lambda: desk(*s, 'controls', '--find', 'page').count("'Page button'") == 2)
     desk(*s, 'type', '--', TYPED)
     until('long text arrives as typed', lambda: f'typed {len(TYPED)} right' in desk(*s, 'windows'))
+    # Chromium never tells the bus that its window is active; Reach knows.
+    said = desk(*s, 'controls')
+    check('with its window in front, first', said.startswith('Chromium:') and 'shows none' not in said)
+    c, said = code(*s, 'press', 'Page button')
+    check('and a name that two apps have means the one in front', c == 0 and 'match' not in said)
+    desk(*s, 'kill', behind)
     desk(*s, 'kill', pid)
     desk(*s, 'wait', 'exit', pid)
 

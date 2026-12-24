@@ -224,6 +224,8 @@ pub(super) struct Desk {
     pub(super) windows: Vec<Rc<Window>>,
     /// And their labels.
     pub(super) texts: Vec<Text>,
+    /// App id and title of the window that has the focus, as Reach tells them.
+    pub(super) focus: Option<(String, String)>,
     pub(super) until: f64,
 }
 
@@ -233,7 +235,7 @@ pub(super) fn number_text(n: f64) -> String {
 
 impl Desk {
     pub(super) fn open(address: &str) -> Result<Desk> {
-        let mut d = Desk { bus: Bus::connect(address)?, apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], texts: vec![], until: 0.0 };
+        let mut d = Desk { bus: Bus::connect(address)?, apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], texts: vec![], focus: None, until: 0.0 };
         d.find_apps()?;
         Ok(d)
     }
@@ -583,6 +585,15 @@ impl Desk {
                 name_by_content(&mut seen);
                 let mut window: Vec<usize> = Vec::with_capacity(seen.len()); // of each: the child of the app it is under
                 let mut front: Vec<bool> = seen.iter().map(|s| s.is(State::Active)).collect();
+                // Chromium and Electron never call a window active. A title can be the one from
+                // before the page loaded, so an app's only window goes by the app's name too.
+                if let Some((id, title)) = self.focus.as_ref().filter(|_| !front.contains(&true)) {
+                    let tops: Vec<usize> = (0..seen.len()).filter(|&i| seen[i].parent == 0).collect();
+                    let titled = tops.iter().find(|&&i| squeeze(&seen[i].name) == squeeze(title));
+                    if let Some(&i) = titled.or(tops.first().filter(|_| tops.len() == 1 && a.is(id))) {
+                        front[i] = true;
+                    }
+                }
                 for (i, s) in seen.iter().enumerate() {
                     window.push(match s.parent {
                         usize::MAX | 0 => i,

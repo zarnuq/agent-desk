@@ -193,6 +193,8 @@ shows as "you".
   either. libadwaita and Qt Quick draw a dialog inside its window; it counts as one of its own.
 - An exact name wins, then one that differs in case or punctuation, then whole words in the window
   in front. Half a word only gets a hint: `press Out` once pressed "Output".
+- Chromium and Electron never call their window active, so where an app has no active window, the
+  one Reach says has the focus is in front (`Desk::focus`).
 - `Control::minor` marks what repeats the control it is in or around, or can do nothing. Only
   `--all` lists it, and a name means it only when nothing else has that name.
 - Selecting gives the focus too, as a click does. Without it, LibreOffice marked C2 and typed into
