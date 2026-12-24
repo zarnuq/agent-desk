@@ -24,6 +24,8 @@ const MAX_DEPTH: usize = 60;
 const PATIENCE: f64 = 1.0;
 const USUAL: &[&str] = &["click", "press", "activate", "toggle", "open", "jump", "select", "doDefault", "showMenu"];
 const CHECKS: &[&str] = &["check box", "toggle button", "check menu item", "switch", "radio button", "radio menu item"];
+/// What GTK 4 offers on every label, window and list row.
+const ALWAYS: &[&str] = &["clipboard.", "selection.", "link.", "menu.", "text.", "window.", "default.", "listitem.scroll-to"];
 /// On top of the browser's list: a file manager or an editor loses data in these words.
 const LOSES: &[&str] = &[
     "trash", "don't save", "don’t save", "dont save", "without saving", "overwrite", "replace", "format", "reset", "revert", "uninstall",
@@ -52,6 +54,7 @@ const ACTION: &str = "org.a11y.atspi.Action";
 const VALUE: &str = "org.a11y.atspi.Value";
 const TEXT: &str = "org.a11y.atspi.Text";
 const EDITABLE: &str = "org.a11y.atspi.EditableText";
+const SELECTION: &str = "org.a11y.atspi.Selection";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -124,6 +127,8 @@ struct Control {
     value: Option<String>,
     states: Vec<&'static str>,
     actions: Vec<String>,
+    /// A drop-down whose choice can be set without opening it.
+    chooses: bool,
 }
 
 impl Control {
@@ -132,7 +137,7 @@ impl Control {
     }
 
     fn takes_a_value(&self) -> bool {
-        self.is("editable") || CHECKS.contains(&self.role.as_str()) || matches!(self.role.as_str(), "spin button" | "slider")
+        self.is("editable") || self.chooses || CHECKS.contains(&self.role.as_str()) || matches!(self.role.as_str(), "spin button" | "slider")
     }
 
     fn label(&self) -> String {
@@ -374,7 +379,7 @@ impl Desk {
     fn controls_of(&mut self, app: &App, seen: &mut [Seen]) -> Result<bool> {
         let kind = |s: &Seen| {
             let number = s.has(VALUE) && matches!(s.role.as_str(), "spin button" | "slider");
-            (s.is(State::Editable), number, s.has(ACTION))
+            (s.is(State::Editable), number, s.has(ACTION) || CHECKS.contains(&s.role.as_str()))
         };
         let usable: Vec<usize> = (0..seen.len()).filter(|&i| matches!(kind(&seen[i]), (true, ..) | (_, true, _) | (.., true))).collect();
         let mut asked = Vec::new();
@@ -395,7 +400,7 @@ impl Desk {
             let s = &seen[i];
             let (editable, number, acts) = kind(s);
             let actions = if acts { got[0].as_i64().unwrap_or(0).clamp(0, 50) } else { 0 };
-            if !editable && !number && actions == 0 {
+            if !editable && !number && actions == 0 && !CHECKS.contains(&s.role.as_str()) {
                 continue;
             }
             calls.extend((0..actions).map(|a| s.node.call(ACTION, "GetName", vec![Arg::I(a as i32)])));
@@ -404,16 +409,21 @@ impl Desk {
                 calls.push(s.node.call(TEXT, "GetText", vec![Arg::I(0), Arg::I(got[2].as_i64().unwrap_or(0).min(200) as i32)]));
             }
             let description = got[3].as_str().unwrap_or_default().to_owned();
-            if s.name.is_empty() && description.is_empty() {
+            if (s.name.is_empty() && description.is_empty()) || s.role == "combo box" {
                 unnamed.push(i);
             }
             plan.push((i, actions as usize, number.then(|| got[1].as_f64()).flatten(), reads, description));
         }
         let mut labels = self.labels(seen, &unnamed)?;
+        let combos: Vec<usize> = plan.iter().map(|p| p.0).filter(|&i| seen[i].role == "combo box" && seen[i].has(SELECTION)).collect();
+        let mut chosen = self.chosen(seen, &combos)?;
         let mut more = self.ask(&calls)?.into_iter().map(|r| r.value().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default());
         for (i, actions, number, reads, description) in plan {
             let actions: Vec<String> = more.by_ref().take(actions).collect();
             let text = if reads { more.next() } else { None };
+            if !actions.is_empty() && !reads && number.is_none() && actions.iter().all(|a| ALWAYS.iter().any(|x| a.starts_with(x))) {
+                continue;
+            }
             let s = &seen[i];
             let on = CHECKS.contains(&s.role.as_str()) && (s.is(State::Checked) || s.is(State::Pressed));
             let mut states = vec![];
@@ -422,12 +432,30 @@ impl Desk {
                 states.extend(holds.then_some(state));
             }
             let label = labels.remove(&i).unwrap_or_default();
-            let name = squeeze([&s.name, &description, &label].into_iter().find(|n| !n.is_empty()).unwrap_or(&label));
-            let value = number.map(number_text).or(text);
+            let value = number.map(number_text).or(text).or(chosen.remove(&i));
+            // GTK 3 calls a drop-down by what is chosen in it.
+            let own = if value.as_ref() == Some(&s.name) && !label.is_empty() { &label } else { &s.name };
+            let name = squeeze([own, &description, &label].into_iter().find(|n| !n.is_empty()).unwrap_or(&label));
+            let chooses = combos.contains(&i);
             let id = (app.pid, s.node.clone());
-            seen[i].control = Some(Control { id, app: app.name.clone(), window: Default::default(), role: seen[i].role.clone(), name, value, states, actions });
+            seen[i].control = Some(Control { id, app: app.name.clone(), window: Default::default(), role: seen[i].role.clone(), name, value, states, actions, chooses });
         }
         Ok(true)
+    }
+
+    /// What is chosen in these drop-downs.
+    fn chosen(&mut self, seen: &[Seen], combos: &[usize]) -> Result<HashMap<usize, String>> {
+        let calls: Vec<Call> = combos.iter().map(|&i| seen[i].node.call(SELECTION, "GetSelectedChild", vec![Arg::I(0)])).collect();
+        let items: Vec<(usize, Node)> = self.ask(&calls)?.into_iter().zip(combos).filter_map(|(r, &i)| Some((i, Node::read(&r.value()?)?))).collect();
+        let names = self.ask(&items.iter().map(|(_, n)| n.get(ACCESSIBLE, "Name")).collect::<Vec<_>>())?;
+        Ok(items.iter().zip(names).map(|((i, _), r)| (*i, r.value().and_then(|n| n.as_str().map(squeeze)).unwrap_or_default())).collect())
+    }
+
+    /// The choices of a drop-down, in order.
+    fn choices(&mut self, c: &Control) -> Result<Vec<String>> {
+        let app = App { name: c.app.clone(), pid: c.id.0, root: c.id.1.clone() };
+        let below = self.walk(&app, false, 3, true, MAX_NODES)?;
+        Ok(below.iter().filter(|s| matches!(s.role.as_str(), "menu item" | "check menu item" | "list item" | "table cell")).map(|s| squeeze(&s.name)).collect())
     }
 
     /// The text of the labels that belong to these, for the ones without a name of their own: most
@@ -675,12 +703,26 @@ impl Session<'_> {
 
     fn press(&mut self, c: &Control, action: Option<&str>) -> Result<()> {
         self.guard(c)?;
-        let usual = USUAL.iter().copied().find(|u| c.actions.iter().any(|a| a == u));
-        let action = action.or(usual).unwrap_or_default();
-        let Some(i) = c.actions.iter().position(|a| a == action) else {
-            let can = if c.actions.is_empty() { "do nothing".into() } else { c.actions.join(", ") };
-            return stop(3, format!("{} can {can}; choose with --action", c.label()));
+        // Qt says Press where GTK says press.
+        let named = |want: &str| c.actions.iter().position(|a| a.eq_ignore_ascii_case(want));
+        let found = match action {
+            Some(action) => named(action),
+            None => USUAL.iter().find_map(|u| named(u)),
         };
+        let Some(i) = found else {
+            let others: Vec<&str> = c.actions.iter().map(String::as_str).filter(|a| !a.eq_ignore_ascii_case("set focus")).collect();
+            if action.is_some() || !others.is_empty() {
+                return stop(3, format!("{} can {}; choose with --action", c.label(), if others.is_empty() { "do nothing".into() } else { others.join(", ") }));
+            }
+            // A GTK 4 check box or a Qt drop-down: a person could use it, but it offers nothing here.
+            let focused = self.desk.act(c, c.id.1.call(COMPONENT, "GrabFocus", vec![]))?.value() == Some(Value::Bool(true));
+            return stop(3, if focused {
+                format!("{} only takes the focus, and has it now: `key space` or `key Down` uses it", c.label())
+            } else {
+                format!("{} offers nothing to press: click it on the screen (click --text '{}')", c.label(), c.name)
+            });
+        };
+        let action = c.actions[i].to_lowercase();
         match self.desk.act(c, c.id.1.call(ACTION, "DoAction", vec![Arg::I(i as i32)]))? {
             Reply::Silence => {
                 self.say(format!("{action} {}: no answer from the app. It may have happened: look before repeating it", c.label()));
@@ -746,7 +788,11 @@ impl Session<'_> {
         let mut want = value.to_owned();
         let check = CHECKS.contains(&c.role.as_str());
         if check {
-            let Some(on) = on_off(value) else { return stop(2, format!("{} takes on or off", c.label())) };
+            let Some(on) = on_off(value) else {
+                // GTK 4's drop-down is one, and it does not say what is in its list.
+                let list = if c.role == "toggle button" { "; if it opens a list, press it and choose with click --text" } else { "" };
+                return stop(2, format!("{} takes on or off{list}", c.label()));
+            };
             want = if on { "on" } else { "off" }.into();
             if c.is("on") != on {
                 self.press(c, None)?;
@@ -756,6 +802,16 @@ impl Session<'_> {
             want = number_text(n);
             let set = vec![Arg::S(VALUE.into()), Arg::S("CurrentValue".into()), Arg::Double(n)];
             self.desk.act(c, c.id.1.call(PROPERTIES, "Set", set))?;
+        } else if c.chooses {
+            let choices = self.desk.choices(c)?;
+            let has = |test: &dyn Fn(&str) -> bool| (0..choices.len()).filter(|&i| test(&choices[i].to_lowercase())).collect::<Vec<_>>();
+            let value = value.to_lowercase();
+            let exact = has(&|x| x == value);
+            let [i] = (if exact.is_empty() { has(&|x| x.contains(&value)) } else { exact })[..] else {
+                return stop(3, format!("{} takes one of: {}", c.label(), cut(&choices.join(", "), 400)));
+            };
+            want = choices[i].clone();
+            self.desk.act(c, c.id.1.call(SELECTION, "SelectChild", vec![Arg::I(i as i32)]))?;
         } else if c.is("editable") {
             self.desk.act(c, c.id.1.call(EDITABLE, "SetTextContents", vec![Arg::S(want.clone())]))?;
         } else {
@@ -844,7 +900,7 @@ mod tests {
 
     fn control(name: &str, n: u8) -> Control {
         let id = (7, Node { bus: ":1.5".into(), path: format!("/{n}") });
-        Control { id, app: "app".into(), window: ("w".into(), true), role: "button".into(), name: name.into(), value: None, states: vec![], actions: vec!["click".into()] }
+        Control { id, app: "app".into(), window: ("w".into(), true), role: "button".into(), name: name.into(), value: None, states: vec![], actions: vec!["click".into()], chooses: false }
     }
 
     #[test]
@@ -866,7 +922,8 @@ mod tests {
         let desk = Desk { bus: Bus::deaf(), apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], until: 0.0 };
         let numbers = Numbers { file: Path::new("/dev/null"), last: 0, refs: vec![] };
         let mut s = Session { desk, numbers, app: None, confirmed: false, out: String::new() };
-        s.press(&control("Send", 1), None).unwrap();
+        s.press(&Control { actions: vec!["Set Focus".into(), "Press".into()], ..control("Send", 1) }, None).unwrap();
+        assert!(s.out.starts_with("press button 'Send': no answer"), "{}", s.out);
         assert!(s.out.contains("It may have happened: look before repeating it"), "{}", s.out);
         for (name, code) in [("Send", 3), ("Delete", 4)] {
             let c = Control { states: vec!["disabled"], ..control(name, 1) };

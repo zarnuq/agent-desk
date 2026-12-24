@@ -161,6 +161,10 @@ shows as "you".
 - `controls.json` holds what each number stands for. Numbers only grow.
 - GTK 4 shows its controls only with `GTK_A11Y=atspi`. Nemo's icons claim no state at all, so one
   without any counts as shown and enabled. LibreOffice has a second, empty menu bar of height 0.
+- A GTK 3 drop-down takes `Selection.SelectChild` and then calls itself by its choice, so its label is
+  its name. GTK 4 check boxes have no action and refuse the focus, and an open GTK 4 list doesn't say
+  what is in it: only a click works there. Qt capitalises its actions, and its drop-downs take only
+  the focus. Gentoo's `dev-qt/qtbase` needs USE `accessibility` for Qt apps to list anything.
 
 ## Session's Reach config
 

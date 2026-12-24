@@ -226,7 +226,7 @@ These use the app's accessibility tree instead of pixels.
 | --- | --- |
 | `controls [--find TEXT] [--app NAME] [--all]` | The buttons, fields and menus of native apps and Chromium pages, numbered, the window in front first. A number stays with its control and never comes to mean another. A field without a name goes by its label |
 | `press NAME\|N [--action A] [--confirmed]` | Use one, whatever covers it, and report what changed. Of several with one name it takes the one in the window in front. One that may lose data needs `--confirmed` (exit 4) |
-| `fill NAME=VALUE …` | Fields, checkboxes (`on`/`off`) and numbers, each read back. Never a password field |
+| `fill NAME=VALUE …` | Fields, checkboxes (`on`/`off`), numbers and GTK 3 drop-downs, each read back. Never a password field |
 | `a11y apps` / `a11y tree --depth N` | Read the private accessibility tree |
 
 ### Obsidian
@@ -310,4 +310,5 @@ directory names the tab last open in the pane (`{"session": "s2"}`), also after 
 | `agent desktop is unhealthy` | `agent-desk stop`, then `start`; the reason is in `river.log` or `supervisor.log` |
 | `start` fails | `supervisor.log` and `error.json` in the runtime directory |
 | An app doesn't open | `agent-desk logs` |
+| `controls` lists nothing in a Qt app | Gentoo builds Qt without it: USE `accessibility` for `dev-qt/qtbase` |
 | Something is missing or odd | `agent-desk doctor` |
