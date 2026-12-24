@@ -15,6 +15,7 @@ python3 tests/cli.py              # the command line, on sessions of its own
 python3 tests/pages.py            # browser verbs on a local test site, Firefox and Chromium
 python3 tests/obsidian.py         # the private Obsidian, on a vault made for the test
 python3 tests/sessions.py         # several sessions, on a runtime base of its own
+python3 tests/pane.py             # the pane, inside a desktop of its own
 ```
 
 - `sessions.py` tests this checkout's release build (`AGENT_DESK_BIN` overrides) and never
@@ -53,7 +54,7 @@ python3 tests/sessions.py         # several sessions, on a runtime base of its o
 | `src/browser/` | The browser verbs: `table.rs` the list, `engine.rs` Marionette and chromedriver, `lifecycle.rs` start, stop and state, `page.rs`, `forms.rs`, `audit.rs` the verbs, `js/` what runs in the page |
 | `src/a11y/`, `src/dbus.rs` | `controls`, `press`, `fill`, `a11y` over AT-SPI: `desk.rs` reads the bus, `control.rs` names and risks, `session.rs` the commands; a small blocking D-Bus client |
 | `src/words.rs` | Quoting, cutting, and which names count as risky; shared by the two above |
-| `src/pane/` | The viewer: `mod.rs` UI, `rfb.rs` view client, `apps.rs`/`icons.rs` Apps menu, `theme.rs`/`style.css` |
+| `src/pane/` | The viewer: `mod.rs` the window, `session.rs` one session as a tab knows it, `input.rs` your mouse and keys, `commands.rs` toolbar and runner, `tabs.rs`, `view.rs`, `compare.rs`, `panels.rs` history and logs, `rfb.rs` view client, `apps.rs`/`icons.rs` Apps menu, `theme.rs`/`style.css` |
 | `src/session.zon` | The Reach config every session runs |
 | `scripts/build-wayvnc.py` | The private WayVNC |
 | `patches/river/` | A fix river needs, not applied by anything here |
@@ -160,6 +161,10 @@ shows as "you".
   same 0700 directory, so this adds no exposure.
 - `view` starts the pane with `setsid -f`, so stopping a desktop doesn't close it.
 - Hidden tabs ask WayVNC for no frames.
+- On an empty desktop Reach leaves the focus where it was, so a hidden pane still gets keys and draws
+  no frame to see them in. It lets go of what is held and drops them.
+- WayVNC outlives a supervisor that was killed. The pane hangs up whenever `supervisor.json` changes,
+  or it would go on showing and driving the old desktop.
 - A plain `pane` launch with one already open asks for no tab when the session is `main`, so
   the app launcher doesn't pull you off the tab you are on.
 

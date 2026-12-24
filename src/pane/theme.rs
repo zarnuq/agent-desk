@@ -6,7 +6,7 @@ use crate::util::config_dir;
 use std::cell::Cell;
 use std::fs;
 
-use eframe::egui::{Color32, CornerRadius};
+use eframe::egui::{self, Color32, CornerRadius, Stroke, Vec2};
 
 const DEFAULT: &str = include_str!("style.css");
 
@@ -44,12 +44,54 @@ pub fn read_user() -> Option<String> {
 }
 
 /// Make `css` over the defaults the current theme; what it got wrong goes to stderr.
-pub fn apply(css: Option<&str>) {
+pub fn apply(ctx: &egui::Context, css: Option<&str>) {
     let (theme, problems) = Theme::default().with(DEFAULT).0.with(css.unwrap_or(""));
     for p in problems {
         eprintln!("agent-desk pane: style.css: {p}");
     }
     CURRENT.set(theme);
+    style(ctx);
+}
+
+/// egui's own widgets in the theme's colours.
+fn style(ctx: &egui::Context) {
+    let (theme, mut v) = (theme(), egui::Visuals::dark());
+    v.panel_fill = theme.base;
+    v.window_fill = theme.base;
+    v.extreme_bg_color = theme.crust;
+    v.faint_bg_color = theme.surface0;
+    v.text_edit_bg_color = Some(theme.mantle);
+    v.hyperlink_color = theme.blue;
+    v.warn_fg_color = theme.peach;
+    v.error_fg_color = theme.red;
+    v.window_corner_radius = theme.radius;
+    v.menu_corner_radius = theme.radius;
+    v.window_stroke = Stroke::new(1.0, theme.surface1);
+    v.selection.bg_fill = theme.surface1;
+    v.selection.stroke = Stroke::new(1.0, theme.mauve);
+    for (w, fill, stroke) in [
+        (&mut v.widgets.noninteractive, theme.base, theme.surface1),
+        (&mut v.widgets.inactive, theme.surface0, theme.surface0),
+        (&mut v.widgets.hovered, theme.surface1, theme.surface1),
+        (&mut v.widgets.active, theme.surface1, theme.mauve),
+        (&mut v.widgets.open, theme.surface0, theme.mauve),
+    ] {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.bg_stroke = Stroke::new(1.0, stroke);
+        w.fg_stroke = Stroke::new(1.0, theme.text);
+        w.corner_radius = theme.radius;
+        w.expansion = 0.0;
+    }
+    ctx.set_visuals_of(egui::Theme::Dark, v);
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|s| {
+        s.spacing.button_padding = Vec2::new(12.0, 6.0);
+        s.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        s.always_scroll_the_only_direction = true; // the wheel over a row of tabs
+    });
+    // Ctrl+plus/minus belong to the desktop under manual control, not egui's zoom.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }
 
 impl Theme {

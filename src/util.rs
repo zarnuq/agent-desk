@@ -499,8 +499,10 @@ pub fn sleep(seconds: f64) {
     }
 }
 
+/// This program's file, as it was when first asked: after an update the kernel calls it deleted.
 pub fn exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-desk"))
+    static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-desk"))).clone()
 }
 
 /// Which build a process runs: its binary's hash, readable even after an update deleted

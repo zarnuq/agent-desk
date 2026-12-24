@@ -2,25 +2,22 @@
 //! theme, the themes it inherits, hicolor, then pixmaps), PNG or SVG,
 //! rendered to a small RGBA square.
 
+use super::apps::data_dirs;
+use crate::util::{env_dir, home};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
-}
-
 /// Icon base dirs in lookup order: $XDG_DATA_HOME/icons, ~/.icons, $XDG_DATA_DIRS/*/icons.
 fn bases() -> Vec<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share"));
-    let data_dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let mut out = vec![data_home.join("icons"), home().join(".icons")];
-    out.extend(data_dirs.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join("icons")));
+    let mut out: Vec<PathBuf> = data_dirs().iter().map(|d| d.join("icons")).collect();
+    out.insert(1, home().join(".icons"));
     out
 }
 
 /// The GTK icon theme (gtk-4.0, then gtk-3.0 settings.ini), as GTK apps see it.
 fn user_theme() -> Option<String> {
-    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
+    let config = env_dir("XDG_CONFIG_HOME", ".config");
     ["gtk-4.0", "gtk-3.0"].iter().find_map(|d| {
         let text = fs::read_to_string(config.join(d).join("settings.ini")).ok()?;
         text.lines().find_map(|l| {
@@ -83,8 +80,7 @@ pub fn find(icon: &str, themes: &[String]) -> Option<PathBuf> {
             }
         }
     }
-    let data_dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    data_dirs.split(':').flat_map(|d| ["png", "svg"].map(|ext| Path::new(d).join("pixmaps").join(format!("{icon}.{ext}")))).find(|p| p.is_file())
+    data_dirs().iter().flat_map(|d| ["png", "svg"].map(|ext| d.join("pixmaps").join(format!("{icon}.{ext}")))).find(|p| p.is_file())
 }
 
 /// `px`×`px` straight RGBA, the icon fitted and centred.

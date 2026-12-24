@@ -39,7 +39,9 @@ struct Flow {
 pub struct Shared {
     pub frame: Mutex<Frame>,
     flow: Mutex<Flow>,
-    /// The session is gone from the pane: stop reconnecting.
+    /// Off: hang up, and don't connect again until it is on.
+    wanted: AtomicBool,
+    /// The session is gone from the pane: end the thread.
     quit: AtomicBool,
     writer: Mutex<Option<UnixStream>>,
 }
@@ -59,6 +61,7 @@ impl Shared {
                 error: None,
             }),
             flow: Mutex::new(Flow { visible: true, owed: None }),
+            wanted: AtomicBool::new(true),
             quit: AtomicBool::new(false),
             writer: Mutex::new(None),
         })
@@ -66,7 +69,13 @@ impl Shared {
 
     pub fn quit(&self) {
         self.quit.store(true, Ordering::SeqCst);
-        if let Some(stream) = self.writer.lock().unwrap().as_ref() {
+        self.connect(false);
+    }
+
+    pub fn connect(&self, wanted: bool) {
+        let writer = self.writer.lock().unwrap(); // `session` looks at `wanted` under it
+        self.wanted.store(wanted, Ordering::SeqCst);
+        if let Some(stream) = writer.as_ref().filter(|_| !wanted) {
             let _ = stream.shutdown(std::net::Shutdown::Both); // wakes the reader thread
         }
     }
@@ -114,7 +123,7 @@ impl Shared {
 /// called after each update and when the connection changes.
 pub fn spawn(socket: PathBuf, shared: Arc<Shared>, notify: impl Fn() + Send + 'static) {
     thread::spawn(move || while !shared.quit.load(Ordering::SeqCst) {
-        if socket.exists() {
+        if shared.wanted.load(Ordering::SeqCst) && socket.exists() {
             let result = session(&socket, &shared, &notify);
             *shared.writer.lock().unwrap() = None;
             shared.flow.lock().unwrap().owed = None;
@@ -229,7 +238,13 @@ fn session(path: &Path, shared: &Shared, notify: &dyn Fn()) -> io::Result<()> {
     // Input is written from the UI thread under the writer lock: a wedged server
     // must not freeze the pane.
     writer.set_write_timeout(Some(Duration::from_secs(1)))?;
-    *shared.writer.lock().unwrap() = Some(writer);
+    {
+        let mut slot = shared.writer.lock().unwrap();
+        if !shared.wanted.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        *slot = Some(writer);
+    }
     reset(shared, width, height);
     request_update(shared, false, width, height);
     notify();

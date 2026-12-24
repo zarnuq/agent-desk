@@ -113,11 +113,11 @@ one task's windows full size (app on 1, browser on 2, logs on 3).
 
 | | |
 | --- | --- |
-| **Tabs** | One per session: **Ctrl+Alt+1..9**, **+** starts one, × removes a stopped one. The square is green while the agent works, mauve while you drive, peach when stopped |
+| **Tabs** | One per session: **Ctrl+Alt+1..9** or **Ctrl+Alt+PageUp/PageDown**, **+** starts one, × removes a stopped one. The square is green while the agent works, mauve while you drive, peach when stopped, red when a part of the desktop died |
 | **Views** | **Single**; **Grid**, every running session live; **Compare**, two side by side with differing pixels marked and counted |
 | **Take over / Hand back** | Or **Ctrl+Alt+Space**, also while you type into the desktop. In Compare, **Drive both** sends your input to both |
 | **Window row** | Grouped by desktop. A number shows that desktop, a click on a window focuses it, × closes it, a right click sends it to another desktop |
-| **Runner** | Runs a command in the session, or picks an app from **Apps** |
+| **Runner** | Runs a command in the session, or picks an app from **Apps**. One that fails at once says why |
 | **History**, **Logs** | What the agent, you and the system did; any log of the session |
 | **Stop / Resume agent**, on/off switch | Hold the agent's input; start or stop the desktop |
 
