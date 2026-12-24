@@ -51,7 +51,7 @@ python3 tests/sessions.py         # several sessions, on a runtime base of its o
 | `src/throwaway.rs` | `run --throwaway` / `--offline` and `changes` |
 | `src/util.rs` | Paths, session names, control-socket client, process identity |
 | `src/browser/` | The browser verbs: `table.rs` the list, `engine.rs` Marionette and chromedriver, `lifecycle.rs` start, stop and state, `page.rs`, `forms.rs`, `audit.rs` the verbs, `js/` what runs in the page |
-| `src/a11y.rs`, `src/dbus.rs` | `controls`, `press`, `fill`, `a11y` over AT-SPI; a small blocking D-Bus client |
+| `src/a11y/`, `src/dbus.rs` | `controls`, `press`, `fill`, `a11y` over AT-SPI: `desk.rs` reads the bus, `control.rs` names and risks, `session.rs` the commands; a small blocking D-Bus client |
 | `src/words.rs` | Quoting, cutting, and which names count as risky; shared by the two above |
 | `src/pane/` | The viewer: `mod.rs` UI, `rfb.rs` view client, `apps.rs`/`icons.rs` Apps menu, `theme.rs`/`style.css` |
 | `src/session.zon` | The Reach config every session runs |
