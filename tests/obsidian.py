@@ -81,7 +81,7 @@ def part_obsidian(tmp, reach):
     for more in ((), ('--wait-window', 'vault')):
         check('a broken Obsidian shows its log', 'broken build' in desk(*s, 'obsidian', *more, ok=False))
     # Another Obsidian that runs already is no reason to open the vault unprepared.
-    desk(*s, 'run', '--', bad / 'obsidian', 'wait')
+    desk(*s, 'run', '--', bad / 'obsidian', 'wait', f'--user-data-dir={tmp}/other')
     check('an Obsidian from run is not the private one', f' {vault}\n' not in desk(*s, 'obsidian', ok=False))
 
 

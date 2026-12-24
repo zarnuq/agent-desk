@@ -178,7 +178,7 @@ impl Desktop {
         if let Some(plugin) = &plugin {
             install_plugin(plugin, &notes.join(agent_config(&self.root)), &state, &notes)?;
         }
-        Ok(obsidian_args(&state.join("obsidian"), &notes))
+        Ok(obsidian_args(&state.join("obsidian"), &notes, true))
     }
 
     pub(super) fn reload_plugin(&mut self, args: &[String]) -> Result<Value> {
@@ -253,7 +253,7 @@ pub fn prepare(argv: &[String]) -> Result<()> {
         install_plugin(Path::new(plugin), &config, state, notes)?;
     }
     override_config(&profile, &scratch, &vault_id(notes), &agent_config(root))?;
-    let args = obsidian_args(&profile, notes);
+    let args = obsidian_args(&profile, notes, true);
     Err(Command::new(&args[0]).args(&args[1..]).exec().into())
 }
 
@@ -262,15 +262,16 @@ fn vault_id(vault: &Path) -> String {
     hex(&Sha256::digest(vault.display().to_string().as_bytes()))[..16].to_owned()
 }
 
-fn obsidian_args(profile: &Path, vault: &Path) -> Vec<String> {
-    strings(&[
-        "obsidian",
-        &format!("--user-data-dir={}", profile.display()),
-        "--ozone-platform=wayland",
-        "--enable-features=UseOzonePlatform",
-        "--force-renderer-accessibility",
-        &vault.display().to_string(),
-    ])
+/// Not SHOWN: without a window. river 0.5.2 crashes when one closes before it was drawn
+/// (patches/river), and on a busy machine the scratch one always did.
+fn obsidian_args(profile: &Path, vault: &Path, shown: bool) -> Vec<String> {
+    let profile = format!("--user-data-dir={}", profile.display());
+    let how: &[&str] = match shown {
+        true => &["--ozone-platform=wayland", "--enable-features=UseOzonePlatform", "--force-renderer-accessibility"],
+        false => &["--ozone-platform=headless", "--disable-gpu"],
+    };
+    let vault = vault.display().to_string();
+    strings(&[&["obsidian", &profile], how, &[&vault]].concat())
 }
 
 /// Make sure the vault's per-device config folder and plugin trust are in the profile's
@@ -285,7 +286,7 @@ fn override_config(profile: &Path, scratch: &Path, notes_id: &str, config: &str)
     let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default());
     let group = [std::process::id() as i32]; // the scratch Obsidian stays in this one
     for attempt in ["check", "write", "verify"] {
-        let args = obsidian_args(profile, scratch);
+        let args = obsidian_args(profile, scratch, false);
         let mut app = Command::new(&args[0]).args(&args[1..]).spawn().map_err(|e| anyhow!("obsidian: {e}"))?;
         let eval = |code: &str| ask_obsidian(&runtime, &["eval".into(), format!("code={code}")], scratch, &group);
         let code = if attempt == "write" { format!("{write}{read}") } else { read.clone() };
@@ -301,9 +302,6 @@ fn override_config(profile: &Path, scratch: &Path, notes_id: &str, config: &str)
             }
         };
         let ok = serde_json::from_str::<Value>(output.strip_prefix("=> ").unwrap_or(&output)).is_ok_and(|v| v == expected);
-        // river 0.5.2 crashes when a window closes before it was drawn (patches/river), and Reach
-        // lists one earlier than that. Two animation frames mean the first was drawn.
-        let _ = eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => r('drawn'), 150))))");
         let _ = eval("window.close()"); // a clean quit flushes localStorage to disk
         let quit = monotonic() + 10.0;
         while matches!(app.try_wait(), Ok(None)) {
