@@ -2,10 +2,12 @@
 //! with no host-input fallback. `agent-desk pane` is the viewer and control window.
 //! This file maps each command to what carries it out; `cli.rs` says what each takes.
 
+mod a11y;
+mod browser;
 mod cli;
+mod dbus;
 mod desktop;
 mod doctor;
-mod helpers;
 mod keys;
 mod look;
 mod pane;
@@ -16,10 +18,10 @@ mod util;
 mod vision;
 mod waits;
 mod watch;
+mod words;
 mod x11;
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -103,7 +105,7 @@ pub fn run(mut argv: Vec<String>) -> Result<i32> {
     }
     let Some(command) = cli::find(&name) else { return cli::unknown_command(&name) };
     if name != "browser" && command.wants_help(args) {
-        print!("{}", command.help());
+        print!("{}", command.help(""));
         return Ok(0);
     }
     // The browser helper parses its own verbs.
@@ -122,7 +124,7 @@ fn carry_out(name: &str, p: &Parsed, args: &[String]) -> Result<i32> {
     let operand = |i: usize| p.rest.get(i).map(String::as_str).unwrap_or_default();
     match name {
         "help" => match cli::find(operand(0)) {
-            Some(c) => print!("{}", c.help()),
+            Some(c) => print!("{}", c.help("")),
             None => return cli::unknown_command(operand(0)),
         },
         "completions" if operand(0) == "zsh" => print!("{}", cli::completions_zsh()),
@@ -143,12 +145,7 @@ fn carry_out(name: &str, p: &Parsed, args: &[String]) -> Result<i32> {
             print_status(&status);
             warn_outdated(&status);
         }
-        "browser" => {
-            // Its own argument handling; the supervisor's `browser` request is only its gate.
-            let helper = helpers::path("browser.py")?;
-            let status = Command::new("/usr/bin/python3").arg(helper).args(args).env("AGENT_DESK_EXE", exe()).status()?;
-            return Ok(status.code().unwrap_or(1));
-        }
+        "browser" => return Ok(browser::run(args)),
         "do" => return steps::batch(p),
         "look" => return steps::look(p),
         "click" => return steps::click(p),

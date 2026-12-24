@@ -3,14 +3,15 @@
 What it does and how to use it is in [README.md](README.md) and
 [docs/browser.md](docs/browser.md). This file holds how it is built, the rules a change
 must keep, and the reasons that aren't visible in the code. Update whichever file covers
-what you change; a new command also goes in `--help` (`src/main.rs`) and the README table.
+what you change; a new command also goes in `src/cli.rs` (or `src/browser/table.rs`) and the
+README table.
 
 ## Build and test
 
 ```sh
 cargo build --release --locked
 cargo test --release --locked     # Rust unit tests
-python3 tests/unit.py             # browser and a11y helpers; no desktop needed
+python3 tests/cli.py              # the command line, on one session of its own
 python3 tests/sessions.py         # several sessions, on a runtime base of its own
 ```
 
@@ -36,14 +37,20 @@ python3 tests/sessions.py         # several sessions, on a runtime base of its o
 
 | Path | Holds |
 | --- | --- |
-| `src/main.rs` | CLI: `-s` handling and fan-out, option parsing, client-side commands (`do`, `look`, `wait`, `diff`), `start` |
-| `src/desktop.rs` | The supervisor: owns river, Reach, WayVNC and launched apps; `handle()` runs each request |
+| `src/main.rs` | Dispatch: which command runs in the client and which goes to the supervisor |
+| `src/cli.rs` | The command table. Parsing, `--help`, zsh completions and "did you mean" come from it, so a new command starts here |
+| `src/sessions.rs` | `-s` and running a command in several sessions, `start`, `sessions`, `remove` |
+| `src/steps.rs`, `src/waits.rs` | Commands made of several requests (`do`, `look`, `click`, `diff`, `ask`); `wait` and `watch` |
+| `src/doctor.rs` | `doctor` |
+| `src/desktop/` | The supervisor: `mod.rs` state and `handle()`, `boot.rs` startup, `serve.rs` the loop, `procs.rs`/`apps.rs` launched apps, `history.rs`, `claim.rs`, `input.rs`, `clipboard.rs`, `capture.rs`, `windows.rs`, `native.rs`, `obsidian.rs` |
 | `src/watch.rs` | State pushed to `watch` clients |
 | `src/look.rs`, `src/vision.rs` | `look`; wait-idle, compare, diff, OCR |
 | `src/keys.rs`, `src/x11.rs` | Key names, chords, the input-only RFB client; is the focused window X11 |
 | `src/throwaway.rs` | `run --throwaway` / `--offline` and `changes` |
 | `src/util.rs` | Paths, session names, control-socket client, process identity |
-| `src/helpers.rs`, `helpers/*.py` | Python helpers embedded in the binary: browser (Marionette, chromedriver) and AT-SPI |
+| `src/browser/` | The browser verbs: `table.rs` the list, `engine.rs` Marionette and chromedriver, `lifecycle.rs` start, stop and state, `page.rs`, `forms.rs`, `audit.rs` the verbs, `js/` what runs in the page |
+| `src/a11y.rs`, `src/dbus.rs` | `controls`, `press`, `fill`, `a11y` over AT-SPI; a small blocking D-Bus client |
+| `src/words.rs` | Quoting, cutting, and which names count as risky; shared by the two above |
 | `src/pane/` | The viewer: `mod.rs` UI, `rfb.rs` view client, `apps.rs`/`icons.rs` Apps menu, `theme.rs`/`style.css` |
 | `src/session.zon` | The Reach config every session runs |
 | `scripts/build-wayvnc.py` | The private WayVNC |
@@ -134,6 +141,19 @@ shows as "you".
 - A plain `pane` launch with one already open asks for no tab when the session is `main`, so
   the app launcher doesn't pull you off the tab you are on.
 
+## Accessibility
+
+- AT-SPI is asked level by level in batches of 100 calls; one round trip per object took seconds in
+  a big window. `call_all` gives up only when nothing at all arrives for a second.
+- Ask an object only for interfaces it has: GTK logs a critical warning otherwise, and under
+  `G_DEBUG=fatal-criticals` that ends the app.
+- What changes something goes over the app's own socket (`GetApplicationBusAddress`). A GTK app
+  whose handler opens a dialog is deaf to the connection the call came on until the dialog closes;
+  on the bus that is everybody's, and the dialog could not be seen or answered.
+- GTK answers `DoAction` before it handles it, so "click" means sent. The report after a press
+  polls for up to 0.6 s.
+- `controls.json` holds what each number stands for. Numbers only grow.
+
 ## Session's Reach config
 
 `src/session.zon` is built in, and the host's config is never read. Host binds used to come
@@ -147,10 +167,13 @@ between two `start`s made `diff` compare different setups.
   dark mode from `$XDG_CONFIG_HOME/dconf/user`, and fontconfig and most apps read theirs there. So
   `run`, `obsidian` and Reach's own children get the host's config and cache directories.
 
-## Browser helper
+## Browser
 
-`helpers/browser.py` talks to Firefox over Marionette itself; the supervisor's `browser` command is
-only the claim and pause gate. Each verb opens a session and deletes it. Facts that cost time:
+`src/browser/` runs in the CLI process and talks to Firefox over Marionette and to Chromium through
+chromedriver; the supervisor's `browser` command is only the claim and pause gate. Each verb opens
+a session and deletes it. `table.rs` is the one list of verbs: parsing, `--help` and completions
+come from it, and a test wants a history line for each. What runs in the page is JavaScript, in
+`js/`; the `script!` macro puts the shared helpers in front. Facts that cost time:
 
 - Marionette takes **flat** capabilities. The W3C form `{capabilities: {alwaysMatch: …}}` is
   accepted and ignored, so every page alert was dismissed before `dialog` could see it.
@@ -172,7 +195,11 @@ only the claim and pause gate. Each verb opens a session and deletes it. Facts t
 - Marionette's pointer never starts an HTML5 drag, so a `draggable=true` source gets synthesized
   events.
 - The console and net hook runs in the page's global and writes to `sessionStorage`, so it outlives
-  the Marionette session and a reload. The buffer spans the site; entries carry their page.
+  the Marionette session and a reload. The buffer spans the site; entries carry their page. An
+  extension in `PROFILE/agent-desk-recorder` installs it at `document_start`; Firefox forgets a
+  temporary add-on, so `start` opens about:blank, installs it and only then goes to the URL.
+- Chromium: never send `Browser.setDownloadBehavior allow`. It saves over a file of the same name,
+  so `download` saw no new file. The profile's preferences set the folder instead.
 - Each verb's history line is built from the command line's names alone; the supervisor strips control
   characters and caps it at 100.
 - `links --check` uses `fetch` inside the page (its cookies apply), HEAD then GET.

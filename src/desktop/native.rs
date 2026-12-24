@@ -1,21 +1,17 @@
 //! Reading and driving what is on screen by name instead of by pixel: AT-SPI controls
-//! through the Python helper, and a kitty's text.
+//! and a kitty's text.
 
 use super::*;
 
 impl Desktop {
     pub(super) fn controls(&mut self, command: &str, args: &[String]) -> Result<Value> {
-        crate::helpers::path("browser.py")?; // its list of destructive words
-        let out = run_timeout(
-            Command::new("/usr/bin/python3").arg(crate::helpers::path("a11y.py")?).arg(command).args(args).env_clear().envs(&self.env),
-            Duration::from_secs(15),
-        )?;
-        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let code = out.status.code().unwrap_or(1);
-        if text.is_empty() || !(0..=4).contains(&code) {
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-        }
+        let Some(spec) = crate::cli::find(command) else { bail!("unknown command {command}") };
+        let (text, code) = crate::a11y::command(self.a11y_bus()?, &self.root, command, &spec.parse(args)?)?;
         Ok(json!({"ok": true, "output": text, "code": code}))
+    }
+
+    fn a11y_bus(&self) -> Result<&str> {
+        self.env.get("AT_SPI_BUS_ADDRESS").map(String::as_str).ok_or_else(|| anyhow!("this session has no accessibility bus"))
     }
 
     pub(super) fn terminal_text(&mut self, args: &[String]) -> Result<Value> {
@@ -43,21 +39,14 @@ impl Desktop {
     }
 
     pub(super) fn a11y(&mut self, args: &[String]) -> Result<Value> {
-        // The same helper also presses and fills, which must pass the gates above.
-        let reads = match args {
-            [] => true,
-            [what] => what == "apps" || what == "tree",
-            [what, depth, n] => (what == "apps" || what == "tree") && depth == "--depth" && n.parse::<u8>().is_ok(),
-            _ => false,
+        let depth = match args {
+            [] => Some(0),
+            [what] => (what == "apps" || what == "tree").then_some(if what == "tree" { 4 } else { 0 }),
+            [what, depth, n] if depth == "--depth" && what == "tree" => n.parse::<usize>().ok().map(|n| n.min(8)),
+            [what, depth, n] if depth == "--depth" && what == "apps" => n.parse::<usize>().ok().map(|_| 0),
+            _ => None,
         };
-        if !reads {
-            bail!("a11y takes apps or tree, then --depth N");
-        }
-        let helper = crate::helpers::path("a11y.py")?;
-        let out = run_checked(
-            Command::new("/usr/bin/python3").arg(helper).args(args).env_clear().envs(&self.env),
-            Duration::from_secs(12),
-        )?;
-        Ok(json!({"ok": true, "accessibility": serde_json::from_slice::<Value>(&out.stdout)?}))
+        let Some(depth) = depth else { bail!("a11y takes apps or tree, then --depth N") };
+        Ok(json!({"ok": true, "accessibility": crate::a11y::tree(self.a11y_bus()?, depth)?}))
     }
 }

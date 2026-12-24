@@ -1,0 +1,574 @@
+//! Starting, stopping and attaching to the browser, and what is remembered between commands.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+
+use super::engine::{is_chromium, targets, unpacked_id, ChromeDriver, Engine, Marionette};
+use super::text::*;
+use super::{scripts, Browser};
+use crate::cli::usage;
+use crate::util::*;
+
+const DEFAULT_PORT: u16 = 2899; // other workers use Marionette's 2828+N on the same desktop
+
+/// Firefox's toolbars hold the window at 500 px or wider; phone viewports need less.
+const MIN_WIDTH_CSS: &str = "/* agent-desk: lets `browser viewport` go below 500 px (rewritten on start) */
+:root, #navigator-toolbox, #nav-bar, #nav-bar-customization-target, #TabsToolbar, #urlbar-container, #urlbar,
+#search-container { min-width: 0 !important; }
+";
+
+pub fn downloads() -> PathBuf {
+    home().join("Downloads/agent-desk")
+}
+
+type Seen = BTreeMap<u64, (String, String)>; // a control's number: role and name when it was last listed
+
+/// browser-state-PORT.json: the tab and frame commands work in, and what the numbers meant.
+#[derive(Default)]
+pub struct State {
+    /// The next control number; it only grows, so no number ever means two controls.
+    pub next: u64,
+    pub handle: String,
+    pub frame: Vec<usize>,
+    pub url: String,
+    pub viewport: Option<[i64; 2]>,
+    refs: Vec<(String, Seen)>, // for each tab and frame, the last used one last
+}
+
+impl State {
+    fn load(path: &Path) -> State {
+        let v = read_json(path).unwrap_or_default();
+        let seen = |r: &Value| -> Seen {
+            let pair = |p: &Value| Some((p[0].as_str()?.to_owned(), p[1].as_str()?.to_owned()));
+            r.as_object().map(|o| o.iter().filter_map(|(n, p)| Some((n.parse().ok()?, pair(p)?))).collect()).unwrap_or_default()
+        };
+        State {
+            next: v["next"].as_u64().unwrap_or(1),
+            handle: get_str(&v, "handle").into(),
+            frame: v["frame"].as_array().map(|f| f.iter().filter_map(|i| Some(i.as_u64()? as usize)).collect()).unwrap_or_default(),
+            url: get_str(&v, "url").into(),
+            viewport: v["viewport"][0].as_i64().zip(v["viewport"][1].as_i64()).map(|(w, h)| [w, h]),
+            // An object in files from before the port to Rust: those numbers are looked up afresh.
+            refs: v["refs"].as_array().map(|all| all.iter().map(|r| (r[0].as_str().unwrap_or_default().into(), seen(&r[1]))).collect()).unwrap_or_default(),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let refs: Vec<Value> = self
+            .refs
+            .iter()
+            .map(|(key, seen)| json!([key, seen.iter().map(|(n, (role, name))| (n.to_string(), json!([role, name]))).collect::<serde_json::Map<_, _>>()]))
+            .collect();
+        write_json(
+            path,
+            &json!({"next": self.next, "handle": self.handle, "frame": self.frame, "url": self.url, "viewport": self.viewport, "refs": refs}),
+        )
+    }
+
+    fn key(&self) -> String {
+        format!("{}|{:?}", self.handle, self.frame)
+    }
+
+    pub fn known(&self, n: u64) -> Option<&(String, String)> {
+        let key = self.key();
+        self.refs.iter().find(|(k, _)| *k == key)?.1.get(&n)
+    }
+
+    /// The controls now on the page. Without REBASE a number keeps the role and name it was
+    /// listed with, so a press on one that changed keeps refusing until it is listed again.
+    pub fn remember(&mut self, now: Seen, rebase: bool) {
+        let key = self.key();
+        let old = self.refs.iter().position(|(k, _)| *k == key).map(|i| self.refs.remove(i).1).unwrap_or_default();
+        let seen = if rebase { now } else { now.into_iter().map(|(n, was)| (n, old.get(&n).cloned().unwrap_or(was))).collect() };
+        self.refs.push((key, seen));
+        let extra = self.refs.len().saturating_sub(8);
+        self.refs.drain(..extra);
+    }
+}
+
+/// A profile per session: one profile can't be open in two browsers at once.
+fn default_profile(root: &Path, chromium: bool) -> PathBuf {
+    session_state(root).join(if chromium { "chromium" } else { "firefox" })
+}
+
+fn port_open(port: u16) -> bool {
+    TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(500)).is_ok()
+}
+
+fn free_port() -> Result<u16> {
+    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port())
+}
+
+fn alive(pid: i64) -> bool {
+    pid > 0 && process_identity(pid).is_ok()
+}
+
+fn binary_name(binary: &str) -> &str {
+    binary.rsplit('/').next().unwrap_or_default()
+}
+
+impl Browser {
+    pub fn new(root: PathBuf, port: Option<u16>) -> Result<Browser> {
+        let asked = match std::env::var("AGENT_DESK_BROWSER_PORT").ok().filter(|p| !p.is_empty()) {
+            _ if port.is_some() => port,
+            Some(p) => Some(p.parse().map_err(|_| anyhow!("AGENT_DESK_BROWSER_PORT is not a port: {p:?}"))?),
+            None => None,
+        };
+        let info = read_json(&root.join("browser.json")).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let port = asked.or(info["port"].as_u64().map(|p| p as u16)).unwrap_or(DEFAULT_PORT);
+        let mut b =
+            Browser { root, info, port, explicit: asked.is_some(), state: State::default(), engine: None, handles: Vec::new(), early: false };
+        b.state = State::load(&b.state_file());
+        Ok(b)
+    }
+
+    fn state_file(&self) -> PathBuf {
+        self.root.join(format!("browser-state-{}.json", self.port))
+    }
+
+    pub fn save_state(&self) -> Result<()> {
+        self.state.save(&self.state_file())
+    }
+
+    pub fn binary(&self) -> &str {
+        Some(get_str(&self.info, "binary")).filter(|b| !b.is_empty()).unwrap_or("firefox")
+    }
+
+    pub fn chromium(&self) -> bool {
+        is_chromium(self.binary())
+    }
+
+    fn pid(&self) -> i64 {
+        self.info["pid"].as_i64().unwrap_or(0)
+    }
+
+    fn plain_run(&self) -> bool {
+        self.info["plain"] == true
+    }
+
+    /// The recorded browser is alive: its PID runs with our profile (PIDs get reused).
+    fn running(&self) -> bool {
+        let profile = get_str(&self.info, "profile");
+        let line = fs::read(format!("/proc/{}/cmdline", self.pid())).unwrap_or_default();
+        !profile.is_empty() && line.split(|b| *b == 0).any(|a| a == profile.as_bytes() || a.ends_with(format!("={profile}").as_bytes()))
+    }
+
+    fn save_info(&self) -> Result<()> {
+        write_json(&self.root.join("browser.json"), &self.info)
+    }
+
+    pub fn status(&self) -> String {
+        if !self.running() {
+            return "stopped".into();
+        }
+        let plain = if self.plain_run() { " (plain: without automation)" } else { "" };
+        let page = Some(&self.state.url).filter(|u| !u.is_empty()).map(|u| format!("\n{u}")).unwrap_or_default();
+        format!("running {} pid {} port {} profile {}{plain}{page}", binary_name(self.binary()), self.pid(), self.port, get_str(&self.info, "profile"))
+    }
+
+    /// What it said, and whether a browser was already running.
+    pub fn start(&mut self, profile: Option<PathBuf>, binary: Option<&str>, plain: bool, url: Option<&str>, extensions: &[PathBuf]) -> Result<(String, bool)> {
+        if !self.running() && self.pid() != 0 {
+            self.info = json!({}); // it died without `browser stop`: its browser and profile are no default
+        }
+        let mut running = self.running();
+        if running && binary.is_some_and(|b| binary_name(b) != binary_name(self.binary())) {
+            bail!("running {}; `browser stop` first", self.binary());
+        }
+        if !extensions.is_empty() && !is_chromium(binary.unwrap_or(self.binary())) {
+            return usage("--extension needs Chromium: browser start --binary chromium --extension DIR");
+        }
+        if let Some(p) = profile.as_ref().filter(|p| running && p.as_os_str() != get_str(&self.info, "profile")) {
+            bail!("running with profile {}, not {}; `browser stop` first", get_str(&self.info, "profile"), p.display());
+        }
+        let mut wanted: Vec<String> = extensions.iter().map(|e| e.display().to_string()).collect();
+        wanted.sort();
+        if running && ((!wanted.is_empty() && json!(wanted) != self.info["extensions"]) || self.plain_run() != plain) {
+            self.stop()?; // extensions load at startup only
+            running = false;
+        }
+        if running {
+            let plain = if plain { " (plain)" } else { "" };
+            return Ok((format!("running {} pid {} port {}{plain}", binary_name(self.binary()), self.pid(), self.info["port"]), true));
+        }
+        if session_of(&self.root) != MAIN && !self.explicit {
+            self.port = free_port()?; // ports are shared by all sessions; 2899 is main's
+            self.state = State::load(&self.state_file());
+        }
+        // Held from "is it free?" until our browser listens: two sessions starting on one port
+        // would otherwise both take the first listener for their own.
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(state_dir())?;
+        let lock = File::create(state_dir().join(format!("port-{}.lock", self.port)))?;
+        lock.lock()?;
+        if port_open(self.port) {
+            bail!("port {} is already taken (another worker's browser?); pass --port N", self.port); // never drive that one
+        }
+        let binary = binary.unwrap_or(self.binary()).to_owned();
+        let chromium = is_chromium(&binary);
+        let last = Some(get_str(&self.info, "profile")).filter(|p| !p.is_empty() && self.chromium() == chromium).map(PathBuf::from);
+        let profile = profile.or(last).unwrap_or_else(|| default_profile(&self.root, chromium));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&profile)?;
+        fs::create_dir_all(downloads())?;
+        let said = if chromium {
+            self.start_chromium(&binary, &profile, plain, url.unwrap_or("about:blank"), &wanted)?
+        } else {
+            self.start_firefox(&binary, &profile, plain, url.unwrap_or("about:blank"))?
+        };
+        Ok((said, false))
+    }
+
+    /// Run it on the desktop and wait for its port.
+    fn launch(&mut self, args: &[String], opens: Option<&str>) -> Result<i64> {
+        let pid = connected(request("run", args))?["pid"].as_i64().unwrap_or(0);
+        self.info["pid"] = json!(pid);
+        self.save_info()?;
+        if let Some(what) = opens {
+            self.await_port(self.port, pid, what, 30.0)?;
+        }
+        Ok(pid)
+    }
+
+    fn await_port(&self, port: u16, pid: i64, what: &str, timeout: f64) -> Result<()> {
+        let until = monotonic() + timeout;
+        while !port_open(port) {
+            if monotonic() > until || !alive(pid) {
+                // What it said before it died: the reason is there, not in our timeout.
+                let log = fs::read_to_string(self.root.join(format!("app-{pid}.log"))).unwrap_or_default();
+                let lines: Vec<&str> = log.trim().lines().collect();
+                let tail = lines[lines.len().saturating_sub(8)..].join("\n");
+                bail!("{what} did not open port {port}; {}", if tail.is_empty() { "it wrote nothing".into() } else { format!("app-{pid}.log ends:\n{tail}") });
+            }
+            sleep(0.1);
+        }
+        Ok(())
+    }
+
+    fn start_firefox(&mut self, binary: &str, profile: &Path, plain: bool, url: &str) -> Result<String> {
+        let mut prefs = vec![
+            ("browser.aboutwelcome.enabled", json!(false)), ("browser.startup.homepage_override.mstone", json!("ignore")),
+            ("browser.shell.checkDefaultBrowser", json!(false)), ("browser.sessionstore.resume_from_crash", json!(false)),
+            ("datareporting.policy.dataSubmissionPolicyBypassNotification", json!(true)), ("toolkit.telemetry.reportingpolicy.firstRun", json!(false)),
+            ("browser.tabs.warnOnClose", json!(false)), ("signon.rememberSignons", json!(false)), ("zen.welcome-screen.seen", json!(true)),
+            ("marionette.port", json!(self.port)), ("browser.download.folderList", json!(2)), ("browser.download.dir", json!(downloads())),
+            ("browser.download.useDownloadDir", json!(true)), ("browser.download.always_ask_before_handling_new_types", json!(false)),
+        ];
+        let css = profile.join("chrome/userChrome.css");
+        let ours = |text: String| text.starts_with(MIN_WIDTH_CSS.lines().next().unwrap_or_default());
+        // Never a person's own stylesheet (one that can't be read included), nor its on/off pref.
+        if fs::symlink_metadata(&css).is_err() || fs::read_to_string(&css).is_ok_and(ours) {
+            fs::create_dir_all(profile.join("chrome"))?;
+            fs::write(&css, MIN_WIDTH_CSS)?;
+            prefs.push(("toolkit.legacyUserProfileCustomizations.stylesheets", json!(true)));
+        }
+        fs::write(profile.join("user.js"), prefs.iter().map(|(k, v)| format!("user_pref({}, {v});\n", json!(k))).collect::<String>())?;
+        let profile_arg = profile.display().to_string();
+        let mut args = strings(&["env", "MOZ_CRASHREPORTER_DISABLE=1", binary, "--no-remote"]);
+        args.extend((!plain).then(|| "--marionette".into()));
+        args.extend(strings(&["--profile", &profile_arg, if plain { url } else { "about:blank" }]));
+        self.info = json!({"port": self.port, "profile": profile_arg, "binary": binary, "plain": plain});
+        let pid = self.launch(&args, (!plain).then_some("Firefox"))?;
+        if plain {
+            return Ok(format!("started pid {pid} (plain: without automation)"));
+        }
+        // Firefox takes an unsigned extension only while it runs, so the first page waits for it.
+        let recorder = write_recorder(profile)?;
+        let mut m = Engine::Firefox(Marionette::new(self.port)?);
+        m.cmd("WebDriver:NewSession", json!({"pageLoadStrategy": "none"}))?;
+        // Refused by an older engine: `console` and `net` then say that they began late.
+        let _ = m.cmd("Addon:Install", json!({"path": recorder, "temporary": true}));
+        let gone = if url == "about:blank" { Ok(Value::Null) } else { m.cmd("WebDriver:Navigate", json!({"url": url})) };
+        m.close();
+        gone?;
+        Ok(format!("started pid {pid} port {}", self.port))
+    }
+
+    /// Chromium with its DevTools port on 127.0.0.1 (as open to local processes as Marionette's).
+    fn start_chromium(&mut self, binary: &str, profile: &Path, plain: bool, url: &str, extensions: &[String]) -> Result<String> {
+        if let Some(e) = extensions.iter().find(|e| !Path::new(e).join("manifest.json").is_file()) {
+            return usage(format!("{e} has no manifest.json: not an unpacked extension"));
+        }
+        let file = profile.join("Default/Preferences");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(profile.join("Default"))?;
+        let mut prefs = read_json(&file).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+        for (group, key, value) in [
+            ("download", "default_directory", json!(downloads())), ("download", "prompt_for_download", json!(false)),
+            ("browser", "check_default_browser", json!(false)), ("profile", "exit_type", json!("Normal")), // no "restore pages?" after a kill
+        ] {
+            if !prefs[group].is_object() {
+                prefs[group] = json!({});
+            }
+            prefs[group][key] = value;
+        }
+        write_json(&file, &prefs)?;
+        let profile_arg = profile.display().to_string();
+        let mut args = strings(&[
+            binary, &format!("--user-data-dir={profile_arg}"), "--no-first-run", "--no-default-browser-check", "--ozone-platform=wayland",
+            "--disable-features=TranslateUI", "--password-store=basic",
+        ]);
+        let mut load = extensions.to_vec();
+        if !plain {
+            args.extend([format!("--remote-debugging-port={}", self.port), "--remote-debugging-address=127.0.0.1".into()]);
+            load.push(write_recorder(profile)?.display().to_string());
+        }
+        if !load.is_empty() {
+            args.push(format!("--load-extension={}", load.join(",")));
+        }
+        args.push(url.into());
+        self.info = json!({"port": self.port, "profile": profile_arg, "binary": binary, "plain": plain, "engine": "chromium", "extensions": extensions});
+        let pid = self.launch(&args, (!plain).then_some("Chromium"))?;
+        if !plain {
+            let exe = std::env::var("AGENT_DESK_CHROMEDRIVER").ok().filter(|e| !e.is_empty()).map(PathBuf::from).or_else(|| which("chromedriver", None));
+            let exe = exe.unwrap_or_else(|| home().join(".local/share/grabbit/bin/chromedriver")).display().to_string();
+            let port = free_port()?;
+            let driver = connected(request("run", &[exe, format!("--port={port}"), "--allowed-ips=127.0.0.1".into()]))
+                .map_err(|e| anyhow!("chromedriver did not start ({e}); install it or set AGENT_DESK_CHROMEDRIVER"))?["pid"]
+                .as_i64()
+                .unwrap_or(0);
+            self.info["driver_pid"] = json!(driver);
+            self.info["driver_port"] = json!(port);
+            self.save_info()?;
+            self.await_port(port, driver, "chromedriver", 10.0)?;
+        }
+        let end = if plain { " (plain: without automation)".into() } else { format!(" port {}", self.port) };
+        Ok(format!("started chromium pid {pid}{end}{}", extensions.iter().map(|e| format!("\nextension {e}")).collect::<String>()))
+    }
+
+    /// Loaded extensions with their ids and the pages to open, from the DevTools target list.
+    pub fn extensions(&mut self) -> Result<String> {
+        if !self.chromium() {
+            return usage("extensions: only for a Chromium started with `browser start --binary chromium`");
+        }
+        let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for t in targets(self.port)? {
+            if let Some(rest) = get_str(&t, "url").strip_prefix("chrome-extension://") {
+                let id = rest.split('/').next().unwrap_or_default();
+                found.entry(id.into()).or_default().push(format!("{}: chrome-extension://{rest}", get_str(&t, "type")));
+            }
+        }
+        let mut rows = Vec::new();
+        let mut row = |head: String, mut pages: Vec<String>| {
+            pages.sort();
+            pages.dedup();
+            rows.push(head + &pages.iter().map(|p| format!("\n  {p}")).collect::<String>());
+        };
+        // Ours are listed even without a page or worker of their own.
+        for src in self.info["extensions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let Ok(manifest) = read_json(&Path::new(src).join("manifest.json")) else { continue };
+            let id = unpacked_id(src);
+            let mut pages = found.remove(&id).unwrap_or_default();
+            let own = [("popup", &manifest["action"]["default_popup"]), ("popup", &manifest["browser_action"]["default_popup"]),
+                       ("options", &manifest["options_page"]), ("options", &manifest["options_ui"]["page"])];
+            pages.extend(own.iter().filter_map(|(what, page)| Some(format!("{what}: chrome-extension://{id}/{}", page.as_str()?))));
+            row(format!("{id} {} ({src})", get_str(&manifest, "name")), pages);
+        }
+        for (id, pages) in found {
+            row(format!("{id} (built in or from the profile)"), pages);
+        }
+        Ok(if rows.is_empty() { "no extensions (one from the profile shows only while a page or worker of it is open)".into() } else { rows.join("\n") })
+    }
+
+    /// Quit cleanly, so it writes cookies and session to the profile first (a killed Firefox
+    /// lost a fresh sign-in): Marionette's Quit, or closing its windows. Kill only if it hangs.
+    pub fn stop(&mut self) -> Result<String> {
+        self.close();
+        if self.running() {
+            let chromium = self.chromium();
+            if !chromium && port_open(self.port) {
+                let _ = Marionette::new(self.port).and_then(|mut m| {
+                    m.cmd("WebDriver:NewSession", json!({}))?;
+                    m.cmd("Marionette:Quit", json!({"flags": ["eAttemptQuit"]}))
+                });
+            }
+            let app = binary_name(self.binary()).split('-').next().unwrap_or_default().to_owned();
+            let (until, mut closed) = (monotonic() + 15.0, Vec::new());
+            while self.running() && monotonic() < until {
+                if chromium || !port_open(self.port) {
+                    // Its window may not be on screen yet: keep looking.
+                    for w in connected(request("windows", &[]))?["windows"].as_array().into_iter().flatten() {
+                        if get_str(w, "appId").to_lowercase().contains(&app) && !closed.contains(&w["id"]) {
+                            request("close", &[w["id"].to_string()])?;
+                            closed.push(w["id"].clone());
+                        }
+                    }
+                }
+                sleep(0.1);
+            }
+            if self.running() {
+                request("kill", &[self.pid().to_string()])?;
+            }
+        }
+        if let Some(driver) = self.info["driver_pid"].as_i64().filter(|p| alive(*p)) {
+            let _ = request("kill", &[driver.to_string()]); // refused unless it is ours
+        }
+        let _ = fs::remove_file(self.root.join("browser.json"));
+        if let Some(info) = self.info.as_object_mut() {
+            info.retain(|k, _| matches!(k.as_str(), "profile" | "binary" | "extensions"));
+        }
+        Ok("stopped".into())
+    }
+
+    pub fn connect(&mut self) -> Result<()> {
+        if !self.explicit && !self.running() {
+            bail!("no agent browser is running; run `agent-desk browser start`");
+        }
+        if !port_open(self.port) {
+            if self.plain_run() && self.running() {
+                bail!("the browser runs without automation (sign-in); `browser start` after it");
+            }
+            bail!("no browser on port {}; run `agent-desk browser start`", self.port);
+        }
+        let session = self.info["session"].as_str().map(str::to_owned);
+        self.engine = Some(if self.chromium() {
+            Engine::Chromium(ChromeDriver::new(self.port, self.info["driver_port"].as_u64().unwrap_or(0) as u16, session.clone())?)
+        } else {
+            Engine::Firefox(Marionette::new(self.port)?)
+        });
+        // Flat: Marionette ignores the W3C {capabilities: {alwaysMatch}} form. 'ignore' leaves a
+        // page's alert open for `dialog`; the default dismisses it at the next command.
+        self.cmd("WebDriver:NewSession", json!({"pageLoadStrategy": "eager", "unhandledPromptBehavior": "ignore"}))?;
+        // A session left in chrome scope fails every content command with "privileged scope".
+        self.cmd("Marionette:SetContext", json!({"value": "content"}))?;
+        // Not Browser.setDownloadBehavior: it saves over a file of the same name. The profile's
+        // preferences send downloads to `downloads()`, each under a name of its own.
+        if let Some(Engine::Chromium(c)) = &self.engine
+            && c.session != session
+        {
+            self.info["session"] = json!(c.session);
+            self.save_info()?;
+        }
+        self.handles = self.window_handles()?;
+        let known = self.handles.contains(&self.state.handle);
+        if known {
+            self.to_tab(&self.state.handle.clone())?;
+            if self.dialog().is_some() {
+                return Ok(()); // the URL can't be read under an alert: stay on this tab
+            }
+        }
+        let mut url = self.url();
+        if !known || url.is_none() {
+            if url.is_none() {
+                // A privileged tab: use the last ordinary one.
+                for h in self.handles.clone().iter().rev() {
+                    self.to_tab(h)?;
+                    url = self.url();
+                    if url.is_some() {
+                        break;
+                    }
+                }
+            }
+            self.state.handle = self.cmd("WebDriver:GetWindowHandle", json!({}))?.as_str().unwrap_or_default().into();
+            if strip_fragment(url.as_deref().unwrap_or_default()) != strip_fragment(&self.state.url) {
+                self.state.frame.clear();
+            }
+        }
+        self.enter_frame()
+    }
+
+    pub fn close(&mut self) {
+        if self.engine.is_none() {
+            return;
+        }
+        if let Ok(url) = self.cmd("WebDriver:GetCurrentURL", json!({})) {
+            self.state.url = url.as_str().unwrap_or_default().into();
+        }
+        if let Some(mut engine) = self.engine.take() {
+            engine.close();
+        }
+        let _ = self.save_state();
+    }
+
+    /// Hand the window to the person for a sign-in. Google and Cloudflare refuse one while
+    /// Marionette runs (navigator.webdriver is true), so the same profile restarts without
+    /// it, the person signs in under Take control, and it restarts with it on that page. The
+    /// session cookies stay in the profile.
+    pub fn signin(&mut self, url: &str, message: &str) -> Result<String> {
+        self.stop()?;
+        self.start(None, None, true, Some(url), &[])?;
+        let message = if message.is_empty() { format!("Please sign in at {url}, then press Resume") } else { message.to_owned() };
+        // Take control only: View would return at once and end the sign-in.
+        let answer = crate::steps::ask(&message, true, 1800.0, true);
+        // Back under Marionette even if the request was dismissed.
+        if let Err(e) = self.stop().and_then(|_| self.start(None, None, false, Some(url), &[])) {
+            let answer = answer.unwrap_or_else(|e| e.to_string());
+            bail!("{answer}; the browser still runs without automation ({e}). After Resume: `agent-desk browser start`");
+        }
+        let answer = answer?;
+        self.connect()?;
+        self.settle(8.0);
+        Ok(format!("{answer}; back under automation at {}\n{}", self.url().unwrap_or_default(), self.in_view()?))
+    }
+}
+
+/// The recorder: a small unpacked extension that runs hook.js before a page's own scripts, so
+/// `console`, `net` and `report` see what goes wrong while it loads. Without it recording
+/// begins with the first command on a page.
+fn write_recorder(profile: &Path) -> Result<PathBuf> {
+    let dir = profile.join("agent-desk-recorder");
+    fs::create_dir_all(&dir)?;
+    let manifest = json!({
+        "manifest_version": 3, "name": "agent-desk recorder", "version": "1.0",
+        "description": "Lets agent-desk see errors and requests from while a page loads. In this browser profile only.",
+        "browser_specific_settings": {"gecko": {"id": "recorder@agent-desk"}},
+        "host_permissions": ["<all_urls>"],
+        "content_scripts": [{"matches": ["<all_urls>"], "js": ["record.js"], "run_at": "document_start", "world": "MAIN", "all_frames": true}],
+    });
+    fs::write(dir.join("manifest.json"), manifest.to_string())?;
+    File::create(dir.join("record.js"))?.write_all(scripts::RECORDER.as_bytes())?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(info: Value) -> Browser {
+        Browser { root: "/run/user/1/agent-desk".into(), info, port: 1, explicit: true, state: State::default(), engine: None, handles: vec![], early: false }
+    }
+
+    #[test]
+    fn a_profile_for_each_session() {
+        let main = Path::new("/run/user/1/agent-desk");
+        assert!(default_profile(main, false).ends_with("agent-desk/firefox"));
+        assert!(default_profile(&main.join("sessions/x"), true).ends_with("agent-desk/sessions/x/chromium"));
+    }
+
+    #[test]
+    fn running_means_our_profile_in_that_process() {
+        let me = std::process::id();
+        assert!(!with(json!({})).running());
+        assert!(!with(json!({"pid": me, "profile": "/p"})).running(), "a reused pid");
+        assert!(!with(json!({"pid": 0, "profile": ""})).running());
+        assert_eq!((with(json!({})).binary(), with(json!({"binary": "/usr/bin/chromium"})).chromium()), ("firefox", true));
+    }
+
+    #[test]
+    fn numbers_keep_the_name_they_were_listed_with() {
+        let one = |name: &str| Seen::from([(1, ("button".to_owned(), name.to_owned()))]);
+        let mut s = State { handle: "h".into(), ..State::default() };
+        s.remember(one("Save"), true);
+        s.remember(one("Delete"), false);
+        assert_eq!(s.known(1).unwrap().1, "Save");
+        s.remember(one("Delete"), true);
+        assert_eq!(s.known(1).unwrap().1, "Delete");
+        for i in 0..9 {
+            s.frame = vec![i];
+            s.remember(one("x"), true);
+        }
+        s.frame.clear();
+        assert!(s.known(1).is_none(), "only the last eight tabs and frames are kept");
+        let file = std::env::temp_dir().join(format!("agent-desk-state-{}.json", std::process::id()));
+        s.frame = vec![8];
+        s.save(&file).unwrap();
+        let back = State::load(&file);
+        assert_eq!((back.known(1), back.frame.as_slice(), back.handle.as_str()), (s.known(1), &[8][..], "h"));
+        fs::remove_file(file).unwrap();
+    }
+}

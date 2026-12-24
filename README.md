@@ -5,7 +5,7 @@ its own screen, mouse, keyboard and clipboard, while you keep using yours. Watch
 it in a window, take over when you want, and hand it back.
 
 One Rust binary holds the command line, the supervisor that owns each desktop,
-and the viewer (`agent-desk pane`). Each desktop is a river compositor with the
+the browser and native-app drivers, and the viewer (`agent-desk pane`). Each desktop is a river compositor with the
 Reach window manager, on Wayland.
 
 - [Quick start](#quick-start) · [Install](#install) · [Sessions](#sessions) · [Pane](#the-pane)
@@ -24,7 +24,8 @@ agent-desk pane                               # watch it, or take over
 agent-desk stop
 ```
 
-`agent-desk --help` lists every command, `agent-desk browser --help` the browser ones.
+`agent-desk --help` lists every command, `agent-desk browser --help` the browser ones, and
+`COMMAND --help` explains one. `agent-desk doctor` checks what is installed.
 
 ## Install
 
@@ -33,7 +34,6 @@ Needed to run:
 - river, and a Reach with the agent socket (`REACH_AGENT_SOCKET`)
 - the patched WayVNC, built below
 - grim, wtype, wlr-randr, wl-clipboard, dbus-run-session, gdbus
-- `/usr/bin/python3` for the browser and native-app commands
 
 Needed only for some commands:
 
@@ -42,20 +42,21 @@ Needed only for some commands:
 | `ocr`, `find-text`, `click --text` | tesseract |
 | `record` | wf-recorder |
 | `run --throwaway`, `run --offline` | bubblewrap |
-| `controls`, `press`, `fill`, `a11y` | Python `gi` with Atspi |
+| `controls`, `press`, `fill`, `a11y` | at-spi2-core |
 | `browser` | Firefox, or Chromium with chromedriver |
 | `text` | kitty |
 | `obsidian` | Obsidian |
 
-Building links libxkbcommon.
+Building links libxkbcommon. The WayVNC build script needs Python 3; nothing else does.
 
 ```sh
 cargo build --release && install -m755 target/release/agent-desk ~/.local/bin/
 install -m644 agent-desk.desktop ~/.local/share/applications/
 python3 scripts/build-wayvnc.py
+agent-desk completions zsh > ~/.local/share/zsh/site-functions/_agent-desk   # any folder in $fpath
 ```
 
-The last line builds a private WayVNC in `~/.cache/agent-desk/wayvnc-compat/`; `start`
+`build-wayvnc.py` builds a private WayVNC in `~/.cache/agent-desk/wayvnc-compat/`; `start`
 refuses to run without it. It uses the WayVNC 0.10.1 source archive Portage already
 has in `/var/cache/distfiles` (`--archive PATH` for another place), downloads
 nothing and leaves `/usr/bin/wayvnc` alone.
@@ -90,7 +91,7 @@ agent-desk -s fix-42 stop; agent-desk -s fix-42 remove   # remove drops its logs
 - **Which one:** `-s` comes before the command and outranks `AGENT_DESK_SESSION`, which
   outranks `AGENT_DESK_RUNTIME`. Inside a session, a plain `agent-desk` means that session.
 - **Profiles:** browser and Obsidian profiles are per session, so a new name starts
-  signed out. `remove` keeps them.
+  signed out. `remove` keeps them; `remove --profiles` deletes them, sign-ins included.
 - **Files are shared:** two sessions editing one file race like any two programs.
 - **Claims:** `-s a,b claim NAME` prints one `AGENT_DESK_CLAIM` that holds both tokens.
 
@@ -141,6 +142,9 @@ and change its colours or corner radius. An open pane follows the file live. Onl
 | `view [--control] [--no-open]` | Open the pane; `--control` also pauses the agent and gives you mouse and keyboard |
 | `pane` | The viewer and control window |
 | `claim NAME [IDLE_S]` / `unclaim` | Exclusive input lease; prints `export AGENT_DESK_CLAIM=…` |
+| `--as NAME COMMAND …` | Act under the claim NAME, taking it when it is free. Nothing to export, so it works when each command runs in a new shell |
+| `history [N] [--json]` | The last N (20) things the agent, you and the system did here |
+| `doctor` | What agent-desk needs from this machine, and what is missing |
 | `ask MESSAGE [--wait] [--timeout S]` | Send you a critical notification with View and Take control buttons; `--wait` blocks until Resume |
 
 **Claims.** `eval "$(agent-desk claim my-task 120)"` makes input, app and window commands
@@ -154,14 +158,15 @@ for a moment. View, pause, resume and stop stay yours and are never refused.
 | --- | --- |
 | `run [--wait-window TEXT [--timeout S]] [--throwaway] [--offline] -- COMMAND …` | Start an app using the private session environment; prints its PID. With `--wait-window`, waits for a new window whose appId/title contains TEXT and prints `PID WINDOW_ID`; if the app exits non-zero first, fails at once with the exit code (or signal) and the end of its log, instead of timing out. `--throwaway` and `--offline`: see below |
 | `changes PID` | What a `--throwaway` app added, changed or deleted in its copy of the home, and where the copies are |
-| `logs PID [--tail N]` | The last N (40) lines of an app's stdout/stderr (`app-PID.log`) |
+| `ps [--json]` | The apps started here, running and exited, with their exit codes |
+| `logs [PID] [--tail N] [--follow]` | The last N (40) lines of an app's stdout/stderr, the newest app's without PID; `--follow` keeps printing until it exits |
 | `kill PID` | End an app `run`/`obsidian` launched (its process group); `close` only asks |
 | `opened` | Links/`xdg-open` calls apps made (logged by a shim, never opened) |
 | `windows [--json]` / `focus ID` | List windows / focus one, going to its desktop |
 | `desktop N` / `send ID N` | Select desktop 1–9 / move a window to one |
 | `geometry ID X Y W H` | Float and place a window using output-local geometry |
 | `close ID` | Ask the named app window to close |
-| `text [--all] [PID]` | The exact text of a kitty started with `run`, with `--all` its scrollback too: no OCR |
+| `text [--all] [--wait TEXT [--timeout S]] [PID]` | The exact text of a kitty started with `run`, with `--all` its scrollback too: no OCR. `--wait` returns once it contains TEXT |
 
 Window ids are valid until the session restarts. Links that apps open go to a log
 (`opened`), never to your own browser.
@@ -177,9 +182,9 @@ their own sandbox and are refused in both.
 
 | Command | Purpose |
 | --- | --- |
-| `do STEP , STEP , …` | Several commands in one call, separated by a lone comma. Stops at the first that fails, says which did not run, and ends with a `look` |
+| `do STEP , STEP , …` / `do --file PATH` | Several commands in one call, separated by a lone comma, or one per line in a file (`-` is stdin). Stops at the first that fails, says which did not run, and ends with a `look` |
 | `look [PATH] [--full] [--text] [--scale F] [--timeout S]` | What an action did, in one call: waits until the screen settles (120 ms still), writes only the part that changed since the last look and where it is, and lists the windows. `--text` adds its OCR text. An app that takes longer than 0.4 s to react needs a `wait` first |
-| `wait window TEXT` / `gone TEXT\|ID` / `exit PID` / `unclaimed` / `resumed` `[--timeout S] [--exact]` | Return the moment it is so (`exit` prints the code); on timeout exit 1 and say how things stand |
+| `wait window TEXT` / `gone TEXT\|ID` / `exit PID` / `text TEXT` / `unclaimed` / `resumed` `[--timeout S] [--exact]` | Return the moment it is so (`exit` prints the code, `text` reads the screen by OCR and prints X Y); on timeout exit 1 and say how things stand |
 | `wait-window TEXT [--timeout S] [--exact]` | Print the id of a window whose appId or title contains TEXT |
 | `wait-idle [--timeout S] [--quiet S] [--threshold F] [--window ID \| --region X Y W H]` | Until frames stop changing (a caret blink is under the threshold) |
 
@@ -188,15 +193,16 @@ their own sandbox and are refused in both.
 | Command | Purpose |
 | --- | --- |
 | `move X Y` / `click [left\|middle\|right]` | Absolute pointer and buttons |
+| `click … [--double \| --triple] [--with KEYS]` | Several clicks, or one with `Ctrl` or `Ctrl+Shift` held |
 | `click [BUTTON] X Y [--force]` | Refuses (exit 3) when that spot changed since the last `look`, unless `--force` |
 | `click [BUTTON] --text TEXT [--window ID] [--timeout S]` | Find it by OCR and click it; refuses, with their places, when there are several |
-| `scroll up\|down\|left\|right [COUNT]` | Scroll through virtual pointer events |
+| `scroll up\|down\|left\|right [COUNT] [--at X Y]` | Scroll where the pointer is, or at X Y |
 | `drag X1 Y1 X2 Y2` | Left-button drag |
 | `type -- TEXT` | Literal multiline/Unicode keyboard input through wtype. An X11 window gets real US-layout keys instead, and refuses other characters: `clip set` and `key Ctrl+v` |
 | `type --keycodes [--hold MS] [--delay MS] -- TEXT` | ASCII as US-layout keys with real Shift, for remote consoles that read keycodes |
 | `key [--repeat N] [--hold MS] [--delay MS] CHORD …` / `key --down KEY` / `key --up KEY` | XKB key names/chords, several per call |
 | `release` | Release held agent keys/buttons |
-| `clip set TEXT` / `get` / `types` / `clear` `[--type MIME]` | The private clipboard (wl-copy/wl-paste); never bridged to the host |
+| `clip set TEXT` / `get` / `types` / `clear` `[--type MIME] [--file PATH] [--out PATH]` | The private clipboard (wl-copy/wl-paste); never bridged to the host. `--file` sets it from a file of any type, `--out` saves it to one |
 
 Held keys and buttons are released after five seconds without input.
 
@@ -248,8 +254,8 @@ each launch and never written. If the vault syncs (Syncthing, git), ignore `/.ob
 
 ### Exit codes
 
-0 done, 1 failed, timed out or (for `diff` and `compare`) different. Some commands add 2 for
-bad arguments, 3 for not found, stale or ambiguous, and 4 for refused until `--confirmed`.
+0 done, 1 failed, timed out or (for `diff` and `compare`) different, 2 for bad arguments, 3 for
+not found, stale or ambiguous, 4 for refused until `--confirmed`.
 
 ## Settings and files
 
@@ -299,4 +305,5 @@ directory names the tab last open in the pane (`{"session": "s2"}`), also after 
 | `agent desktop is claimed by …` | Wait, or use another session: `agent-desk -s NAME start` |
 | `agent desktop is unhealthy` | `agent-desk stop`, then `start`; the reason is in `river.log` or `supervisor.log` |
 | `start` fails | `supervisor.log` and `error.json` in the runtime directory |
-| An app doesn't open | `agent-desk logs PID` |
+| An app doesn't open | `agent-desk logs` |
+| Something is missing or odd | `agent-desk doctor` |

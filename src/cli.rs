@@ -48,13 +48,13 @@ pub struct Command {
     pub more: &'static str,
 }
 
-const ANY: usize = usize::MAX;
+pub const ANY: usize = usize::MAX;
 
-const fn o(name: &'static str, values: &'static str, help: &'static str) -> Opt {
+pub const fn o(name: &'static str, values: &'static str, help: &'static str) -> Opt {
     Opt { name, values, help }
 }
 
-const fn c(name: &'static str, operands: &'static str, takes: (usize, usize), about: &'static str, options: &'static [Opt]) -> Command {
+pub const fn c(name: &'static str, operands: &'static str, takes: (usize, usize), about: &'static str, options: &'static [Opt]) -> Command {
     Command { name, operands, about, options, takes, literal: false, more: "" }
 }
 
@@ -63,7 +63,7 @@ impl Command {
         self.literal = true;
         self
     }
-    const fn more(mut self, more: &'static str) -> Self {
+    pub const fn more(mut self, more: &'static str) -> Self {
         self.more = more;
         self
     }
@@ -229,7 +229,8 @@ usage: agent-desk [-s SESSION[,SESSION...]|all] [--as NAME] COMMAND [ARGS]
 
 const TAIL: &str = "
 Exit codes: 0 done, 1 failed (or \"no\" from wait, diff, compare), 2 typed wrong,
-            3 the spot to click changed since the last look
+            3 not found, stale or ambiguous, or the spot to click changed since the last look,
+            4 refused until --confirmed
 More on one command: agent-desk COMMAND --help";
 
 pub fn commands() -> impl Iterator<Item = &'static Command> {
@@ -249,8 +250,9 @@ impl Command {
         words.join(" ")
     }
 
-    pub fn help(&self) -> String {
-        let mut out = format!("usage: agent-desk {}\n\n{}\n", self.signature(), capital(self.about));
+    /// OF is what comes before the name: "browser " for its verbs.
+    pub fn help(&self, of: &str) -> String {
+        let mut out = format!("usage: agent-desk {of}{}\n\n{}\n", self.signature(), capital(self.about));
         if !self.options.is_empty() {
             out.push('\n');
         }
@@ -271,8 +273,12 @@ fn capital(text: &str) -> String {
 
 /// Every command with its options' names; what they mean is in the command's own help.
 pub fn help() -> String {
-    let mut out = HEAD.to_owned();
-    for (group, all) in GROUPS {
+    overview(HEAD, GROUPS) + TAIL
+}
+
+pub fn overview(head: &str, groups: &[(&str, &[Command])]) -> String {
+    let mut out = head.to_owned();
+    for (group, all) in groups {
         out.push_str(&format!("\n{group}\n"));
         for c in *all {
             let flags: Vec<String> = c.options.iter().map(|o| format!("{} {}", o.name, o.values).trim_end().to_owned()).collect();
@@ -283,7 +289,7 @@ pub fn help() -> String {
             }
         }
     }
-    out + TAIL
+    out
 }
 
 fn wrap(text: &str, indent: usize, width: usize) -> String {
@@ -317,6 +323,11 @@ pub fn suggestion<'a>(typed: &str, known: impl Iterator<Item = &'a str>) -> Opti
     if let Some((_, name)) = OTHER_NAMES.iter().find(|(other, _)| *other == typed) {
         return Some((*name).to_owned());
     }
+    nearest(&typed, known)
+}
+
+pub fn nearest<'a>(typed: &str, known: impl Iterator<Item = &'a str>) -> Option<String> {
+    let typed = typed.to_lowercase();
     let limit = 1 + typed.trim_start_matches('-').chars().count() / 4;
     known.map(|k| (distance(&typed, k), k)).filter(|(d, _)| *d <= limit).min_by_key(|(d, _)| *d).map(|(_, k)| k.to_owned())
 }
@@ -371,6 +382,17 @@ impl Parsed {
 
     pub fn i64(&self, name: &str) -> Result<Option<i64>> {
         self.parsed(name, "a whole number", |v| v.parse().ok())
+    }
+
+    /// A count within RANGE.
+    pub fn count(&self, name: &str, default: usize, range: std::ops::RangeInclusive<usize>) -> Result<usize> {
+        let what = format!("a whole number from {} to {}", range.start(), range.end());
+        Ok(self.parsed(name, &what, |v| v.parse().ok().filter(|n| range.contains(n)))?.unwrap_or(default))
+    }
+
+    /// The values of an option that can be given several times.
+    pub fn each(&self, name: &str) -> Vec<&str> {
+        self.opts.get(name).map(|uses| uses.iter().flatten().map(String::as_str).collect()).unwrap_or_default()
     }
 
     /// Every use of an option that takes X Y W H (or X Y).
@@ -441,6 +463,7 @@ impl Command {
             if a.starts_with("--") {
                 let hint = suggestion(name, self.options.iter().map(|o| o.name)).filter(|s| s.starts_with("--"));
                 let hint = hint.map(|s| format!("; did you mean {s}?")).unwrap_or_default();
+                let hint = if hint.is_empty() && self.takes.1 > 0 { " (words that start with -- go after a lone --)".into() } else { hint };
                 return usage(format!("{} has no option {name}{hint}", self.name));
             }
             p.rest.push(a.clone());
@@ -508,6 +531,8 @@ pub fn completions_zsh() -> String {
         out.push_str(&format!("      '{}:{}'\n", c.name, quote(c.about)));
     }
     out.push_str("    )\n    _describe command commands; return\n  fi\n  command=${words[i]}\n  shift $(( i - 1 )) words; (( CURRENT -= i - 1 ))\n  case $command in\n");
+    let verbs: Vec<String> = crate::browser::verbs().map(|v| format!("'{}:{}'", v.name, quote(v.about))).collect();
+    out.push_str(&format!("    browser) if (( CURRENT == 2 )); then local -a verbs=({}); _describe verb verbs; else _files; fi ;;\n", verbs.join(" ")));
     for c in commands().filter(|c| !c.options.is_empty()) {
         let specs: Vec<String> = c
             .options

@@ -1,8 +1,5 @@
 //! `doctor`: is everything here that agent-desk calls, and what is it for?
 
-use std::process::Command;
-use std::time::Duration;
-
 use anyhow::Result;
 
 use crate::sessions::private_wayvnc;
@@ -44,11 +41,6 @@ pub fn run() -> Result<i32> {
     }
     let wayvnc = private_wayvnc();
     line(is_executable(&wayvnc), true, "private WayVNC", format!("input and viewing ({}; scripts/build-wayvnc.py builds it)", wayvnc.display()));
-    let python = run_timeout(
-        Command::new("/usr/bin/python3").args(["-c", "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"]),
-        Duration::from_secs(10),
-    );
-    line(python.is_ok_and(|o| o.status.success()), false, "python3 with gi and Atspi", "controls, press, fill, a11y".into());
     let base = base_of(&runtime());
     for name in session_names(&base) {
         let root = session_root(&base, &name);

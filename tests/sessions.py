@@ -145,9 +145,10 @@ def check_look(name, kitty, tmp):
 
 
 FORM = """
-import gi
+import gi, os, signal
+gi.require_version('Atk', '1.0')
 gi.require_version('Gtk', '3.0')
-from gi.repository import GLib, Gtk
+from gi.repository import Atk, GLib, Gtk
 w = Gtk.Window(title='native-form')
 b = Gtk.Box(orientation=1)
 w.add(b)
@@ -183,26 +184,19 @@ def insert(_):
 add(Gtk.Button(label='Insert')).connect('clicked', insert)
 add(Gtk.Button(label='Take out')).connect('clicked', lambda _: b.remove(first))
 add(Gtk.Button(label='Later')).connect('clicked', lambda _: GLib.timeout_add(1200, lambda: out.set_label('renamed')))
+# Hangs as it is pressed.
+class Hang(Gtk.ButtonAccessible, Atk.Action):
+    def do_do_action(self, _):
+        os.kill(os.getpid(), signal.SIGSTOP)
+        out.set_label('hung, then saved')
+        return True
+class HangButton(Gtk.Button):
+    pass
+HangButton.set_accessible_type(Hang)
+add(HangButton(label='Hang'))
 add(Gtk.Button(label='Off')).set_sensitive(False)
 w.show_all()
 Gtk.main()
-"""
-
-
-# The helper as the session runs it, but its press finds the app stopped.
-HANG = """
-import os, signal, sys, gi
-gi.require_version('Atspi', '2.0')
-from gi.repository import Atspi
-send = Atspi.Action.do_action
-def hang(*what):
-    os.kill(int(pid), signal.SIGSTOP)
-    return send(*what)
-Atspi.Action.do_action = hang
-helper, pid = sys.argv.pop(1), sys.argv.pop(1)
-sys.argv[0] = helper
-sys.path.insert(0, os.path.dirname(helper))
-exec(compile(open(helper).read(), helper, 'exec'))
 """
 
 
@@ -303,17 +297,13 @@ def check_native(name, kitty, tmp):
     check('a missing name is refused', code(*s, 'press', 'Nowhere')[0] == 3)
     c, said = code(*s, 'fill', 'City=x', 'Nowhere=y')
     check('fill changes nothing if one field is missing', c == 3 and 'Málaga' in desk(*s, 'controls'))
-    # The app hangs right as the press is sent, and gets to it later.
-    desk(*s, 'fill', 'City=late')
-    env = dict(x.split('=', 1) for x in Path(f'/proc/{pid}/environ').read_text().split('\0') if '=' in x)
+    # The app hangs while it handles the press, and finishes it later.
     try:
-        said = subprocess.run(['/usr/bin/python3', '-c', HANG, next(BASE.rglob('helpers/a11y.py')), pid, 'press', 'Save'],
-                              env=env, capture_output=True, text=True, timeout=30).stdout
+        said = code(*s, 'press', 'Hang')[1]
     finally:
         os.kill(int(pid), signal.SIGCONT)
-    check('a press without an answer says it may have happened', 'may have happened' in said and 'before repeating' in said)
-    check('and does not call the controls of a hung app gone', 'does not answer' in said and '\n- ' not in said)
-    until('as it did', lambda: "'saved late" in desk(*s, 'controls'))
+    check('a press that hangs the app says so, and calls no control gone', 'form.py does not answer' in said and '\n- ' not in said)
+    until('as it did', lambda: "'hung, then saved'" in desk(*s, 'controls'))
     at = time.monotonic()
     said = desk(*s, 'press', 'Ask')
     check('a press that opens a dialog returns', time.monotonic() - at < 5 and "'OK'" in said)

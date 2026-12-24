@@ -4,7 +4,7 @@
 content instead of pixels, so it also works while the window is covered. You can watch
 or take over at any time. `agent-desk browser --help` has the full syntax; this page
 says what the commands do that the syntax doesn't. How it works inside is in
-[CLAUDE.md](../CLAUDE.md#browser-helper).
+[CLAUDE.md](../CLAUDE.md#browser).
 
 ```sh
 agent-desk browser start
@@ -50,7 +50,13 @@ On timeout (default 10 s, at most 300) it exits 3 with what is still missing. Us
 - **`upload`** sets files on a file input, or on the button or label that belongs to it.
 - **`hover`** reports what appeared. It lasts until the next pointer action.
 - **`drag`** works for sliders, sortables and HTML5 drag and drop.
-- **`download`** saves to `~/Downloads/agent-desk`.
+- **`download`** saves to `~/Downloads/agent-desk`, under a new name if one is taken.
+- **`press`** also takes `--double` and `--right`. A field the browser itself rejects shows its
+  message in the listing: `[invalid: Please enter an email address.]`.
+- **`fill`** knows colours (`#ff8800`), dates and times (`2026-12-24`, `09:30`), ranges, and lists
+  with several choices (`Toppings=Ham,Olives`), and refuses what the field can't hold.
+- **`table`** lists the page's tables; `table 2` prints one as tab-separated rows, `--json` as
+  arrays of cells. **`pdf PATH`** saves the page as a PDF.
 
 ### Guards
 
@@ -72,15 +78,14 @@ These exit 4 instead of acting:
 | `console` | Page errors, unhandled rejections, failed loads, `console.error` and `warn` | |
 | `net` | `fetch` and `XMLHttpRequest` calls: method, status, time, path, size | |
 | `links --check` | Dead links, images, scripts, frames and `#fragments` | any is dead |
+| `perf` | Load timings, layout shift, weight and the slowest files | |
 | `a11y` | Missing names, labels and `alt`, low contrast, skipped headings, bad ids and tabindex | any finding |
 | `responsive DIR` | A screenshot per width, and what makes the page scroll sideways | any width overflows |
 | `report DIR` | All evidence for one page in a folder, with a PASS/FAIL `report.md` | errors or dead links |
 
-- **`console` and `net`** record from the first browser command on a page, so they miss what
-  fails while it loads, also after `reload`. "No errors" doesn't mean a clean load. To see
-  failed requests from loading, read their status with
-  `js 'return performance.getEntriesByType("resource").map(e=>e.responseStatus+" "+e.name).join("\n")'`.
-  Reading clears both unless you add `--keep`.
+- **`console` and `net`** record from before a page's own scripts run, through a small extension
+  in the agent's browser profile. When a page was not recorded from the start (one that was
+  already open), they say so, and `reload` fixes it. Reading clears both unless you add `--keep`.
 - **`net`** shows query strings as `?…` and never keeps request bodies; a token in the path
   still shows. `--body` adds the first 300 characters of each failed response, which stay in
   the site's `sessionStorage` until read. Page loads, images and `sendBeacon` aren't listed.
@@ -93,7 +98,7 @@ These exit 4 instead of acting:
 - **`responsive`** ignores content in its own scroller and `position: fixed` elements, and
   restores the viewport afterwards.
 - **`report`** refuses a folder that isn't empty without `--force`. Failed requests are listed
-  but don't change the verdict, and a script error during loading isn't seen, so it can still PASS. It keeps the console buffer, and counts only this page's errors.
+  but don't change the verdict. It keeps the console buffer, and counts only this page's errors.
 
 **Screenshots.** `shot` saves the page, `--full` all of it, `--control` or `--sel` one element.
 An element larger than the viewport is cropped, and the output says so.
