@@ -23,7 +23,7 @@ const box = (s) => { if (s === page) return [0, innerHeight]; const r = s.getBou
 const inView = (e) => { const r = spot(e).getBoundingClientRect();
   return r.right > 0 && r.left < innerWidth && scrollers(e).every(s => { const [a, b] = box(s);
     return (r.top >= a - 1 && r.bottom <= b + 1) || (r.top <= a && r.bottom >= b); }); };
-for (const root of [document.body, ...deepAll('*').map(e => e.shadowRoot).filter(Boolean)])
+for (const root of [document.body, ...deepAll('*').map(rootOf).filter(Boolean)])
   for (const e of matches(root)) {
     if (!shown(e)) continue;
     const from = spot(e).getBoundingClientRect().top;

@@ -9,8 +9,10 @@ const add = (kind, url, text, e) => {
   let bad = null;
   const here = new URL(location.href); here.hash = ''; const there = new URL(u.href); there.hash = '';
   if (kind === 'link' && u.hash.length > 1 && there.href === here.href) {
-    const id = decodeURIComponent(u.hash.slice(1));
-    if (!document.getElementById(id) && !document.getElementsByName(id).length) bad = 'missing #' + id;
+    let id = u.hash.slice(1);
+    try { id = decodeURIComponent(id); } catch (err) {}  // a stray % is no reason to stop
+    // #/users and #!users are routes of the page's own script, #top is always there.
+    if (!/^(top$|[\/!]|:~:)/i.test(id) && !document.getElementById(id) && !document.getElementsByName(id).length) bad = 'missing #' + id;
   }
   out.push({kind, url: u.href, text: (text || '').replace(/\s+/g, ' ').trim().slice(0, 60), bad});
 };

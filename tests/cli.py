@@ -282,6 +282,7 @@ def part_steps(tmp, reach):
     c, said = code(*s, 'do', 'key', 'x', ',', 'key', 'Return', ',', 'shot', '--windw', 1)
     time.sleep(.2)
     check('a typo in the last step runs none', c == 2 and 'step 3' in said and 'nothing was run' in said and 'x' not in (tmp / 'typed').read_text())
+    check('browser steps are checked too', all(code(*s, 'do', 'key', 'x', ',', 'browser', *bad)[0] == 2 for bad in (['clik', 'Save'], ['press'], ['controls', '--limit', 'many'])) and 'x' not in (tmp / 'typed').read_text())
     c, said = code(*s, 'do', 'key', 'Return', ',', 'wait', 'text', 'nowhere at all', '--timeout', '.1', ',', 'key', 'x')
     check('the first that fails ends it, and says what was left', c == 1 and 'stopped at step 2 of 3' in said and 'not run: key x' in said)
     check('`wait SECONDS` just waits', code(*s, 'wait', '.1')[0] == 0)

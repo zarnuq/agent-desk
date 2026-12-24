@@ -148,7 +148,7 @@ pub fn changes(root: &Path, pid: &str) -> Result<String> {
     let (cache, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, p)| p.starts_with(".cache"));
     let mut out = format!("its copies are in {}\n", upper.display());
     for (what, path) in rest.iter().take(LIMIT) {
-        out.push_str(&format!("{what} ~/{}\n", shown(&path.display().to_string())));
+        out.push_str(&format!("{what} ~/{}\n", safe_name(&path.display().to_string())));
     }
     if rest.is_empty() {
         out.push_str("nothing changed\n");

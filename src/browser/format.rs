@@ -9,12 +9,23 @@ use super::text::*;
 use crate::cli::usage;
 use crate::util::get_str;
 
+/// What starts a line is one of our own words, whatever the page has put in its storage.
+fn kind(e: &Value) -> &'static str {
+    let of = get_str(e, "kind");
+    ["error", "rejection", "load", "console", "warn", "csp"].into_iter().find(|k| *k == of).unwrap_or("?")
+}
+
+fn method(e: &Value) -> &str {
+    Some(get_str(e, "method")).filter(|m| (1..=16).contains(&m.len()) && m.bytes().all(|b| b.is_ascii_uppercase())).unwrap_or("?")
+}
+
 /// Entries in time order, a run of the same message folded into ×N.
 pub fn console(entries: &[Value], limit: usize) -> String {
     let mut rows: Vec<(String, usize)> = Vec::new();
     for e in by_time(entries) {
-        let src = Some(get_str(e, "src")).filter(|s| !s.is_empty()).map(|s| format!("  ({s})")).unwrap_or_default();
-        let row = format!("{:<9} {}{src}", get_str(e, "kind"), get_str(e, "msg"));
+        // From the page's own storage, all of it: it could have written there itself.
+        let src = Some(get_str(e, "src")).filter(|s| !s.is_empty()).map(|s| format!("  ({})", shown(s, 100))).unwrap_or_default();
+        let row = format!("{:<9} {}{src}", kind(e), shown(get_str(e, "msg"), 520));
         match rows.last_mut() {
             Some((last, n)) if *last == row => *n += 1,
             _ => rows.push((row, 1)),
@@ -45,14 +56,14 @@ pub fn failed_request(e: &Value) -> bool {
 pub fn request_line(e: &Value) -> String {
     let status = match &e["status"] {
         Value::Number(n) if n.as_u64() == Some(0) => "ERR".into(),
-        Value::String(word) => word.clone(),
+        Value::String(word) => shown(word, 20),
         other => other.to_string(),
     };
     let size = e["size"].as_u64().map(|n| format!("{n} B")).unwrap_or_default();
     let meta: Vec<&str> = [get_str(e, "type"), &size].into_iter().filter(|s| !s.is_empty()).collect();
-    let meta = if meta.is_empty() { String::new() } else { format!(" ({})", squeeze(&meta.join(", "))) };
-    let error = Some(squeeze(get_str(e, "error"))).filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
-    format!("{:<6} {status} {}ms {}{meta}{error}", squeeze(get_str(e, "method")), e["ms"], squeeze(get_str(e, "url")))
+    let meta = if meta.is_empty() { String::new() } else { format!(" ({})", shown(&meta.join(", "), 120)) };
+    let error = Some(shown(get_str(e, "error"), 200)).filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
+    format!("{:<6} {status} {}ms {}{meta}{error}", method(e), e["ms"].as_f64().unwrap_or(0.0), shown(get_str(e, "url"), 220))
 }
 
 /// Which of the recorded requests to show.
@@ -73,7 +84,7 @@ pub fn requests(entries: &[Value], here: &str, what: &Requests) -> String {
         let mut row = other_page(get_str(e, "page"), here) + &request_line(e);
         let body = squeeze(get_str(e, "body"));
         if what.body && !body.is_empty() {
-            row += &format!("\n    {}", cut(&body, 300));
+            row += &format!("\n    {}", shown(&body, 300));
         }
         rows.push(row);
     }
@@ -86,7 +97,7 @@ pub fn other_page(page: &str, here: &str) -> String {
         return String::new();
     }
     let path = page.splitn(4, '/').nth(3).unwrap_or(page);
-    format!("[{}] ", if path.is_empty() { "/" } else { path })
+    format!("[{}] ", if path.is_empty() { "/".into() } else { shown(path, 100) })
 }
 
 /// report.md: the verdict on line 3, then what failed, then the files.
@@ -111,10 +122,10 @@ impl Report<'_> {
 
     pub fn text(&self) -> String {
         let list = |rows: Vec<String>| if rows.is_empty() { "(none)".into() } else { rows.join("\n") };
-        let src = |e: &Value| Some(get_str(e, "src")).filter(|s| !s.is_empty()).map(|s| format!(" ({s})")).unwrap_or_default();
-        let title = if self.title.is_empty() { "(untitled)" } else { self.title };
+        let src = |e: &Value| Some(get_str(e, "src")).filter(|s| !s.is_empty()).map(|s| format!(" ({})", shown(s, 100))).unwrap_or_default();
+        let title = if self.title.is_empty() { "(untitled)".into() } else { shown(self.title, 200) };
         let mut out = format!("# {title}\n<{}>\n{}\n\n## Page errors\n", self.url, self.verdict());
-        out += &list(self.errors.iter().map(|e| format!("- {}: {}{}", get_str(e, "kind"), get_str(e, "msg"), src(e))).collect());
+        out += &list(self.errors.iter().map(|e| format!("- {}: {}{}", kind(e), shown(get_str(e, "msg"), 520), src(e))).collect());
         if self.late {
             out += "\n(recording began after the page loaded: earlier errors were not seen; reload and report again)";
         }
@@ -167,7 +178,7 @@ pub fn a11y(got: &Value, order: &[Value], limit: usize) -> String {
     let counts: Vec<String> = counts.iter().map(|((_, rule), n)| format!("{rule} {n}")).collect();
     let more = if got["full"] == true { "+" } else { "" };
     let mut lines = vec![if found.is_empty() { "no static findings".into() } else { format!("{}{more} finding{}: {}", found.len(), s(found.len()), counts.join(", ")) }];
-    let text = |f: &Value, key: &str| squeeze(get_str(f, key));
+    let text = |f: &Value, key: &str| shown(get_str(f, key), 300);
     lines.extend(found.iter().take(limit).map(|f| format!("{:16} {}  {}", get_str(f, "rule"), text(f, "where"), text(f, "detail"))));
     if found.len() > limit {
         lines.push(format!("… {} more (--limit N)", found.len() - limit));
@@ -186,7 +197,7 @@ pub fn a11y(got: &Value, order: &[Value], limit: usize) -> String {
             let flags = [("no focus ring", f["ring"] != true), ("hidden", f["shown"] != true), ("stuck", stuck.contains(&i))];
             let flags: Vec<&str> = flags.iter().filter(|(_, bad)| *bad).map(|(what, _)| *what).collect();
             let flags = if flags.is_empty() { String::new() } else { format!("  ⚠ {}", flags.join(", ")) };
-            lines.push(format!("{:3} {} '{}'{flags}", i + 1, get_str(f, "role"), text(f, "name")));
+            lines.push(format!("{:3} {} '{}'{flags}", i + 1, text(f, "role"), text(f, "name")));
         }
     }
     lines.join("\n")
@@ -208,7 +219,7 @@ pub fn perf(p: &Value) -> String {
         Some(n) => format!("{n} ms"),
     };
     const HERE: &str = "not measured by this browser";
-    let largest = Some(squeeze(get_str(p, "lcpOf"))).filter(|t| !t.is_empty()).map(|t| format!("  ({t})")).unwrap_or_default();
+    let largest = Some(squeeze(get_str(p, "lcpOf"))).filter(|t| !t.is_empty()).map(|t| format!("  ({})", shown(&t, 100))).unwrap_or_default();
     let shift = p["cls"].as_f64().map_or(HERE.into(), |n| format!("{n:.3}{}", if n > 0.25 { "  POOR (over 0.25)" } else { "" }));
     let blocked = p["long"][1].as_f64().map_or(HERE.into(), |n| format!("{n} ms in {} long tasks", p["long"][0]));
     let files: Vec<&Value> = p["files"].as_array().into_iter().flatten().collect();

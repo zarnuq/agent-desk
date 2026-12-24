@@ -49,7 +49,13 @@ impl Engine {
 
 fn failure(error: &Value) -> anyhow::Error {
     let text = |key: &str| error[key].as_str().unwrap_or_default().to_owned();
-    anyhow!("{}: {}", text("error"), super::text::cut(&text("message"), 300))
+    // chromedriver repeats the kind and adds its version on lines of their own.
+    let (kind, said) = (text("error"), text("message"));
+    let mut said = said.lines().next().unwrap_or_default();
+    while let Some(rest) = said.strip_prefix(&kind).and_then(|r| r.strip_prefix(": ")) {
+        said = rest;
+    }
+    anyhow!("{kind}: {}", super::text::cut(said, 300))
 }
 
 /// Marionette's wire protocol: JSON with its length in front.
@@ -61,9 +67,11 @@ pub struct Marionette {
 impl Marionette {
     pub fn new(port: u16) -> Result<Self> {
         let sock = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
-        sock.set_read_timeout(Some(Duration::from_secs(60)))?;
+        sock.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut m = Marionette { sock: BufReader::new(sock), last: 0 };
-        m.read()?; // its greeting
+        if m.read().is_err() {
+            bail!("port {port} is taken by something that is no Firefox under automation; name the browser's own with --port N"); // it greets first
+        }
         Ok(m)
     }
 
@@ -80,6 +88,7 @@ impl Marionette {
 
     pub fn cmd(&mut self, name: &str, params: Value) -> Result<Value> {
         self.last += 1;
+        self.sock.get_ref().set_read_timeout(Some(Duration::from_secs(if name == "WebDriver:NewSession" { 30 } else { 60 })))?;
         let text = json!([0, self.last, name, params]).to_string();
         self.sock.get_mut().write_all(format!("{}:{text}", text.len()).as_bytes())?;
         loop {
@@ -160,11 +169,9 @@ impl ChromeDriver {
     fn http(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let (status, mut reply) = http(self.port, method, path, body, self.timeout)?;
         let value = reply["value"].take();
-        if value["error"].is_string() {
-            return Err(failure(&value));
-        }
+        // By the status: a script may return an object with an `error` of its own.
         if status >= 400 {
-            bail!("chromedriver HTTP {status}");
+            return Err(if value["error"].is_string() { failure(&value) } else { anyhow!("chromedriver HTTP {status}") });
         }
         Ok(value)
     }
@@ -190,7 +197,7 @@ impl ChromeDriver {
         }
         let caps = json!({
             "browserName": "chrome", "goog:chromeOptions": {"debuggerAddress": format!("127.0.0.1:{}", self.debug_port)},
-            "pageLoadStrategy": params["pageLoadStrategy"], "unhandledPromptBehavior": params["unhandledPromptBehavior"],
+            "pageLoadStrategy": params["pageLoadStrategy"], "unhandledPromptBehavior": params["unhandledPromptBehavior"], "timeouts": params["timeouts"],
         });
         let got = self.http("POST", "/session", Some(&json!({"capabilities": {"alwaysMatch": caps}})))?;
         self.session = got["sessionId"].as_str().map(str::to_owned);

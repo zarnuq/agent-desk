@@ -4,9 +4,8 @@ const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
 const shown = (e) => e.getClientRects().length > 0;
 const cell = (c) => {
   const held = [...c.querySelectorAll('input,select,textarea')].filter(shown).map(f => /^(checkbox|radio)$/.test(f.type) ? (f.checked ? 'x' : '-')
-    : f.type === 'password' ? '••••' : f.tagName === 'SELECT' ? [...f.selectedOptions].map(o => o.text).join(', ') : f.value);
-  const text = [...c.querySelectorAll('select')].reduce((t, s) => t.replace(s.innerText, ''), c.innerText || '');
-  return clean([text, ...held].join(' ')) || clean([...c.querySelectorAll('img[alt]')].map(i => i.alt).join(' '));
+    : isSecret(f) ? (f.value && '••••') : f.tagName === 'SELECT' ? [...f.selectedOptions].map(o => o.text).join(', ') : f.value);
+  return clean([textOf(c), ...held].join(' ')) || clean([...c.querySelectorAll('img[alt]')].map(i => i.alt).join(' '));
 };
 const grid = (t) => {
   const rows = [], native = t.tagName === 'TABLE' && t.rows.length;

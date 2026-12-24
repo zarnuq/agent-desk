@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 
 use super::engine::{el, ELEM};
 use super::lifecycle::downloads;
-use super::page::Item;
+use super::page::{timed_out, Item};
 use super::text::*;
-use super::{refused, scripts, show, stale, stdin_text, Browser};
+use super::{plain, refused, scripts, show, stale, stdin_text, Browser};
 use crate::cli::{usage, Usage};
 use crate::util::*;
 
@@ -26,6 +26,7 @@ const CTRL: char = '\u{e009}';
 const SHIFT: char = '\u{e008}';
 const ALT: char = '\u{e00a}';
 const META: char = '\u{e03d}';
+const BACKSPACE: char = '\u{e003}';
 const ENTER: char = '\u{e007}';
 const RETURN: char = '\u{e006}';
 const INSERT: char = '\u{e016}';
@@ -45,7 +46,7 @@ fn key_code(name: &str) -> Option<char> {
         "return" => RETURN,
         "tab" => TAB,
         "escape" | "esc" => '\u{e00c}',
-        "backspace" => '\u{e003}',
+        "backspace" => BACKSPACE,
         "delete" | "del" => '\u{e017}',
         "insert" => INSERT,
         "space" => ' ',
@@ -90,6 +91,21 @@ fn chord(combo: &str) -> Result<Vec<char>> {
     Ok(keys)
 }
 
+/// Does this chord put a character in a field?
+fn types(keys: &[char]) -> bool {
+    keys.split_last().is_some_and(|(last, held)| !has_key_codes(&last.to_string()) && !held.iter().any(|k| [CTRL, META, ALT].contains(k)))
+}
+
+/// A key or chord the history may name: known, and no typed character.
+pub fn is_named(combo: &str) -> bool {
+    chord(combo).is_ok_and(|keys| !types(&keys))
+}
+
+/// TEXT as it is typed. A line break is Shift+Enter: plain Enter sends the message in a chat's box.
+fn keystrokes(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', &String::from_iter([SHIFT, ENTER, SHIFT]))
+}
+
 /// NAME=VALUE ... (split at the first =) or a JSON object in FILE (- is stdin), in order.
 pub fn parse_fill(words: &[String], file: Option<&str>) -> Result<Vec<(String, String)>> {
     let mut pairs = Vec::new();
@@ -125,11 +141,28 @@ pub fn parse_fill(words: &[String], file: Option<&str>) -> Result<Vec<(String, S
     Ok(pairs)
 }
 
-/// The files to send (links resolved: what was checked is what is sent) and those that need
-/// --confirmed: outside /tmp, ~/Downloads/agent-desk and a working directory inside the home or
-/// /tmp (not the home itself), or with a dot component (.ssh, .env). Only fixed places count,
-/// never ones the caller's environment names (TMPDIR=/ would open everything).
-fn upload_files(paths: &[String], cwd: &Path, home: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+/// Why PATH (links resolved) needs --confirmed, if it does: outside /tmp, ~/Downloads/agent-desk and a working
+/// directory inside the home or /tmp (not the home itself, nor a dot folder such as ~/.ssh), or with a dot
+/// component below those (.env). Only fixed places count, never ones the caller's environment names (TMPDIR=/
+/// would open everything).
+fn private_path(path: &Path, cwd: &Path, home: &Path) -> Option<String> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let dot = |p: &std::ffi::OsStr| p.as_encoded_bytes().starts_with(b".");
+    let (cwd, home) = (real(cwd), real(home));
+    let mut free = vec![PathBuf::from("/tmp"), real(&home.join("Downloads/agent-desk"))];
+    if cwd != home && (cwd.starts_with(&home) || cwd.starts_with("/tmp")) && !cwd.file_name().is_some_and(dot) {
+        free.push(cwd);
+    }
+    // The deepest one it is in: below ~/.cache/x/web only what comes after that counts.
+    match free.iter().filter_map(|d| path.strip_prefix(d).ok()).min_by_key(|rest| rest.components().count()) {
+        None => Some("is outside /tmp, the working directory and ~/Downloads/agent-desk".into()),
+        Some(rest) => rest.components().find(|c| dot(c.as_os_str())).map(|c| format!("is private by its name ({} starts with a dot)", c.as_os_str().display())),
+    }
+}
+
+/// The files to send (links resolved: what was checked is what is sent), and the first that needs --confirmed
+/// with the reason.
+fn upload_files(paths: &[String], cwd: &Path, home: &Path) -> Result<(Vec<PathBuf>, Option<String>)> {
     let mut files = Vec::new();
     for p in paths {
         if p.contains(['\n', '\r']) || has_key_codes(p) {
@@ -140,15 +173,27 @@ fn upload_files(paths: &[String], cwd: &Path, home: &Path) -> Result<(Vec<PathBu
             _ => return usage(format!("not a file: {p}")),
         }
     }
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let (cwd, home) = (real(cwd), real(home));
-    let mut free = vec![PathBuf::from("/tmp"), real(&home.join("Downloads/agent-desk"))];
-    if cwd != home && (cwd.starts_with(&home) || cwd.starts_with("/tmp")) {
-        free.push(cwd);
+    let why = files.iter().find_map(|f| private_path(f, cwd, home).map(|why| format!("{} {why}", f.display())));
+    Ok((files, why))
+}
+
+/// FILE into the folder TO, under a new name if its own is taken there.
+fn move_into(file: &Path, to: &Path) -> Result<PathBuf> {
+    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let (stem, end) = (part(file.file_stem()), Some(part(file.extension())).filter(|e| !e.is_empty()).map(|e| format!(".{e}")).unwrap_or_default());
+    for n in 0..1000 {
+        let target = to.join(if n == 0 { format!("{stem}{end}") } else { format!("{stem} ({n}){end}") });
+        match fs::File::create_new(&target) {
+            Ok(mut into) => {
+                std::io::copy(&mut fs::File::open(file)?, &mut into)?;
+                fs::remove_file(file)?;
+                return Ok(target);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    let hidden = |f: &Path| f.components().any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."));
-    let outside = files.iter().filter(|f| hidden(f) || !free.iter().any(|d| f.starts_with(d))).cloned().collect();
-    Ok((files, outside))
+    bail!("{} has a thousand files of that name", to.display())
 }
 
 fn pointer_to(origin: Value, x: i64, y: i64, ms: u32) -> Value {
@@ -168,6 +213,10 @@ fn drag_steps(from: &Value, to: &Value) -> Vec<Value> {
     steps
 }
 
+fn submits(button: &str) -> String {
+    format!("Enter submits a form whose button is {}; tell the person what it does and repeat with --confirmed only after they confirm.", quote(button))
+}
+
 fn may_fill_secrets() -> bool {
     std::env::var("AGENT_DESK_SECRET_FIELDS").is_ok_and(|v| v == "allow")
 }
@@ -185,8 +234,9 @@ impl Browser {
         }
         let item = self.resolve(what, role)?;
         let by_number = what.parse::<u64>().is_ok();
-        if by_number && self.state.known(item.n).is_some_and(|(role, name)| (role, name) != (&item.role, &item.name)) {
-            return stale(format!("control {} changed since it was listed (now {} {}); run controls again", item.n, item.role, quote(&item.name)));
+        if by_number && self.state.known(item.n).is_some_and(|was| !item.still(was)) {
+            let now = self.print(&[&item], 1, false, "");
+            return stale(format!("control {} changed since it was listed. It is this now, and its number stands for that from here on:\n{now}", item.n));
         }
         if item.is("disabled") {
             return stale(format!("{} is disabled", item.label()));
@@ -219,7 +269,7 @@ impl Browser {
         if self.is_select(item)? {
             let got = self.js(scripts::CHOOSE, args)?;
             if let Some(error) = got["error"].as_str() {
-                let options: Vec<&str> = got["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let options: Vec<String> = got["options"].as_array().into_iter().flatten().filter_map(|o| Some(shown(o.as_str()?, 80))).collect();
                 return stale(format!("{}: {error}; options: {}", item.label(), options.join(", ")));
             }
             return Ok(Some(get_str(&got, "chose").to_owned()));
@@ -231,14 +281,24 @@ impl Browser {
         Ok(got["value"].as_str().map(str::to_owned))
     }
 
+    /// Empty a field. An editor that keeps its own copy of what it shows (ProseMirror, Lexical) only believes keys.
+    fn clear(&mut self, id: &str) -> Result<()> {
+        const SELECT: &str = "const e = arguments[0]; if (!e.isContentEditable) return false; e.focus();
+             const r = document.createRange(), s = getSelection(); r.selectNodeContents(e); s.removeAllRanges(); s.addRange(r); return true;";
+        if self.js(SELECT, json!([el(id)]))? != true {
+            return self.act("WebDriver:ElementClear", json!({"id": id})).map(|_| ());
+        }
+        self.send_chord(&[BACKSPACE])
+    }
+
     /// Put text in a field and return (what it holds now, what was meant).
     fn set_value(&mut self, item: &Item, text: &str) -> Result<(String, String)> {
+        let (item, id) = self.reach(item)?;
         let n = item.n;
-        if is_box(item) {
+        if is_box(&item) {
             let word = |on: bool| if on { "on" } else { "off" }.to_owned();
             let on = on_off(text).unwrap_or_default(); // check_value refused anything else
             if self.checked(n)? != on {
-                let id = self.element(n)?;
                 self.click(&id)?;
                 let until = monotonic() + 1.0; // an app may set aria-checked after the click
                 while self.checked(n)? != on && monotonic() < until {
@@ -247,14 +307,13 @@ impl Browser {
             }
             return Ok((word(self.checked(n)?), word(on)));
         }
-        let want = match self.set_special(item, text, false)? {
+        self.may_act()?;
+        let want = match self.set_special(&item, text, false)? {
             Some(set) => set,
             None => {
-                let id = self.element(n)?;
-                self.js("arguments[0].scrollIntoView({block: 'center'})", json!([el(&id)]))?;
-                self.cmd("WebDriver:ElementClear", json!({"id": id}))?;
+                self.clear(&id)?;
                 if !text.is_empty() {
-                    self.cmd("WebDriver:ElementSendKeys", json!({"id": id, "text": text}))?;
+                    self.act("WebDriver:ElementSendKeys", json!({"id": id, "text": keystrokes(text)}))?;
                 }
                 text.to_owned()
             }
@@ -299,7 +358,7 @@ impl Browser {
             self.check_value(item, value, confirmed)?;
         }
         let mark = self.mark()?;
-        let (mut rows, mut bad) = (Vec::new(), 0);
+        let (mut rows, mut bad, mut halted) = (Vec::new(), 0, None);
         for (item, value) in &items {
             let what = format!("{} {} {}", item.n, item.role, quote(cut(&item.name, 40)));
             match self.set_value(item, value) {
@@ -308,15 +367,24 @@ impl Browser {
                     bad += 1;
                     rows.push(format!("MISMATCH {what} = {} (sent {}: autocomplete or a mask rewrote it)", quote(&got), quote(&want)));
                 }
-                Err(e) if e.is::<super::Stop>() => {
-                    // Covered, say: name it, with what the other fields took.
+                Err(e) => {
+                    // Covered, say: name it, with what the other fields took. Paused, or a dialog on top: nothing more goes in.
                     bad += 1;
-                    rows.push(format!("FAILED   {what}: {e}"));
+                    rows.push(format!("FAILED   {what}: {}", plain(&e)));
+                    halted = self.may_act().err();
+                    if halted.is_some() || self.dialog().is_some() {
+                        rows.extend(items.iter().skip(rows.len()).map(|(i, _)| format!("not tried {} {} {}", i.n, i.role, quote(cut(&i.name, 40)))));
+                        break;
+                    }
                 }
-                Err(e) => return Err(e),
             }
         }
-        let out = format!("{}\n{}", rows.join("\n"), self.changes(&mark)?);
+        let used: Vec<u64> = items.iter().map(|(i, _)| i.n).collect();
+        let out = format!("{}\n{}", rows.join("\n"), self.changes(&mark, &used)?);
+        if let Some(why) = halted {
+            show(&out);
+            return Err(why);
+        }
         if bad > 0 {
             show(&out);
             bail!("{bad} of {} fields did not take their value", items.len());
@@ -337,17 +405,14 @@ impl Browser {
             None => {}
         }
         if enter && !confirmed {
-            let submits = self.js(scripts::SUBMITS, json!([item.n.to_string()]))?;
-            if let Some(bad) = submits.as_array().into_iter().flatten().filter_map(Value::as_str).find(|name| risky(name)) {
-                return refused(format!(
-                    "Enter submits a form whose button is {}; tell the person what it does and repeat with --confirmed only after they confirm.",
-                    quote(bad)
-                ));
+            let submit = self.js(scripts::SUBMITS, json!([item.n.to_string()]))?;
+            if let Some(bad) = submit.as_str().filter(|name| risky(name)) {
+                return refused(submits(bad));
             }
         }
         let mark = self.mark()?;
-        let id = self.element(item.n)?;
         let what = format!("{} {} {}", item.n, item.role, quote(&item.name));
+        let mut id = String::new();
         let said = if let Some(text) = text {
             let (got, want) = self.set_value(&item, text)?;
             if squeeze(&got) != squeeze(&want) {
@@ -355,6 +420,7 @@ impl Browser {
             }
             format!("{what} = {} (read back)", quote(&got))
         } else {
+            id = self.reach(&item)?.1;
             match how {
                 Click::Once => {
                     self.click(&id)?;
@@ -371,9 +437,21 @@ impl Browser {
             }
         };
         if enter {
-            self.cmd("WebDriver:ElementSendKeys", json!({"id": id, "text": ENTER}))?;
+            if id.is_empty() {
+                id = self.element(item.n)?;
+            }
+            self.go(|b| b.act("WebDriver:ElementSendKeys", json!({"id": id, "text": ENTER})))?;
         }
-        Ok(format!("{said}\n{}", self.changes(&mark)?))
+        Ok(format!("{said}\n{}", self.changes(&mark, &[item.n])?))
+    }
+
+    /// Input that may lead to another page: one that takes longer than LOAD_MS to answer is no failed click.
+    /// `changes` says that it is still loading.
+    fn go(&mut self, input: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        match input(self) {
+            Err(e) if timed_out(&e) => Ok(Value::Null),
+            other => other,
+        }
     }
 
     /// Where a click on this lands for real, or a refusal naming what covers it.
@@ -388,10 +466,9 @@ impl Browser {
     /// A click a person could make. Where WebDriver sees something else on top, click that spot
     /// for real if it belongs to the control, else refuse.
     fn click(&mut self, id: &str) -> Result<()> {
-        self.js("arguments[0].scrollIntoView({block: 'center'})", json!([el(id)]))?;
         for pause in [0.4, 0.0] {
             // Once more: an animation may be passing.
-            match self.cmd("WebDriver:ElementClick", json!({"id": id})) {
+            match self.go(|b| b.act("WebDriver:ElementClick", json!({"id": id}))) {
                 Ok(_) => return Ok(()),
                 Err(e) if !e.to_string().contains("intercepted") && !e.to_string().contains("not interactable") => return Err(e),
                 Err(_) => sleep(pause),
@@ -421,7 +498,7 @@ impl Browser {
     /// One pointer action sequence, then release whatever it left pressed.
     fn pointer(&mut self, steps: Vec<Value>) -> Result<()> {
         let actions = json!({"actions": [{"type": "pointer", "id": "agent-desk", "parameters": {"pointerType": "mouse"}, "actions": steps}]});
-        let done = self.cmd("WebDriver:PerformActions", actions);
+        let done = self.act("WebDriver:PerformActions", actions);
         let _ = self.cmd("WebDriver:ReleaseActions", json!({})); // the action's own error is the one to report
         done.map(|_| ())
     }
@@ -429,12 +506,10 @@ impl Browser {
     /// Set files on an <input type=file> without its native dialog, which nothing on the agent
     /// desktop can operate.
     pub fn upload(&mut self, what: Option<&str>, sel: Option<&str>, paths: &[String], confirmed: bool) -> Result<String> {
-        let (files, outside) = upload_files(paths, &std::env::current_dir().unwrap_or_default(), &home())?;
-        if let Some(first) = outside.first().filter(|_| !confirmed) {
+        let (files, why) = upload_files(paths, &std::env::current_dir().unwrap_or_default(), &home())?;
+        if let Some(why) = why.filter(|_| !confirmed) {
             return refused(format!(
-                "{} is outside /tmp, the working directory and ~/Downloads/agent-desk, or hidden (a dot path); uploading sends it to the page. \
-                 Tell the person which file goes where, and repeat with --confirmed only after they agree.",
-                first.display()
+                "{why}, and uploading sends it to the page. Tell the person which file goes where, and repeat with --confirmed only after they agree."
             ));
         }
         let (id, label) = match (sel, what) {
@@ -466,7 +541,7 @@ impl Browser {
         }
         let mark = self.mark()?;
         let text = files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n");
-        self.cmd("WebDriver:ElementSendKeys", json!({"id": id, "text": text}))?;
+        self.act("WebDriver:ElementSendKeys", json!({"id": id, "text": text}))?;
         let got = self.js("return [...arguments[0].files].map(f => [f.name, f.size])", json!([el(&id)]))?;
         let got: Vec<(&str, u64)> = got.as_array().into_iter().flatten().map(|f| (f[0].as_str().unwrap_or_default(), f[1].as_u64().unwrap_or(0))).collect();
         let (mut have, mut sent): (Vec<_>, Vec<_>) =
@@ -477,16 +552,17 @@ impl Browser {
             bail!("{label} holds {}, not {}", have.join(", "), sent.join(", "));
         }
         let sizes: Vec<String> = got.iter().map(|(name, size)| format!("{name} ({size} bytes)")).collect();
-        Ok(format!("{label} has {}\n{}", sizes.join(", "), self.changes(&mark)?))
+        Ok(format!("{label} has {}\n{}", sizes.join(", "), self.changes(&mark, &[])?))
     }
 
     pub fn hover(&mut self, what: &str, role: Option<&str>) -> Result<String> {
         let item = self.target(what, role, None)?;
         let mark = self.mark()?;
-        let id = self.element(item.n)?;
-        self.js("arguments[0].scrollIntoView({block: 'center'})", json!([el(&id)]))?;
-        self.pointer(vec![pointer_to(el(&id), 0, 0, 100), json!({"type": "pause", "duration": 300})])?;
-        Ok(format!("hovering {} (until the next pointer action)\n{}", item.label(), self.changes(&mark)?))
+        let (item, id) = self.reach(&item)?;
+        let mut spot = self.spot(&id)?;
+        spot["duration"] = json!(100);
+        self.pointer(vec![spot, json!({"type": "pause", "duration": 300})])?;
+        Ok(format!("hovering {} (until the next pointer action)\n{}", item.label(), self.changes(&mark, &[item.n])?))
     }
 
     pub fn drag(&mut self, from: &str, to: &str, confirmed: bool) -> Result<String> {
@@ -500,7 +576,11 @@ impl Browser {
         let mark = self.mark()?;
         let (ea, eb) = (el(&self.element(a.n)?), el(&self.element(b.n)?));
         // Both ends must be in the viewport for element-relative pointer moves.
-        self.js("arguments[0].scrollIntoView({block: 'center'}); arguments[1].scrollIntoView({block: 'nearest'})", json!([ea, eb]))?;
+        self.js(
+            "arguments[0].scrollIntoView({block: 'center', behavior: 'instant'}); arguments[1].scrollIntoView({block: 'nearest', behavior: 'instant'})",
+            json!([ea, eb]),
+        )?;
+        self.may_act()?;
         // Marionette's pointer never starts an HTML5 drag (draggable=true): those get the drag
         // events a browser would send, sharing one DataTransfer.
         let how = match self.js(scripts::HTML5_DRAG, json!([ea, eb]))? {
@@ -511,14 +591,14 @@ impl Browser {
             Value::Bool(false) => "HTML5 drag events; the target did not accept the drop",
             _ => "HTML5 drag events",
         };
-        Ok(format!("dragged {} {} onto {} {} ({how})\n{}", a.n, quote(&a.name), b.n, quote(&b.name), self.changes(&mark)?))
+        Ok(format!("dragged {} {} onto {} {} ({how})\n{}", a.n, quote(&a.name), b.n, quote(&b.name), self.changes(&mark, &[a.n, b.n])?))
     }
 
     // ---- the keyboard ----
 
     pub fn type_text(&mut self, text: &str, editor: bool, clear: bool) -> Result<String> {
         self.check_text(text)?;
-        self.guard_focused_secret()?;
+        self.guard_key(&['x'], false)?; // as for any character
         let mark = self.mark()?;
         if editor {
             self.type_editor(text, clear)?;
@@ -532,13 +612,16 @@ impl Browser {
                 json!([]),
             )?;
             let Some(id) = found[ELEM].as_str() else { return stale("nothing focused takes text; `press` a field first (or `press N --text T`)") };
-            if clear {
-                self.cmd("WebDriver:ElementClear", json!({"id": id}))?;
+            if text.contains(['\n', '\r']) && self.js("return arguments[0].tagName", json!([el(id)]))? == "INPUT" {
+                return usage("the focused field takes one line: a line break in the text would press Enter");
             }
-            self.cmd("WebDriver:ElementSendKeys", json!({"id": id, "text": text}))?;
+            if clear {
+                self.clear(id)?;
+            }
+            self.act("WebDriver:ElementSendKeys", json!({"id": id, "text": keystrokes(text)}))?;
         }
         let n = text.chars().count();
-        Ok(format!("typed {n} char{}\n{}", s(n), self.changes(&mark)?))
+        Ok(format!("typed {n} char{}\n{}", s(n), self.changes(&mark, &[])?))
     }
 
     /// Code editors ignore field filling and mangle typed brackets (they close them), so paste
@@ -560,7 +643,7 @@ impl Browser {
         }
         if self.js("return document.hasFocus()", json!([]))? != true {
             let holder = self.js("const e = arguments[0]; return e.closest('.monaco-editor,.ace_editor,.cm-editor') || e;", json!([editor]))?;
-            let _ = self.cmd("WebDriver:ElementClick", json!({"id": holder[ELEM]}));
+            let _ = self.act("WebDriver:ElementClick", json!({"id": holder[ELEM]}));
             self.js("arguments[0].focus()", json!([editor]))?;
         }
         self.send_chord(&[CTRL, if clear { 'a' } else { '\u{e010}' }])?;
@@ -570,18 +653,35 @@ impl Browser {
         Ok(())
     }
 
-    /// The name of the focused control and whether it takes a secret.
-    fn focused(&mut self) -> Result<Option<(String, bool)>> {
-        let got = self.js(scripts::FOCUSED, json!([]))?;
-        Ok(got["name"].as_str().map(|name| (name.to_owned(), got["secret"] == true)))
-    }
-
-    fn guard_focused_secret(&mut self) -> Result<()> {
-        match self.focused()? {
-            Some((name, true)) if !may_fill_secrets() => refused(format!(
+    /// What this chord may not do where the focus is now: type into a secret field, or press what needs a yes.
+    fn guard_key(&mut self, keys: &[char], confirmed: bool) -> Result<()> {
+        let last = keys.last().copied().unwrap_or_default();
+        let (typed, enter) = (types(keys), [ENTER, RETURN].contains(&last));
+        if !typed && !enter {
+            return Ok(());
+        }
+        let at = self.js(scripts::FOCUSED, json!([]))?;
+        let name = get_str(&at, "name");
+        if at["frame"] == true && !confirmed {
+            return refused(format!("the focus is in the frame {}, where nothing can be checked from here; choose it with `browser frame N` first", quote(name)));
+        }
+        if typed && at["secret"] == true && !may_fill_secrets() {
+            return refused(format!(
                 "the focused field {} takes a secret; never type one. Ask the person (`agent-desk ask`) to type it under Take control.",
-                quote(&name)
-            )),
+                quote(name)
+            ));
+        }
+        if confirmed || (typed && last != ' ') {
+            return Ok(());
+        }
+        if risky(name) && !matches!(get_str(&at, "role"), "entry" | "password text" | "spin button") {
+            return refused(format!(
+                "Enter/Space would activate {}, which can delete data or spend money; repeat with --confirmed only after the person confirms.",
+                quote(name)
+            ));
+        }
+        match at["submit"].as_str().filter(|b| enter && risky(b)) {
+            Some(button) if !matches!(get_str(&at, "role"), "button" | "link") => refused(submits(button)),
             _ => Ok(()),
         }
     }
@@ -589,7 +689,7 @@ impl Browser {
     pub fn send_chord(&mut self, keys: &[char]) -> Result<()> {
         let mut steps: Vec<Value> = keys.iter().map(|k| json!({"type": "keyDown", "value": k})).collect();
         steps.extend(keys.iter().rev().map(|k| json!({"type": "keyUp", "value": k})));
-        self.cmd("WebDriver:PerformActions", json!({"actions": [{"type": "key", "id": "kb", "actions": steps}]}))?;
+        self.go(|b| b.act("WebDriver:PerformActions", json!({"actions": [{"type": "key", "id": "kb", "actions": steps}]})))?;
         self.cmd("WebDriver:ReleaseActions", json!({})).map(|_| ())
     }
 
@@ -599,41 +699,51 @@ impl Browser {
 
     pub fn keys(&mut self, combos: &[String], confirmed: bool) -> Result<String> {
         let chords: Vec<Vec<char>> = combos.iter().map(|c| chord(c)).collect::<Result<_>>()?;
-        let mut plain = Vec::new(); // the last key of each chord that types or activates
         for keys in &chords {
             let (last, held) = (keys[keys.len() - 1], &keys[..keys.len() - 1]);
             if (last == 'v' && held.iter().any(|k| [CTRL, META].contains(k))) || (last == INSERT && held.contains(&SHIFT)) {
                 return refused("paste is refused: type the text (`browser type`) instead");
             }
-            if !held.iter().any(|k| [CTRL, META, ALT].contains(k)) {
-                plain.push(last);
-            }
         }
-        if plain.iter().any(|k| !has_key_codes(&k.to_string()) && *k != ' ') {
-            self.guard_focused_secret()?; // typing characters one key at a time is still typing
-        }
-        if !confirmed
-            && plain.iter().any(|k| [ENTER, RETURN, ' '].contains(k))
-            && let Some((name, _)) = self.focused()?.filter(|(name, _)| risky(name))
-        {
-            return refused(format!(
-                "Enter/Space would activate {}, which can delete data or spend money; repeat with --confirmed only after the person confirms.",
-                quote(&name)
-            ));
-        }
+        self.guard_key(&chords[0], confirmed)?;
         let mark = self.mark()?;
-        for keys in &chords {
-            self.send_chord(keys)?;
+        for (i, keys) in chords.iter().enumerate() {
+            // Each on its own: the one before may have moved the focus, or opened a dialog.
+            let next = self.guard_key(keys, confirmed).and_then(|()| self.send_chord(keys));
+            if let Err(e) = next {
+                if i > 0 {
+                    show(&format!("sent {} of {}: {}\n{}", i, chords.len(), combos[..i].join(" "), self.changes(&mark, &[])?));
+                }
+                return Err(e);
+            }
             sleep(0.05);
         }
-        Ok(format!("sent {}\n{}", combos.join(" "), self.changes(&mark)?))
+        Ok(format!("sent {}\n{}", combos.join(" "), self.changes(&mark, &[])?))
     }
 
     // ---- downloads ----
 
-    pub fn download(&mut self, what: &str, timeout: f64, confirmed: bool) -> Result<String> {
+    pub fn download(&mut self, what: &str, to: Option<&str>, timeout: f64, confirmed: bool) -> Result<String> {
+        let to = match to.map(|t| (t, expand(t).canonicalize())) {
+            None => None,
+            Some((_, Ok(to))) if to.is_dir() => Some(to),
+            Some((raw, _)) => return usage(format!("no folder {raw}")),
+        };
+        if let Some(to) = to.as_ref().filter(|_| !confirmed)
+            && let Some(why) = private_path(to, &std::env::current_dir().unwrap_or_default(), &home())
+        {
+            return refused(format!("{} {why}. Tell the person what would be saved there, and repeat with --confirmed only after they agree.", to.display()));
+        }
         let dir = downloads();
         fs::create_dir_all(&dir)?;
+        // All sessions save here: one at a time, or each takes the other's file for its own.
+        let (turn, until) = (fs::File::open(&dir)?, monotonic() + timeout);
+        while turn.try_lock().is_err() {
+            if monotonic() > until {
+                bail!("the download of another session is still running after {timeout} s; nothing was pressed");
+            }
+            sleep(0.1);
+        }
         let sizes = || -> Result<Vec<(String, u64)>> {
             let mut all = Vec::new();
             for e in fs::read_dir(&dir)?.flatten() {
@@ -644,12 +754,20 @@ impl Browser {
         };
         let before: HashSet<String> = sizes()?.into_iter().map(|(name, _)| name).collect();
         let said = self.press(what, None, false, None, confirmed, Click::Once)?;
-        let (until, mut last) = (monotonic() + timeout, Vec::new());
+        let (until, mut last, mut steady) = (monotonic() + timeout, Vec::new(), 0);
         while monotonic() < until {
             let now: Vec<(String, u64)> = sizes()?.into_iter().filter(|(name, _)| !before.contains(name)).collect(); // only this download's
             let writing = now.iter().any(|(name, _)| [".part", ".crdownload", ".tmp"].iter().any(|e| name.ends_with(e)));
-            if !now.is_empty() && !writing && now == last {
-                return Ok(now.iter().map(|(name, size)| format!("saved {} ({size} bytes)", dir.join(name).display())).collect::<Vec<_>>().join("\n"));
+            steady = if !now.is_empty() && !writing && now == last { steady + 1 } else { 0 };
+            if steady >= 3 {
+                // A second's rest: a page that saves several starts them one after another.
+                let mut out = Vec::new();
+                for (name, size) in &now {
+                    let file = dir.join(name);
+                    let file = if let Some(to) = &to { move_into(&file, to)? } else { file };
+                    out.push(format!("saved {} ({size} bytes)", file.display()));
+                }
+                return Ok(out.join("\n"));
             }
             last = now;
             sleep(0.3);
@@ -707,14 +825,17 @@ mod tests {
     fn uploads_from_elsewhere_need_a_yes() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
         let tmp = PathBuf::from(format!("/tmp/agent-desk-upload-{}", std::process::id()));
-        fs::create_dir_all(tmp.join(".hidden")).unwrap();
+        fs::create_dir_all(tmp.join(".hidden/web")).unwrap();
         fs::write(tmp.join("ok.txt"), "x").unwrap();
         fs::write(tmp.join(".hidden/k"), "x").unwrap();
+        fs::write(tmp.join(".hidden/web/k"), "x").unwrap();
         std::os::unix::fs::symlink(repo.join("README.md"), tmp.join("link")).unwrap();
         let check = |path: &Path, cwd: &Path| upload_files(&[path.display().to_string()], cwd, &home());
-        let outside = |path: &Path, cwd: &Path| !check(path, cwd).unwrap().1.is_empty();
+        let outside = |path: &Path, cwd: &Path| check(path, cwd).unwrap().1.is_some();
         assert!(!outside(&tmp.join("ok.txt"), &tmp) && !outside(&repo.join("README.md"), repo));
         assert!(outside(&tmp.join(".hidden/k"), &tmp), "a dot path");
+        assert!(!outside(&tmp.join(".hidden/web/k"), &tmp.join(".hidden/web")), "only dot names below the working directory count");
+        assert!(outside(&tmp.join(".hidden/k"), &tmp.join(".hidden")), "a dot folder as working directory opens nothing");
         assert!(outside(&repo.join("README.md"), &home()), "the home as working directory opens nothing");
         assert!(outside(Path::new("/etc/passwd"), Path::new("/etc")));
         assert!(outside(&tmp.join("link"), &tmp), "a link counts as what it points to");

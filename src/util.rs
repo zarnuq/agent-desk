@@ -535,7 +535,7 @@ pub fn py_float(v: f64) -> String {
 
 /// A name that came from an app or a file: quoted when it holds anything that could pass for more
 /// than a name.
-pub fn shown(name: &str) -> String {
+pub fn safe_name(name: &str) -> String {
     let quoted = crate::words::quote(name);
     if quoted[1..quoted.len() - 1] == *name { name.to_owned() } else { quoted }
 }
@@ -578,8 +578,8 @@ mod tests {
 
     #[test]
     fn a_name_cannot_pass_for_a_line() {
-        assert_eq!((shown("org.kde.kate").as_str(), shown("it's").as_str()), ("org.kde.kate", "it's"));
-        assert_eq!(shown("a\nadded ~/x"), "'a\\nadded ~/x'");
+        assert_eq!((safe_name("org.kde.kate").as_str(), safe_name("it's").as_str()), ("org.kde.kate", "it's"));
+        assert_eq!(safe_name("a\nadded ~/x"), "'a\\nadded ~/x'");
     }
 
     #[test]

@@ -69,8 +69,25 @@ struct Link {
 impl Link {
     fn line(&self, limit: usize) -> String {
         let text = if self.text.is_empty() { String::new() } else { format!("  {}", quote(&self.text)) };
-        format!("{:<6} {}{text}", self.kind, cut(&self.url, limit))
+        format!("{:<6} {}{text}", self.kind, shown(&self.url, limit))
     }
+
+    /// Asking for this one would end the sign-in or lose something: some sites do that on a plain request.
+    fn acts(&self) -> bool {
+        const LEAVES: &[&str] = &[
+            "log out", "logout", "log off", "logoff", "sign out", "signout", "sign off", "signoff", "end session", "session end", "abmelden", "ausloggen", "log ud", "logga ut",
+            "logg ut", "uitloggen", "afmelden", "déconnexion", "se déconnecter", "deconnexion", "cerrar sesión", "cerrar sesion", "sair", "esci", "wyloguj", "delete", "remove", "destroy",
+            "unsubscribe", "deactivate",
+        ];
+        let address = self.url.splitn(4, '/').nth(3).unwrap_or_default();
+        let address = decode(address.split('#').next().unwrap_or_default()).replace(|c: char| !c.is_alphanumeric(), " ");
+        self.kind == "link" && (has_word(&self.text, LEAVES) || has_word(&address, LEAVES))
+    }
+}
+
+/// The recorder keeps the last MOST entries.
+fn most(entries: &[Value], most: usize) -> &'static str {
+    if entries.len() >= most { "\n(only the newest are kept: there may have been more)" } else { "" }
 }
 
 impl Browser {
@@ -85,9 +102,10 @@ impl Browser {
         Some([got[0].as_bool()?, got[1].as_bool()?])
     }
 
+    /// What the recorder keeps: all of it, each entry saying whether it was `read` and is from `before` this load.
+    /// Without KEEP all of it counts as read from now on.
     fn recorded(&mut self, key: &str, keep: bool) -> Result<Vec<Value>> {
-        let forget = if keep { String::new() } else { format!("sessionStorage.removeItem('{key}');") };
-        let mut got = self.js(&format!("const b = JSON.parse(sessionStorage.getItem('{key}') || '[]'); {forget} return b;"), json!([]))?;
+        let mut got = self.js(scripts::RECORDED, json!([key, keep]))?;
         Ok(got.as_array_mut().map(std::mem::take).unwrap_or_default())
     }
 
@@ -104,20 +122,28 @@ impl Browser {
     pub fn console(&mut self, keep: bool, limit: usize) -> Result<String> {
         let fresh = self.hook().is_none_or(|f| f[0]);
         let mut entries = self.recorded(scripts::CONSOLE_KEY, keep)?;
-        let here = page_key(&self.page_url());
+        entries.retain(|e| e["read"] != true);
+        let here = page_key(&self.here());
         for e in &mut entries {
             // The buffer spans the site: name other pages.
             e["msg"] = json!(format::other_page(get_str(e, "page"), &here) + get_str(e, "msg"));
         }
-        Ok(format::console(&entries, limit) + &self.since(fresh, "errors"))
+        Ok(format::console(&entries, limit) + most(&entries, 100) + &self.since(fresh, "errors"))
     }
 
     pub fn net(&mut self, keep: bool, what: &Requests) -> Result<String> {
         let fresh = self.hook().is_none_or(|f| f[1]);
-        let entries = self.recorded(scripts::NET_KEY, keep)?;
-        let here = page_key(&self.page_url());
+        let mut entries = self.recorded(scripts::NET_KEY, keep)?;
+        entries.retain(|e| e["read"] != true);
+        let kept = most(&entries, 200);
+        let mut open = self.js("return window.__agentDeskWaiting ? [...window.__agentDeskWaiting()] : []", json!([]))?;
+        for e in open.as_array_mut().into_iter().flatten() {
+            e["t"] = json!(i64::MAX); // last: they are still open
+            entries.push(e.take());
+        }
+        let here = page_key(&self.here());
         let note = "\n(fetch and XHR only: not the page itself, its images or beacons)";
-        Ok(format::requests(&entries, &here, what) + &self.since(fresh, "requests") + note)
+        Ok(format::requests(&entries, &here, what) + kept + &self.since(fresh, "requests") + note)
     }
 
     pub fn perf(&mut self) -> Result<String> {
@@ -159,7 +185,9 @@ impl Browser {
             }
             return Ok((out.join("\n"), vec![]));
         }
-        let status = self.link_status(&all, external, limit, timeout)?;
+        let mut status = self.link_status(&all, external, limit, timeout)?;
+        let acting: Vec<&Link> = all.iter().filter(|i| i.bad.is_none() && i.acts()).collect();
+        status.retain(|url, _| !acting.iter().any(|i| i.url == *url));
         let (mut dead, mut walled, mut skipped) = (Vec::new(), Vec::new(), 0);
         for i in &all {
             match i.bad.as_ref().or(status.get(&i.url)) {
@@ -167,6 +195,7 @@ impl Browser {
                 Some(st) if matches!(st.as_str(), "401" | "403" | "429") => walled.push((st, i)),
                 Some(st) if st.parse::<u16>().is_ok_and(|n| n >= 400) => dead.push((st, i)),
                 Some(_) => {}
+                None if i.acts() => {}
                 None if i.url.starts_with("http") => skipped += 1,
                 None => {}
             }
@@ -179,9 +208,13 @@ impl Browser {
             head += &format!(", {skipped} not checked ({})", if external { "--limit N" } else { "on other hosts: --external; or --limit N" });
         }
         out.push(head);
-        out.extend(dead.iter().map(|(st, i)| format!("DEAD {st:8} {}", i.line(100))));
+        if !acting.is_empty() {
+            let names: Vec<String> = acting.iter().take(10).map(|i| format!("{} {}", shown(&i.url, 80), quote(&i.text))).collect();
+            out.push(format!("not asked for, because that could sign out or delete ({}): {}", acting.len(), names.join(", ")));
+        }
+        out.extend(dead.iter().map(|(st, i)| format!("DEAD {:8} {}", shown(st, 60), i.line(100))));
         out.extend(walled.iter().take(10).map(|(st, i)| format!("refused {st} {}", i.line(100))));
-        Ok((out.join("\n"), dead.iter().map(|(st, i)| format!("{st} {}", i.line(300))).collect()))
+        Ok((out.join("\n"), dead.iter().map(|(st, i)| format!("{} {}", shown(st, 60), i.line(300))).collect()))
     }
 
     /// URL -> its status, for what may be asked: this site from inside the page (so its cookies
@@ -191,7 +224,9 @@ impl Browser {
         let origin = Some(page_key(&here)).filter(|k| k.starts_with("http")).map(|k| k.splitn(4, '/').take(3).collect::<Vec<_>>().join("/"));
         let ours = |url: &str| origin.as_deref().is_some_and(|o| url.strip_prefix(o).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
         let mut todo: Vec<&str> = Vec::new();
-        for i in all.iter().filter(|i| i.bad.is_none()) {
+        // One address can be linked twice, once under a harmless name.
+        let acting: Vec<&str> = all.iter().filter(|i| i.acts()).map(|i| i.url.as_str()).collect();
+        for i in all.iter().filter(|i| i.bad.is_none() && !acting.contains(&i.url.as_str())) {
             if !todo.contains(&i.url.as_str()) && todo.len() < limit {
                 todo.push(&i.url);
             }
@@ -288,7 +323,7 @@ impl Browser {
         let kept = |i: usize| -> Vec<String> { web[i].as_array().into_iter().flatten().map(|n| n.as_str().unwrap_or_default().to_owned()).collect() };
         let names = |all: &[String]| {
             let more = if all.len() > 20 { format!(" … {} more", all.len() - 20) } else { String::new() };
-            all.iter().take(20).map(|n| cut(n, 40)).collect::<Vec<_>>().join(", ") + &more
+            all.iter().take(20).map(|n| shown(n, 40)).collect::<Vec<_>>().join(", ") + &more
         };
         let mut out = match &clear {
             Some(kinds) => format!("cleared {} for {}", kinds.join(", "), strip_fragment(&url)),
@@ -319,9 +354,10 @@ impl Browser {
         let late = !self.early;
         // Only this page's errors decide; the buffer also holds the site's other pages.
         let here = page_key(&url);
-        let ours = |e: &&Value| get_str(e, "page") == here;
+        // Read or not, but not from before it was loaded again: those may be mended by now.
+        let ours = |e: &&Value| get_str(e, "page") == here && e["before"] != true;
         let entries = self.recorded(scripts::CONSOLE_KEY, true)?;
-        let errors: Vec<Value> = entries.iter().filter(ours).filter(|e| matches!(get_str(e, "kind"), "error" | "rejection" | "load")).cloned().collect();
+        let errors: Vec<Value> = entries.iter().filter(ours).filter(|e| matches!(get_str(e, "kind"), "error" | "rejection" | "load" | "csp")).cloned().collect();
         let requests = self.recorded(scripts::NET_KEY, true)?;
         let failed: Vec<Value> = requests.iter().filter(ours).filter(|e| format::failed_request(e)).cloned().collect();
         let (links, dead) = if check_links { self.link_report(true, false, 200, 8.0)? } else { ("(not checked: --no-links)".into(), vec![]) };
@@ -358,11 +394,12 @@ impl Browser {
         evidence_dir(dir, force)?;
         let before = self.state.viewport;
         let (mut rows, mut over, mut unset) = (Vec::new(), 0, 0);
+        self.may_act()?;
         for &w in widths {
             let size = format!("{w}x{height}");
             if let Err(e) = self.viewport(Some([w, height])) {
                 unset += 1; // one the window can't take: say so, keep going
-                rows.push(format!("{size} not set: {}", e.to_string().split(':').next().unwrap_or_default()));
+                rows.push(format!("{size} not measured: {e}"));
                 continue;
             }
             self.settle(3.0);
@@ -379,7 +416,7 @@ impl Browser {
                 Some(px) => {
                     over += 1;
                     let items: Vec<String> =
-                        got["items"].as_array().into_iter().flatten().map(|i| format!("{} ({}px)", squeeze(get_str(i, "path")), i["width"])).collect();
+                        got["items"].as_array().into_iter().flatten().map(|i| format!("{} ({}px)", shown(get_str(i, "path"), 200), i["width"])).collect();
                     let what = if items.is_empty() { "no single element found (margins or transforms?)".into() } else { items.join("; ") };
                     format!("{size} overflow +{px}px: {what}  {path}")
                 }
@@ -390,7 +427,9 @@ impl Browser {
         let text = rows.join("\n");
         if over + unset > 0 {
             show(&text);
-            bail!("{}", if over > 0 { format!("{over} of {} widths overflow", widths.len()) } else { "a width could not be set".into() });
+            let unset = if unset > 0 { format!("{unset} of {} widths not measured", widths.len()) } else { String::new() };
+            let over = if over > 0 { format!("{over} of {} widths overflow", widths.len()) } else { String::new() };
+            bail!("{}", [over, unset].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", "));
         }
         Ok(text)
     }

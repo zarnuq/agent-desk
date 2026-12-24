@@ -17,13 +17,14 @@ mod table;
 mod text;
 
 use std::fmt;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use crate::cli::{usage, Parsed, Usage};
+use crate::cli::{usage, Command, Parsed, Usage};
 use crate::util::*;
 use engine::Engine;
 use lifecycle::State;
@@ -64,6 +65,14 @@ pub struct Browser {
     handles: Vec<String>,
     /// Did the recorder begin before this page's own scripts?
     early: bool,
+    /// Held while a verb works: two at once would share a tab, a frame and the control numbers.
+    turn: Option<(u16, File)>,
+    /// Who held the desktop when this verb was let through.
+    claim: Value,
+    /// The chosen tab or frame is gone, so commands no longer work where they did.
+    lost: Option<String>,
+    /// Controls past the most a listing takes.
+    beyond: usize,
 }
 
 /// Print what a verb found before it fails.
@@ -76,11 +85,14 @@ pub fn run(args: &[String]) -> i32 {
     match carry_out(args) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("agent-desk browser: {}", plain(&e));
-            if e.is::<Usage>() { 2 } else { e.downcast_ref::<Stop>().map_or(1, |s| s.0) }
+            let said = plain(&e);
+            eprintln!("agent-desk browser: {said}");
+            if e.is::<Usage>() { 2 } else { e.downcast_ref::<Stop>().map_or(if said.ends_with(REPLACED) { 3 } else { 1 }, |s| s.0) }
         }
     }
 }
+
+const REPLACED: &str = "the page replaced that control meanwhile; list the controls again";
 
 /// An engine's error the way a person would say it.
 fn plain(e: &anyhow::Error) -> String {
@@ -90,6 +102,9 @@ fn plain(e: &anyhow::Error) -> String {
     }
     if e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)) {
         return "the browser did not answer in time; `agent-desk shot` shows what it is doing".into();
+    }
+    if text.starts_with("stale element reference") || text.starts_with("no such element") {
+        return REPLACED.into();
     }
     let word = |s: &str| s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>();
     for page in ["about:neterror?e=", "about:certerror?e="] {
@@ -104,12 +119,22 @@ fn plain(e: &anyhow::Error) -> String {
     text
 }
 
-fn carry_out(args: &[String]) -> Result<()> {
+/// What a command line asks for.
+enum Asked {
+    Help(String),
+    Verb(Option<u16>, &'static Command, Parsed),
+}
+
+/// Can `browser ARGS` be a step of `do`? Nothing is done.
+pub fn check(args: &[String]) -> Result<()> {
+    asked(args).map(|_| ())
+}
+
+fn asked(args: &[String]) -> Result<Asked> {
     let mut args = args.to_vec();
     let asks_help = |a: &String| a == "--help" || a == "-h";
     if args.is_empty() || asks_help(&args[0]) || args == ["help"] {
-        println!("{}", table::help());
-        return Ok(());
+        return Ok(Asked::Help(table::help() + "\n"));
     }
     let mut port = None;
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
@@ -124,15 +149,25 @@ fn carry_out(args: &[String]) -> Result<()> {
     let help = args[0] == "help";
     let verb = table::find(&args[if help { 1 } else { 0 }])?;
     if help || args[1..].iter().take_while(|a| *a != "--").any(asks_help) {
-        print!("{}", verb.help("browser "));
-        return Ok(());
+        return Ok(Asked::Help(verb.help("browser ")));
     }
-    let p = verb.parse(&args[1..])?;
+    Ok(Asked::Verb(port, verb, verb.parse(&args[1..])?))
+}
+
+fn carry_out(args: &[String]) -> Result<()> {
+    let (port, verb, p) = match asked(args)? {
+        Asked::Help(text) => {
+            print!("{text}");
+            return Ok(());
+        }
+        Asked::Verb(port, verb, p) => (port, verb, p),
+    };
     let mut b = Browser::new(runtime(), port)?;
     if verb.name != "status" {
         // The supervisor refuses while the person has control (paused) or another agent holds
         // the claim, as it does for every input command.
         connected(request("browser", &[verb.name.to_owned(), describe(verb.name, &p, &b.state.url)]))?;
+        b.claim = request("status", &[]).map(|mut s| s["claim"]["name"].take()).unwrap_or_default();
     }
     if matches!(verb.name, "start" | "stop" | "status" | "signin") {
         let out = b.offline(verb.name, &p);
@@ -141,17 +176,38 @@ fn carry_out(args: &[String]) -> Result<()> {
         return Ok(());
     }
     b.connect()?;
-    let recording = !matches!(verb.name, "console" | "net"); // those two say whether it had begun
+    // Asked first: under a sign-in prompt of the browser's own, a script gets no answer instead of an error.
+    let asked = b.dialog();
+    if let Some(asked) = asked.as_ref().filter(|_| !matches!(verb.name, "dialog" | "wait" | "tabs" | "tab" | "close" | "extensions")) {
+        b.close();
+        return Err(dialog_open(asked));
+    }
+    let recording = asked.is_none() && !matches!(verb.name, "console" | "net"); // those two say whether it had begun
     if recording {
         b.hook(); // errors and requests this verb causes are recorded
     }
-    let out = b.verb(verb.name, &p);
+    let mut out = match b.lost.take() {
+        // Where it was working is gone. Only what doesn't depend on it goes on.
+        Some(why) if !matches!(verb.name, "open" | "back" | "forward" | "reload" | "tabs" | "tab" | "close" | "frames" | "frame" | "dialog" | "viewport" | "extensions") => {
+            stale(why)
+        }
+        _ => b.verb(verb.name, &p),
+    };
+    if out.as_ref().is_err_and(|e| e.to_string().contains("unexpected alert open"))
+        && let Some(asked) = b.dialog()
+    {
+        out = Err(dialog_open(&asked));
+    }
     if recording {
         b.hook(); // and in the page it led to
     }
     b.close();
     println!("{}", out?);
     Ok(())
+}
+
+fn dialog_open(asked: &str) -> anyhow::Error {
+    Stop(1, format!("a dialog is open: {} (answer: browser dialog accept|dismiss [--text T])", quote(asked))).into()
 }
 
 /// What happened, for the person who reads the desktop's history: from the parsed command
@@ -193,11 +249,14 @@ fn describe(verb: &str, p: &Parsed, url: &str) -> String {
         "press" if p.flag("--text") => format!("Filled '{first}'{on}"),
         "press" => format!("Pressed '{first}'{on}"),
         "fill" => {
-            let names: Vec<String> = words.iter().take(6).map(|w| format!("'{}'", cut(w.split('=').next().unwrap_or_default(), 30))).collect();
+            // A word without = is a mistake, and may be the value.
+            let names: Vec<String> = words.iter().filter_map(|w| w.split_once('=')).take(6).map(|(name, _)| format!("'{}'", cut(name, 30))).collect();
             format!("Filled {}{on}", if names.is_empty() { "a form".into() } else { names.join(", ") })
         }
         "type" => format!("Typed into the page{on}"),
-        "key" => format!("Pressed {}{on}", words.iter().take(4).map(|w| cut(w, 20)).collect::<Vec<_>>().join(" ")),
+        // One character after another is typing by another name, and a mistyped word may be one, too.
+        "key" if words.iter().all(|w| forms::is_named(w)) => format!("Pressed {}{on}", words.iter().take(4).map(|w| cut(w, 20)).collect::<Vec<_>>().join(" ")),
+        "key" => format!("Pressed {} key{}{on}", words.len(), s(words.len())),
         "hover" => format!("Hovered '{first}'{on}"),
         "drag" => format!("Dragged '{first}' onto '{second}'{on}"),
         "upload" => {
@@ -222,9 +281,13 @@ fn describe(verb: &str, p: &Parsed, url: &str) -> String {
     cut(&squeeze(&line), 100).to_owned()
 }
 
+/// Without the line break `echo` ends it with.
 fn stdin_text() -> Result<String> {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text)?;
+    if text.ends_with('\n') {
+        text.truncate(text.len() - if text.ends_with("\r\n") { 2 } else { 1 });
+    }
     Ok(text)
 }
 
@@ -269,9 +332,9 @@ impl Browser {
                 }
             },
             "open" => self.open(&normalize_url(word)?, p.flag("--new-tab")),
-            "back" => self.travel("WebDriver:Back"),
-            "forward" => self.travel("WebDriver:Forward"),
-            "reload" => self.travel("WebDriver:Refresh"),
+            "back" => self.travel("WebDriver:Back", json!({})),
+            "forward" => self.travel("WebDriver:Forward", json!({})),
+            "reload" => self.travel("WebDriver:Refresh", json!({})),
             "tabs" => self.tabs(),
             "tab" => self.switch_tab(word),
             "close" => self.close_tab(first),
@@ -283,7 +346,7 @@ impl Browser {
                 let path: Option<Vec<usize>> = if word == "top" { Some(vec![]) } else { word.split('/').map(|i| i.parse().ok()).collect() };
                 let Some(path) = path else { return usage("frame takes a number from `frames`, N/M for one inside another, or top") };
                 self.choose_frame(path)?;
-                Ok(format!("later commands work in {}", if word == "top" { "the page itself".into() } else { format!("frame {word}") }))
+                Ok(format!("later commands work in {}\n{}", if word == "top" { "the page itself".into() } else { format!("frame {word}") }, self.in_view()?))
             }
             "scroll" => {
                 let (to, control) = (p.value("--to"), p.value("--control"));
@@ -291,7 +354,7 @@ impl Browser {
                 let direction = matches!(first, None | Some("down" | "up" | "top" | "bottom"));
                 let good = direction && pages != Some(None) && !(pages.is_some() && matches!(word, "top" | "bottom"));
                 if !good || to.is_some_and(|t| t.trim().is_empty() || first.is_some() || control.is_some()) {
-                    return usage("scroll [down|up [PAGES]|top|bottom] [--control N|NAME], or scroll --to TEXT");
+                    return usage("scroll [down|up|top|bottom] [PAGES] [--control N|NAME], or scroll --to TEXT");
                 }
                 match to {
                     Some(text) => self.scroll_to(text),
@@ -302,7 +365,12 @@ impl Browser {
             "read" => {
                 let (text, limit) = (self.text()?, p.count("--limit", 4000, 1..=10_000_000)?);
                 let more = text.chars().count().saturating_sub(limit);
-                Ok(cut(&text, limit).to_owned() + &if more > 0 { format!("\n…[{more} more chars: read --limit N]") } else { String::new() })
+                let frames = self.shown_frames();
+                // Its lines are its own; what a terminal would act on is not text.
+                let plain: String = cut(&text, limit).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+                Ok(plain
+                    + &if more > 0 { format!("\n…[{more} more chars: read --limit N]") } else { String::new() }
+                    + &if frames > 0 { format!("\n(what its {frames} iframe{} hold{} is not in this: `frames`, then `frame N`)", s(frames), if frames == 1 { "s" } else { "" }) } else { String::new() })
             }
             "table" => {
                 let which = first.map(|n| n.parse::<usize>()).transpose().map_err(|_| Usage(format!("table takes a number from `table`, not {word:?}")))?;
@@ -343,23 +411,20 @@ impl Browser {
                 None if p.rest.len() < 2 => usage("upload N|NAME PATH..., or upload --sel CSS PATH..."),
                 None => self.upload(first, None, &p.rest[1..], confirmed),
             },
-            "download" => self.download(word, seconds(p, "--timeout", 60.0, 3600.0)?, confirmed),
+            "download" => self.download(word, p.value("--to"), seconds(p, "--timeout", 60.0, 3600.0)?, confirmed),
             "dialog" => {
-                let (command, done) = match word {
-                    "accept" => ("WebDriver:AcceptAlert", "accepted"),
-                    "dismiss" => ("WebDriver:DismissAlert", "dismissed"),
+                let accept = match word {
+                    "accept" => true,
+                    "dismiss" => false,
                     _ => return usage("dialog takes accept or dismiss"),
                 };
-                let Some(shown) = self.dialog() else { return stale("no dialog is open") };
-                if let Some(text) = p.value("--text") {
-                    self.cmd("WebDriver:SendAlertText", json!({"text": text}))?;
-                }
-                self.cmd(command, json!({}))?;
-                self.settle(8.0);
-                Ok(format!("{done} {}\n{}", quote(&shown), self.in_view()?))
+                self.answer(accept, p.value("--text"), confirmed)
             }
             "js" => {
                 let text = self.js(word, json!([]))?.to_string();
+                if text == "null" && !word.contains("return") {
+                    eprintln!("(null: the script has no `return`)");
+                }
                 let more = text.chars().count().saturating_sub(100_000);
                 Ok(cut(&text, 100_000).to_owned() + &if more > 0 { format!(" …[{more} more chars]") } else { String::new() })
             }
@@ -428,6 +493,11 @@ mod tests {
             (&["upload", "File", "/tmp/a", "/tmp/b"], "", "Attached 2 files"),
             (&["upload", "--sel", "input", "/tmp/a"], "", "Attached 1 file"),
             (&["wait", "--text", "Welcome back Ada"], "", "Waited for the page"),
+            (&["fill", "Password", "hunter2"], "", "Filled a form"),
+            (&["key", "Tab", "ctrl+a"], "", "Pressed Tab ctrl+a"),
+            (&["key", "h", "u", "n"], "", "Pressed 3 keys"),
+            (&["key", "hunter2"], "", "Pressed 1 key"),
+            (&["open", "data:text/html,secret"], "", "Opened a data: page"),
         ] {
             assert_eq!(said(line, url), want);
         }

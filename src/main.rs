@@ -324,8 +324,8 @@ fn supervisor_command(name: &str, p: &Parsed) -> Result<i32> {
                     "{:>3} {} {} \u{b7} {} (desktop {})",
                     w["id"],
                     if w["focused"].as_bool() == Some(true) { "*" } else { " " },
-                    shown(get_str(w, "appId")),
-                    shown(get_str(w, "title")),
+                    safe_name(get_str(w, "appId")),
+                    safe_name(get_str(w, "title")),
                     w["desktop"]
                 );
             }

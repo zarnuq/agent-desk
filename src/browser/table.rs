@@ -9,13 +9,14 @@ const CONFIRMED: Opt = o("--confirmed", "", "the person agreed: for what deletes
 const ROLE: Opt = o("--role", "R", "only controls of this role, as listed: button, link, entry ...");
 const LIMIT: Opt = o("--limit", "N", "print more or fewer");
 const KEEP: Opt = o("--keep", "", "leave them for the next read");
+const PORT: Opt = o("--port", "N", "its control port, if 2899 (main) or $AGENT_DESK_BROWSER_PORT is taken; the other verbs find it");
 const FORCE: Opt = o("--force", "", "write into DIR although it isn't empty");
 
 pub const GROUPS: &[(&str, &[Command])] = &[
     ("Browser", &[
         c("start", "[URL]", (0, 1), "start a browser on the desktop, or use the one running", &[
             o("--binary", "B", "firefox (default), zen-browser, chromium ..."), o("--profile", "DIR", "default: one per session, which keeps its sign-ins"),
-            o("--extension", "DIR", "(Chromium) load an unpacked extension (repeatable)"), o("--plain", "", "without automation: only a person can use it"),
+            o("--extension", "DIR", "(Chromium) load an unpacked extension (repeatable)"), o("--plain", "", "without automation: only a person can use it"), PORT,
         ]),
         c("stop", "", (0, 0), "quit it, so its profile is saved", &[]),
         c("status", "", (0, 0), "which browser runs, where, and on what page", &[]),
@@ -33,13 +34,13 @@ pub const GROUPS: &[(&str, &[Command])] = &[
         c("close", "[N]", (0, 1), "close a tab (the current one)", &[]),
         c("frames", "", (0, 0), "the page's iframes, numbered for `frame`", &[]),
         c("frame", "N|N/M|top", (1, 1), "work inside an iframe from now on", &[]),
-        c("scroll", "[down|up [PAGES]|top|bottom]", (0, 2), "the page, or a list in it; says how far", &[
+        c("scroll", "[down|up|top|bottom] [PAGES]", (0, 2), "the page, or a list in it; says how far", &[
             o("--control", "N|NAME", "the list this control is in"), o("--to", "TEXT", "bring the first visible match into view"),
         ]),
     ]),
     ("Reading", &[
         c("controls", "", (0, 0), "fields, buttons and links in view, numbered", &[
-            o("--all", "", "also what is scrolled out of view (^ above, v below)"), o("--find", "TEXT", "search all of it"), ROLE, LIMIT,
+            o("--all", "", "also what is out of view (^ above, v below, < > beside)"), o("--find", "TEXT", "search all of it"), ROLE, LIMIT,
         ]),
         c("read", "", (0, 0), "the page's text", &[o("--limit", "CHARS", "default 4000")]),
         c("table", "[N]", (0, 1), "the page's tables, or one of them as tab-separated rows", &[
@@ -70,8 +71,10 @@ pub const GROUPS: &[(&str, &[Command])] = &[
             o("--sel", "CSS", "an input that isn't listed, instead of N|NAME"),
             o("--confirmed", "", "the person agreed to send files from outside /tmp, here and ~/Downloads/agent-desk"),
         ]),
-        c("download", "N|NAME", (1, 1), "press it and wait for the file; saves to ~/Downloads/agent-desk", &[o("--timeout", "S", "default 60"), CONFIRMED]),
-        c("dialog", "accept|dismiss", (1, 1), "answer the page's alert, confirm or prompt", &[o("--text", "T", "the prompt's answer")]),
+        c("download", "N|NAME", (1, 1), "press it and wait for the files", &[
+            o("--to", "DIR", "default ~/Downloads/agent-desk"), o("--timeout", "S", "default 60"), CONFIRMED,
+        ]),
+        c("dialog", "accept|dismiss", (1, 1), "answer the page's alert, confirm or prompt", &[o("--text", "T", "the prompt's answer"), CONFIRMED]),
         c("js", "'return ...'", (1, 1), "setup and assertions only: it bypasses every guard", &[]),
     ]),
     ("Testing", &[
@@ -142,6 +145,16 @@ mod tests {
         assert_eq!(parse(&["press", "Name", "--text=a=b --c"]).unwrap().value("--text"), Some("a=b --c"));
         assert_eq!(parse(&["type", "--clear", "--", "--not-a-flag"]).unwrap().rest, ["--not-a-flag"]);
         assert_eq!(parse(&["start", "--extension", "a", "--extension", "b"]).unwrap().each("--extension"), ["a", "b"]);
+    }
+
+    /// `check_operands` reads them one word at a time: `[down|up [PAGES]|top]` once refused `top`.
+    #[test]
+    fn operands_are_one_word_each() {
+        let whole = |w: &str| w.matches('[').count() == w.matches(']').count();
+        assert!(verbs().all(|v| v.operands.split_whitespace().all(whole)), "{:?}", verbs().find(|v| !v.operands.split_whitespace().all(whole)).map(|v| v.name));
+        for word in ["down", "up", "top", "bottom"] {
+            assert!(parse(&["scroll", word]).is_ok(), "{word}");
+        }
     }
 
     #[test]

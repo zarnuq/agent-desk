@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -12,12 +12,16 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 use super::engine::{is_chromium, targets, unpacked_id, ChromeDriver, Engine, Marionette};
+use super::page::path_name;
 use super::text::*;
 use super::{scripts, Browser};
 use crate::cli::usage;
 use crate::util::*;
 
+pub const LOAD_MS: u64 = 40_000; // a dev server's first answer can take half a minute
 const DEFAULT_PORT: u16 = 2899; // other workers use Marionette's 2828+N on the same desktop
+
+const USER_JS: &str = "// agent-desk: rewritten on every start";
 
 /// Firefox's toolbars hold the window at 500 px or wider; phone viewports need less.
 const MIN_WIDTH_CSS: &str = "/* agent-desk: lets `browser viewport` go below 500 px (rewritten on start) */
@@ -29,7 +33,9 @@ pub fn downloads() -> PathBuf {
     home().join("Downloads/agent-desk")
 }
 
-type Seen = BTreeMap<u64, (String, String)>; // a control's number: role and name when it was last listed
+/// What a control's number stood for when it was last printed: its role, its name, and the row it is in where
+/// several share the name (else "").
+pub type Was = (String, String, String);
 
 /// browser-state-PORT.json: the tab and frame commands work in, and what the numbers meant.
 #[derive(Default)]
@@ -40,57 +46,47 @@ pub struct State {
     pub frame: Vec<usize>,
     pub url: String,
     pub viewport: Option<[i64; 2]>,
-    refs: Vec<(String, Seen)>, // for each tab and frame, the last used one last
+    /// The page as it was before the action that opened the dialog now on screen.
+    pub mark: Value,
+    /// One list for all pages, as no number is used twice. Not by tab: Firefox renames those for each verb.
+    refs: BTreeMap<u64, Was>,
 }
 
 impl State {
     fn load(path: &Path) -> State {
         let v = read_json(path).unwrap_or_default();
-        let seen = |r: &Value| -> Seen {
-            let pair = |p: &Value| Some((p[0].as_str()?.to_owned(), p[1].as_str()?.to_owned()));
-            r.as_object().map(|o| o.iter().filter_map(|(n, p)| Some((n.parse().ok()?, pair(p)?))).collect()).unwrap_or_default()
-        };
+        let was = |p: &Value| Some((p[0].as_str()?.to_owned(), p[1].as_str()?.to_owned(), p[2].as_str().unwrap_or_default().to_owned()));
         State {
             next: v["next"].as_u64().unwrap_or(1),
             handle: get_str(&v, "handle").into(),
             frame: v["frame"].as_array().map(|f| f.iter().filter_map(|i| Some(i.as_u64()? as usize)).collect()).unwrap_or_default(),
             url: get_str(&v, "url").into(),
             viewport: v["viewport"][0].as_i64().zip(v["viewport"][1].as_i64()).map(|(w, h)| [w, h]),
-            // An object in files from before the port to Rust: those numbers are looked up afresh.
-            refs: v["refs"].as_array().map(|all| all.iter().map(|r| (r[0].as_str().unwrap_or_default().into(), seen(&r[1]))).collect()).unwrap_or_default(),
+            mark: v["mark"].clone(),
+            // [[KEY, {N: WAS}], …]: the file once had a list for each tab and frame.
+            refs: v["refs"].as_array().into_iter().flatten().filter_map(|r| r[1].as_object()).flatten().filter_map(|(n, p)| Some((n.parse().ok()?, was(p)?))).collect(),
         }
     }
 
     fn save(&self, path: &Path) -> Result<()> {
-        let refs: Vec<Value> = self
-            .refs
-            .iter()
-            .map(|(key, seen)| json!([key, seen.iter().map(|(n, (role, name))| (n.to_string(), json!([role, name]))).collect::<serde_json::Map<_, _>>()]))
-            .collect();
+        let refs: serde_json::Map<_, _> = self.refs.iter().map(|(n, was)| (n.to_string(), json!(was))).collect();
         write_json(
             path,
-            &json!({"next": self.next, "handle": self.handle, "frame": self.frame, "url": self.url, "viewport": self.viewport, "refs": refs}),
+            &json!({"next": self.next, "handle": self.handle, "frame": self.frame, "url": self.url, "viewport": self.viewport, "mark": self.mark, "refs": [["", refs]]}),
         )
     }
 
-    fn key(&self) -> String {
-        format!("{}|{:?}", self.handle, self.frame)
+    pub fn known(&self, n: u64) -> Option<&Was> {
+        self.refs.get(&n)
     }
 
-    pub fn known(&self, n: u64) -> Option<&(String, String)> {
-        let key = self.key();
-        self.refs.iter().find(|(k, _)| *k == key)?.1.get(&n)
-    }
-
-    /// The controls now on the page. Without REBASE a number keeps the role and name it was
-    /// listed with, so a press on one that changed keeps refusing until it is listed again.
-    pub fn remember(&mut self, now: Seen, rebase: bool) {
-        let key = self.key();
-        let old = self.refs.iter().position(|(k, _)| *k == key).map(|i| self.refs.remove(i).1).unwrap_or_default();
-        let seen = if rebase { now } else { now.into_iter().map(|(n, was)| (n, old.get(&n).cloned().unwrap_or(was))).collect() };
-        self.refs.push((key, seen));
-        let extra = self.refs.len().saturating_sub(8);
-        self.refs.drain(..extra);
+    /// These were printed, so their numbers stand for this now. One that changed without being printed again
+    /// keeps what it stood for: a press on it is refused, not done to something else.
+    pub fn printed(&mut self, now: impl IntoIterator<Item = (u64, Was)>) {
+        self.refs.extend(now);
+        while self.refs.len() > 10_000 {
+            self.refs.pop_first();
+        }
     }
 }
 
@@ -117,15 +113,19 @@ fn binary_name(binary: &str) -> &str {
 
 impl Browser {
     pub fn new(root: PathBuf, port: Option<u16>) -> Result<Browser> {
-        let asked = match std::env::var("AGENT_DESK_BROWSER_PORT").ok().filter(|p| !p.is_empty()) {
-            _ if port.is_some() => port,
+        let named = match std::env::var("AGENT_DESK_BROWSER_PORT").ok().filter(|p| !p.is_empty()) {
             Some(p) => Some(p.parse().map_err(|_| anyhow!("AGENT_DESK_BROWSER_PORT is not a port: {p:?}"))?),
             None => None,
         };
         let info = read_json(&root.join("browser.json")).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
-        let port = asked.or(info["port"].as_u64().map(|p| p as u16)).unwrap_or(DEFAULT_PORT);
-        let mut b =
-            Browser { root, info, port, explicit: asked.is_some(), state: State::default(), engine: None, handles: Vec::new(), early: false };
+        let started = info["port"].as_u64().map(|p| p as u16);
+        let mut b = Browser {
+            root, info, port: DEFAULT_PORT, explicit: port.or(named).is_some(), state: State::default(), engine: None, handles: Vec::new(), early: false,
+            turn: None, claim: Value::Null, lost: None, beyond: 0,
+        };
+        // The session's own running browser is where it was started; the variable says where to start one.
+        let own = started.filter(|_| b.running());
+        b.port = port.or(own).or(named).or(started).unwrap_or(DEFAULT_PORT);
         b.state = State::load(&b.state_file());
         Ok(b)
     }
@@ -161,6 +161,47 @@ impl Browser {
         !profile.is_empty() && line.split(|b| *b == 0).any(|a| a == profile.as_bytes() || a.ends_with(format!("={profile}").as_bytes()))
     }
 
+    /// Wait for this port's turn and keep it until this command ends.
+    fn take_turn(&mut self) -> Result<()> {
+        if self.turn.as_ref().is_some_and(|(port, _)| *port == self.port) {
+            return Ok(());
+        }
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(state_dir())?;
+        let file = File::create(state_dir().join(format!("port-{}.lock", self.port)))?;
+        let until = monotonic() + 90.0;
+        while let Err(e) = file.try_lock() {
+            if monotonic() > until {
+                bail!("another browser command has kept port {} busy for 90 s ({e})", self.port);
+            }
+            sleep(0.05);
+        }
+        self.turn = Some((self.port, file));
+        if self.engine.is_none() {
+            self.state = State::load(&self.state_file()); // the one before may have changed it
+        }
+        Ok(())
+    }
+
+    /// May this verb still act? The person can take control, or another agent the desktop, while a long one runs.
+    /// Asked without an entry in the history.
+    pub fn may_act(&self) -> Result<()> {
+        let now = connected(request("status", &[]))?;
+        if now["paused"] == true {
+            bail!("stopped halfway: agent input is paused; resume explicitly before acting");
+        }
+        match &now["claim"]["name"] {
+            Value::String(name) if self.claim != json!(name) => bail!("stopped halfway: agent desktop is claimed by {name} now"),
+            _ => Ok(()),
+        }
+    }
+
+    /// The chromedriver outlives a Chromium that crashed or whose window was closed by hand.
+    fn end_driver(&self) {
+        if let Some(driver) = self.info["driver_pid"].as_i64().filter(|p| alive(*p)) {
+            let _ = request("kill", &[driver.to_string()]); // refused unless it is ours
+        }
+    }
+
     fn save_info(&self) -> Result<()> {
         write_json(&self.root.join("browser.json"), &self.info)
     }
@@ -177,6 +218,7 @@ impl Browser {
     /// What it said, and whether a browser was already running.
     pub fn start(&mut self, profile: Option<PathBuf>, binary: Option<&str>, plain: bool, url: Option<&str>, extensions: &[PathBuf]) -> Result<(String, bool)> {
         if !self.running() && self.pid() != 0 {
+            self.end_driver();
             self.info = json!({}); // it died without `browser stop`: its browser and profile are no default
         }
         let mut running = self.running();
@@ -201,15 +243,18 @@ impl Browser {
         }
         if session_of(&self.root) != MAIN && !self.explicit {
             self.port = free_port()?; // ports are shared by all sessions; 2899 is main's
-            self.state = State::load(&self.state_file());
         }
         // Held from "is it free?" until our browser listens: two sessions starting on one port
         // would otherwise both take the first listener for their own.
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(state_dir())?;
-        let lock = File::create(state_dir().join(format!("port-{}.lock", self.port)))?;
-        lock.lock()?;
+        self.turn = None; // of the port it had before, if any
+        self.take_turn()?;
+        self.state.handle.clear(); // the tab and frame of a browser that is gone
+        self.state.frame.clear();
+        self.state.viewport = None;
+        self.state.mark = Value::Null;
+        self.save_state()?;
         if port_open(self.port) {
-            bail!("port {} is already taken (another worker's browser?); pass --port N", self.port); // never drive that one
+            bail!("port {} is already taken (another worker's browser?); pass --port N, before or after `start`", self.port); // never drive that one
         }
         let binary = binary.unwrap_or(self.binary()).to_owned();
         let chromium = is_chromium(&binary);
@@ -222,7 +267,19 @@ impl Browser {
         } else {
             self.start_firefox(&binary, &profile, plain, url.unwrap_or("about:blank"))?
         };
+        if chromium && !plain {
+            self.drawn();
+        }
         Ok((said, false))
+    }
+
+    /// Until the page has had two frames. river ends the whole session when a window closes that it never
+    /// showed (patches/river), and a Chromium stopped at once was one.
+    fn drawn(&mut self) {
+        const FRAMES: &str = "return Promise.race([new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise(r => setTimeout(r, 2000))])";
+        if self.connect().is_ok() {
+            let _ = self.js(FRAMES, json!([]));
+        }
     }
 
     /// Run it on the desktop and wait for its port.
@@ -252,6 +309,11 @@ impl Browser {
     }
 
     fn start_firefox(&mut self, binary: &str, profile: &Path, plain: bool, url: &str) -> Result<String> {
+        // Never over a person's own settings: a file from before the first line said whose it is begins with this pref.
+        let settings = profile.join("user.js");
+        if fs::read_to_string(&settings).map_or_else(|e| e.kind() != ErrorKind::NotFound, |t| !t.starts_with(USER_JS) && !t.starts_with("user_pref(\"browser.aboutwelcome.enabled\", false);")) {
+            return usage(format!("{} is not agent-desk's, and starting would replace it; use another folder for --profile", settings.display()));
+        }
         let mut prefs = vec![
             ("browser.aboutwelcome.enabled", json!(false)), ("browser.startup.homepage_override.mstone", json!("ignore")),
             ("browser.shell.checkDefaultBrowser", json!(false)), ("browser.sessionstore.resume_from_crash", json!(false)),
@@ -268,7 +330,7 @@ impl Browser {
             fs::write(&css, MIN_WIDTH_CSS)?;
             prefs.push(("toolkit.legacyUserProfileCustomizations.stylesheets", json!(true)));
         }
-        fs::write(profile.join("user.js"), prefs.iter().map(|(k, v)| format!("user_pref({}, {v});\n", json!(k))).collect::<String>())?;
+        fs::write(&settings, USER_JS.to_owned() + "\n" + &prefs.iter().map(|(k, v)| format!("user_pref({}, {v});\n", json!(k))).collect::<String>())?;
         let profile_arg = profile.display().to_string();
         let mut args = strings(&["env", "MOZ_CRASHREPORTER_DISABLE=1", binary, "--no-remote"]);
         args.extend((!plain).then(|| "--marionette".into()));
@@ -307,11 +369,18 @@ impl Browser {
             }
             prefs[group][key] = value;
         }
+        // Else the second file of a page that saves several waits for a click on a browser prompt.
+        let sites = &mut prefs["profile"]["default_content_setting_values"];
+        if !sites.is_object() {
+            *sites = json!({});
+        }
+        sites["automatic_downloads"] = json!(1);
         write_json(&file, &prefs)?;
         let profile_arg = profile.display().to_string();
         let mut args = strings(&[
             binary, &format!("--user-data-dir={profile_arg}"), "--no-first-run", "--no-default-browser-check", "--ozone-platform=wayland",
-            "--disable-features=TranslateUI", "--password-store=basic",
+            // After a crash it asks to restore pages, in a window of its own over the page.
+            "--disable-features=TranslateUI", "--password-store=basic", "--hide-crash-restore-bubble",
         ]);
         let mut load = extensions.to_vec();
         if !plain {
@@ -381,20 +450,19 @@ impl Browser {
         self.close();
         if self.running() {
             let chromium = self.chromium();
-            if !chromium && port_open(self.port) {
-                let _ = Marionette::new(self.port).and_then(|mut m| {
-                    m.cmd("WebDriver:NewSession", json!({}))?;
-                    m.cmd("Marionette:Quit", json!({"flags": ["eAttemptQuit"]}))
-                });
-            }
+            // Not to be had while a page loads or a prompt is open: then by its windows, too.
+            let quits = !chromium && port_open(self.port) && Marionette::new(self.port).and_then(|mut m| {
+                m.cmd("WebDriver:NewSession", json!({}))?;
+                m.cmd("Marionette:Quit", json!({"flags": ["eAttemptQuit"]}))
+            }).is_ok();
             let app = binary_name(self.binary()).split('-').next().unwrap_or_default().to_owned();
             let (until, mut closed) = (monotonic() + 15.0, Vec::new());
             while self.running() && monotonic() < until {
-                if chromium || !port_open(self.port) {
+                if !quits || !port_open(self.port) {
                     // Its window may not be on screen yet: keep looking.
                     for w in connected(request("windows", &[]))?["windows"].as_array().into_iter().flatten() {
                         if get_str(w, "appId").to_lowercase().contains(&app) && !closed.contains(&w["id"]) {
-                            request("close", &[w["id"].to_string()])?;
+                            connected(request("close", &[w["id"].to_string()]))?;
                             closed.push(w["id"].clone());
                         }
                     }
@@ -405,9 +473,7 @@ impl Browser {
                 request("kill", &[self.pid().to_string()])?;
             }
         }
-        if let Some(driver) = self.info["driver_pid"].as_i64().filter(|p| alive(*p)) {
-            let _ = request("kill", &[driver.to_string()]); // refused unless it is ours
-        }
+        self.end_driver();
         let _ = fs::remove_file(self.root.join("browser.json"));
         if let Some(info) = self.info.as_object_mut() {
             info.retain(|k, _| matches!(k.as_str(), "profile" | "binary" | "extensions"));
@@ -425,6 +491,10 @@ impl Browser {
             }
             bail!("no browser on port {}; run `agent-desk browser start`", self.port);
         }
+        self.take_turn()?;
+        if self.info["port"] != self.port {
+            self.info = json!({}); // not the browser this session started
+        }
         let session = self.info["session"].as_str().map(str::to_owned);
         self.engine = Some(if self.chromium() {
             Engine::Chromium(ChromeDriver::new(self.port, self.info["driver_port"].as_u64().unwrap_or(0) as u16, session.clone())?)
@@ -433,7 +503,14 @@ impl Browser {
         });
         // Flat: Marionette ignores the W3C {capabilities: {alwaysMatch}} form. 'ignore' leaves a
         // page's alert open for `dialog`; the default dismisses it at the next command.
-        self.cmd("WebDriver:NewSession", json!({"pageLoadStrategy": "eager", "unhandledPromptBehavior": "ignore"}))?;
+        // The time a page gets to answer is less than the one an answer from the browser gets.
+        let timeouts = json!({"pageLoad": LOAD_MS, "script": 30_000});
+        let began = self.cmd("WebDriver:NewSession", json!({"pageLoadStrategy": "eager", "unhandledPromptBehavior": "ignore", "timeouts": timeouts}));
+        // It waits for a page that is loading, and forever under a prompt.
+        if !self.chromium() && began.as_ref().is_err_and(|e| e.is::<std::io::Error>()) {
+            bail!("Firefox takes no commands while a page is still loading or a prompt of its own is open, such as a site's sign-in: `agent-desk shot` shows which, `agent-desk key Escape` ends either");
+        }
+        began?;
         // A session left in chrome scope fails every content command with "privileged scope".
         self.cmd("Marionette:SetContext", json!({"value": "content"}))?;
         // Not Browser.setDownloadBehavior: it saves over a file of the same name. The profile's
@@ -453,6 +530,10 @@ impl Browser {
             }
         }
         let mut url = self.url();
+        // Marionette's names for tabs last one session; it starts in the tab that is shown.
+        if !known && !self.state.handle.is_empty() && self.chromium() {
+            self.lost = Some("the tab these commands worked in is closed; `browser tabs` lists the others".into());
+        }
         if !known || url.is_none() {
             if url.is_none() {
                 // A privileged tab: use the last ordinary one.
@@ -469,7 +550,12 @@ impl Browser {
                 self.state.frame.clear();
             }
         }
-        self.enter_frame()
+        let frame = path_name(&self.state.frame);
+        self.enter_frame()?;
+        if self.state.frame.is_empty() && !frame.is_empty() && self.lost.is_none() {
+            self.lost = Some(format!("frame {frame} is gone; commands work in the page itself now"));
+        }
+        Ok(())
     }
 
     pub fn close(&mut self) {
@@ -518,7 +604,8 @@ fn write_recorder(profile: &Path) -> Result<PathBuf> {
         "description": "Lets agent-desk see errors and requests from while a page loads. In this browser profile only.",
         "browser_specific_settings": {"gecko": {"id": "recorder@agent-desk"}},
         "host_permissions": ["<all_urls>"],
-        "content_scripts": [{"matches": ["<all_urls>"], "js": ["record.js"], "run_at": "document_start", "world": "MAIN", "all_frames": true}],
+        "content_scripts": [{"matches": ["<all_urls>"], "js": ["record.js"], "run_at": "document_start", "world": "MAIN",
+                             "all_frames": true, "match_about_blank": true, "match_origin_as_fallback": true}],
     });
     fs::write(dir.join("manifest.json"), manifest.to_string())?;
     File::create(dir.join("record.js"))?.write_all(scripts::RECORDER.as_bytes())?;
@@ -530,7 +617,10 @@ mod tests {
     use super::*;
 
     fn with(info: Value) -> Browser {
-        Browser { root: "/run/user/1/agent-desk".into(), info, port: 1, explicit: true, state: State::default(), engine: None, handles: vec![], early: false }
+        Browser {
+            root: "/run/user/1/agent-desk".into(), info, port: 1, explicit: true, state: State::default(), engine: None, handles: vec![], early: false,
+            turn: None, claim: Value::Null, lost: None, beyond: 0,
+        }
     }
 
     #[test]
@@ -550,25 +640,21 @@ mod tests {
     }
 
     #[test]
-    fn numbers_keep_the_name_they_were_listed_with() {
-        let one = |name: &str| Seen::from([(1, ("button".to_owned(), name.to_owned()))]);
+    fn numbers_keep_what_they_were_printed_as() {
+        let one = |name: &str| [(1, ("button".to_owned(), name.to_owned(), "Ada".to_owned()))];
         let mut s = State { handle: "h".into(), ..State::default() };
-        s.remember(one("Save"), true);
-        s.remember(one("Delete"), false);
-        assert_eq!(s.known(1).unwrap().1, "Save");
-        s.remember(one("Delete"), true);
+        s.printed(one("Save"));
+        s.printed([(2, ("link".to_owned(), "x".to_owned(), String::new()))]);
+        assert_eq!(s.known(1).unwrap().1, "Save", "not printed again");
+        s.printed(one("Delete"));
         assert_eq!(s.known(1).unwrap().1, "Delete");
-        for i in 0..9 {
-            s.frame = vec![i];
-            s.remember(one("x"), true);
-        }
-        s.frame.clear();
-        assert!(s.known(1).is_none(), "only the last eight tabs and frames are kept");
+        s.handle = "another".into();
+        assert!(s.known(2).is_some(), "Firefox has a new name for the tab in each session");
         let file = std::env::temp_dir().join(format!("agent-desk-state-{}.json", std::process::id()));
         s.frame = vec![8];
         s.save(&file).unwrap();
         let back = State::load(&file);
-        assert_eq!((back.known(1), back.frame.as_slice(), back.handle.as_str()), (s.known(1), &[8][..], "h"));
+        assert_eq!((back.known(1), back.frame.as_slice(), back.handle.as_str()), (s.known(1), &[8][..], "another"));
         fs::remove_file(file).unwrap();
     }
 }

@@ -134,8 +134,8 @@ pub fn print_sessions(json_out: bool) -> Result<()> {
             continue;
         }
         let state = if r["manual"] == true { "manual control" } else if r["paused"] == true { "paused" } else { "agent input enabled" };
-        let claim = r["claim"].as_str().map(|c| format!(" \u{b7} claimed by {}", shown(c))).unwrap_or_default();
-        let apps: Vec<String> = r["windows"].as_array().into_iter().flatten().map(|w| shown(get_str(w, "appId"))).collect();
+        let claim = r["claim"].as_str().map(|c| format!(" \u{b7} claimed by {}", safe_name(c))).unwrap_or_default();
+        let apps: Vec<String> = r["windows"].as_array().into_iter().flatten().map(|w| safe_name(get_str(w, "appId"))).collect();
         println!("{:<24} {}x{} \u{b7} {state}{claim} \u{b7} {}", get_str(r, "name"), r["width"], r["height"], if apps.is_empty() { "no windows".into() } else { apps.join(", ") });
     }
     // A removed session's sign-ins outlast it until someone asks for them to go.

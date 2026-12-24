@@ -13,7 +13,7 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 use serde_json::Value;
 
 use crate::cli::{missing, usage};
-use crate::util::{absolute, connected, get_str, request, request_at, run_checked, runtime, shown, which};
+use crate::util::{absolute, connected, get_str, request, request_at, run_checked, runtime, safe_name, which};
 
 pub enum Where {
     Screen,
@@ -162,7 +162,7 @@ pub fn snapshot(root: &Path) -> Result<Snapshot> {
 }
 
 fn describe_window(w: &Value) -> String {
-    format!("{} {:?} {}x{} at {},{} on desktop {}", shown(get_str(w, "appId")), get_str(w, "title"), w["width"], w["height"], w["x"], w["y"], w["desktop"])
+    format!("{} {:?} {}x{} at {},{} on desktop {}", safe_name(get_str(w, "appId")), get_str(w, "title"), w["width"], w["height"], w["x"], w["y"], w["desktop"])
 }
 
 /// What only one of two lists holds, counting repeats: `- ` for a's, `+ ` for b's.

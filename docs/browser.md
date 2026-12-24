@@ -41,16 +41,35 @@ private, link-local or CGNAT addresses get `http://`; everything else gets `http
 On timeout (default 10 s, at most 300) it exits 3 with what is still missing. Use it after a
 `press` that starts something, not `sleep`. A dialog that opens meanwhile also ends it.
 
+A page that is still loading after a command says so. In Chromium what it has shown so far can be
+used; Firefox takes the next command once the load is over (30 s at most, then an error), and
+`agent-desk key Escape` stops it. Commands on one browser wait for each other, so a long `wait`
+holds up the next.
+
 ## Using controls
 
-- **Numbers** stay with their control and are never reused for another.
+- **Numbers** stay with their control and are never reused for another. When a page gives a
+  control a new meaning (a long list that reuses its rows), the old number is refused once and
+  the answer says what it is now. `frames` numbers frames the same way.
+- **What a command did** follows it: where it led, controls that are new, changed or gone, text
+  that came or went (a running clock is left out), where the focus went, and requests that are
+  still open. `not submitted: …` means the browser itself held the form back.
+- **Out of view:** listings show what is in view and count the rest. `controls --all` has all,
+  marked `^` above, `v` below, `<` and `>` beside. Text and controls in shadow roots are
+  included, closed ones too.
 - **`fill`** checks every field before typing any, so a bad value leaves the form untouched.
   Each field is read back; one that a mask rewrote is a `MISMATCH` and exit 1. It never
   submits: `press` the button. `--json FILE|-` takes the fields as JSON.
 - **`upload`** sets files on a file input, or on the button or label that belongs to it.
 - **`hover`** reports what appeared. It lasts until the next pointer action.
 - **`drag`** works for sliders, sortables and HTML5 drag and drop.
-- **`download`** saves to `~/Downloads/agent-desk`, under a new name if one is taken.
+- **`download`** saves to `~/Downloads/agent-desk`, or the folder after `--to`, under a new name
+  if one is taken. `--to` follows the same path rule as `upload`.
+- **`key`** looks at the focused control before each key, so `key Tab Enter` meets the guards below.
+- **Line breaks:** `--text -` drops the one that ends stdin. A field of one line refuses others,
+  because there they press Enter.
+- **Dialogs:** `dialog accept` or `dismiss` answers an alert, confirm or prompt (`--text` fills it).
+- **Printing:** a page that asks to print gets no dialog; the command says that it asked.
 - **`press`** also takes `--double` and `--right`. A field the browser itself rejects shows its
   message in the listing: `[invalid: Please enter an email address.]`.
 - **`fill`** knows colours (`#ff8800`), dates and times (`2026-12-24`, `09:30`), ranges, and lists
@@ -66,21 +85,25 @@ These exit 4 instead of acting:
 | --- | --- |
 | Typing into a password or other secret field | `AGENT_DESK_SECRET_FIELDS=allow` |
 | Pressing, or submitting with Enter, a control named like Delete or Pay; dropping on one; changing such a check box | `--confirmed` |
-| Uploading from outside `/tmp`, `~/Downloads/agent-desk` or a working directory in your home, or any path with a dot component (`.ssh`, `.env`) | `--confirmed` |
+| `dialog accept` when its text is about deleting or paying | `--confirmed` |
+| Uploading from, or `download --to`, a place outside `/tmp`, `~/Downloads/agent-desk` and a working directory in your home, or with a dot name below those (`.env`). A working directory that is itself a dot folder (`~/.ssh`) opens nothing | `--confirmed` |
 | `storage clear` | `--confirmed` |
 
 `js` bypasses all of them. Use it only for setup and assertions.
+
+`pause`, Take over and another agent's claim also stop a command that is halfway, such as a long
+`fill` or `a11y --tab 200`.
 
 ## Checking a page
 
 | Command | Finds | Exit 1 when |
 | --- | --- | --- |
-| `console` | Page errors, unhandled rejections, failed loads, `console.error` and `warn` | |
+| `console` | Page errors, unhandled rejections, failed loads, what a content security policy blocked, `console.error` and `warn` | |
 | `net` | `fetch` and `XMLHttpRequest` calls: method, status, time, path, size | |
 | `links --check` | Dead links, images, scripts, frames and `#fragments` | any is dead |
 | `perf` | Load timings, layout shift, weight and the slowest files | |
 | `a11y` | Missing names, labels and `alt`, low contrast, skipped headings, bad ids and tabindex | any finding |
-| `responsive DIR` | A screenshot per width, and what makes the page scroll sideways | any width overflows |
+| `responsive DIR` | A screenshot per width, and what makes the page scroll sideways | any width overflows or can't be measured |
 | `report DIR` | All evidence for one page in a folder, with a PASS/FAIL `report.md` | errors or dead links |
 
 - **`console` and `net`** record from before a page's own scripts run, through a small extension
@@ -90,22 +113,26 @@ These exit 4 instead of acting:
   still shows. `--body` adds the first 300 characters of each failed response, which stay in
   the site's `sessionStorage` until read. Page loads, images and `sendBeacon` aren't listed.
   `ERR` is a network error; `aborted` (by the page) and `redirect` don't count as failed.
+  `waiting` is one that has no answer yet.
 - **`links --check`** contacts other sites only with `--external`. 401, 403 and 429 count as
-  refused, not dead.
+  refused, not dead. A page that is gone stays dead when it sends people elsewhere, to the sign-in
+  page for one. Links whose text or address says sign out, delete, remove or unsubscribe are listed
+  but not asked for: on some sites asking is enough to do it.
 - **`a11y`** counts text over an image or gradient as not judged. `--tab N` also presses Tab
   N times and flags stops with no focus ring, hidden stops and traps. The page's own key
   handlers see those presses.
 - **`responsive`** ignores content in its own scroller and `position: fixed` elements, and
   restores the viewport afterwards.
 - **`report`** refuses a folder that isn't empty without `--force`. Failed requests are listed
-  but don't change the verdict. It keeps the console buffer, and counts only this page's errors.
+  but don't change the verdict. It counts this page's errors since it was last loaded, those
+  `console` has already shown included.
 
 **Screenshots.** `shot` saves the page, `--full` all of it, `--control` or `--sel` one element.
 An element larger than the viewport is cropped, and the output says so.
 
 **Viewport.** `viewport 390x844` sizes the page in CSS pixels. It doesn't emulate touch or
-pixel density. Chromium stops at 500 px wide, so use Firefox for phones. The window stays
-floating after `viewport reset`.
+pixel density. Chromium's windows stop at 500 px wide; below that it lays out only the current tab
+that narrow, inside the same window. The window stays floating after `viewport reset`.
 
 **Storage.** `storage` lists the names, never the values, of this site's cookies,
 localStorage, sessionStorage and IndexedDB. `storage clear --confirmed` empties them and signs
@@ -117,7 +144,7 @@ service workers are untouched.
 
 | Variable | Meaning |
 | --- | --- |
-| `AGENT_DESK_BROWSER_PORT` (or `--port`) | Control port; default 2899 for `main`, a free one for other sessions. `start` refuses a port in use |
+| `AGENT_DESK_BROWSER_PORT` (or `--port`) | Control port for `start`; default 2899 for `main`, a free one for other sessions. `start` refuses a port in use. The other commands use the port their session's browser was started with; `--port` names another |
 | `AGENT_DESK_CHROMEDRIVER` | chromedriver to use, else `PATH`, else grabbit's |
 | `AGENT_DESK_SECRET_FIELDS=allow` | Allow typing into secret fields |
 

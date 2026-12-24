@@ -139,8 +139,8 @@ shows as "you".
 
 ## Input
 
-- WayVNC drops the first move of a fresh desktop when it goes to 0 0, where it thinks the pointer is.
-  So `Rfb::pointer` comes to its last position from the pixel beside it.
+- WayVNC drops the first move of a fresh desktop when it goes to 0 0, where it thinks the pointer
+  is. So `Rfb::pointer` comes to its last position from the pixel beside it.
 - Text that a US keyboard has goes as real keys over RFB, a millisecond apart (3 ms for X11
   windows). Any other text goes through `wtype`, since WayVNC drops keysyms outside its US keymap,
   and on its standard input, since `/proc` shows arguments to every user. X11 windows get no such
@@ -241,7 +241,25 @@ come from it, and a test wants a history line for each. What runs in the page is
 - Port 2899 by default, because other workers here use Marionette's 2828+N on the same desktop.
 - Control numbers are a `data-agent-ref` attribute plus a counter in `browser-state-PORT.json` that
   only grows. Pages clone stamped elements, and a killed command never saves the counter, so a
-  listing restamps duplicates and starts above the highest number on the page.
+  listing restamps duplicates and starts above the highest number on the page. The state file also
+  has what each number was printed as, so a list that reuses its rows gets a refusal, not a press on
+  another row. It isn't kept by tab: Marionette gives tabs new names in every session. Frames are
+  stamped too (`data-agent-frame`), because an index shifts when the page inserts one.
+- A verb holds `port-N.lock` in the session's directory from its connection to its end: two verbs at
+  once shared Chromium's one session and wrote the same state file. `download` also locks the
+  downloads folder, which all sessions share.
+- The gate is asked once, by `browser`. Whatever acts goes through `act()`, which asks `status`
+  again before each input: it leaves no line in the history, and a pause stops a long `fill`
+  halfway.
+- Page text goes out through `quote()` or `shown()`, and a role, console kind or request method only
+  as one of our own words: a raw `role` attribute with a newline could forge a "navigated →" line.
+  The page can also write the recorder's `sessionStorage` entries.
+- Marionette's `NewSession` waits for a page that is loading, and hangs under Firefox's own sign-in
+  prompt. Only `key Escape` gets out.
+- `hook.js` keeps its own `JSON` and gives the arrays it stores `toJSON = undefined`, and what
+  scripts return are arrays of their own: Prototype.js gives every array a `toJSON`. It also
+  replaces `print()`, since Chromium's print dialog stops the page until it is closed, and wraps
+  `attachShadow` to reach closed roots.
 - Secret fields are found by type, autocomplete and name or label words, camelCase split:
   `userPassword` counts, "Passenger" doesn't. WebDriver key codes (U+E000-U+F8FF) inside text are
   refused, since `ElementSendKeys` would send them as Ctrl+V or Enter. Enter counts as pressing a
@@ -258,11 +276,17 @@ come from it, and a test wants a history line for each. What runs in the page is
   so `download` saw no new file. The profile's preferences set the folder instead.
 - Each verb's history line is built from the command line's names alone; the supervisor strips
   control characters and caps it at 100.
-- `links --check` uses `fetch` inside the page (its cookies apply), HEAD then GET.
+- `links --check` uses `fetch` inside the page (its cookies apply), HEAD then GET. The first HEAD
+  goes without cookies, because a 401 to a request with them opens a sign-in prompt. A HEAD that
+  finds nothing stays dead when GET is sent elsewhere, and links that say sign out or delete aren't
+  asked for.
 - `viewport` floats the window through Reach's `geometry` and measures `innerWidth/Height`, because
   `outerWidth` includes the client-side shadow. A `userChrome.css`, written only when the profile
-  has none, drops Firefox's 500 px minimum. No pixel-density or touch emulation: that needs
-  `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS`, which lets any local process on the port run code as the user.
+  has none, drops Firefox's 500 px minimum. `user.js` is replaced only when its first line says it
+  is ours. A window that begins to float takes a size of its own first, so a size that doesn't fit
+  is sent again. Chromium has no way below 500 px but `Emulation.setDeviceMetricsOverride`, on one
+  tab. No pixel-density or touch emulation: that needs `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS`, which lets
+  any local process on the port run code as the user.
 - Chromium: one chromedriver stays attached for the browser's lifetime, so a dialog opened between
   two commands is visible to the next. Extension ids are computed from the path, as Chromium does.
   chromedriver hides `chrome-extension://` tabs.

@@ -3,7 +3,11 @@
 const e = byRef(arguments[0]), dry = arguments[2];
 let want = arguments[1].trim();
 const EXAMPLE = {date: '2026-12-31', time: '14:30', month: '2026-12', week: '2026-W52', 'datetime-local': '2026-12-31T14:30'};
-if (!e || e.tagName !== 'INPUT' || !(e.type in EXAMPLE || e.type === 'color' || e.type === 'range')) return {other: true};
+if (!e) return {error: 'is gone'};
+if (!(e.tagName === 'TEXTAREA' || e.isContentEditable || (e.tagName === 'INPUT' && !/^(submit|button|reset|image)$/.test(e.type))))
+  return {error: 'takes no typed text: press it and choose'};
+if (e.tagName === 'INPUT' && /[\r\n]/.test(arguments[1])) return {error: 'takes one line: a line break in it would press Enter'};
+if (e.tagName !== 'INPUT' || !(e.type in EXAMPLE || e.type === 'color' || e.type === 'range')) return {other: true};
 const probe = document.createElement('input');
 probe.type = e.type;
 if (e.type === 'color') {

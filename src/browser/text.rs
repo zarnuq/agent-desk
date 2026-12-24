@@ -1,5 +1,6 @@
 //! Addresses and small encodings the browser verbs share.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -37,6 +38,9 @@ pub fn page_label(url: &str) -> String {
     if scheme == "file" {
         return decode(path).rsplit('/').next().unwrap_or_default().to_owned();
     }
+    if host.is_empty() && !matches!(scheme, "" | "about") {
+        return format!("a {scheme}: page"); // data:, javascript:, blob: are content or script, not an address
+    }
     let host = host.rsplit('@').next().unwrap_or_default(); // never user:password
     cut(&format!("{host}{}", path.trim_end_matches('/')), 60).to_owned()
 }
@@ -55,6 +59,48 @@ pub fn expand(path: &str) -> PathBuf {
         _ => PathBuf::from(path),
     };
     std::path::absolute(&path).unwrap_or(path)
+}
+
+/// A page's text where our output has it without quotes: one line, nothing in it a terminal would act
+/// on, and no more than CHARS of it.
+pub fn shown(text: &str, chars: usize) -> String {
+    let text = squeeze(text);
+    let quoted = quote(cut(&text, chars));
+    let end = if text.chars().nth(chars).is_some() { "…" } else { "" };
+    quoted[1..quoted.len() - 1].to_owned() + end
+}
+
+/// The lines that came into a page's text and those that went. One in which only a clock went on is neither.
+pub struct TextChange {
+    pub added: Vec<String>,
+    pub gone: Vec<String>,
+    pub clock: bool,
+}
+
+pub fn text_change(before: &[String], now: &[String], elapsed: f64) -> TextChange {
+    // Counted: the second of two equal rows is new too.
+    let without = |all: &[String], known: &[String]| -> Vec<String> {
+        let mut left: HashMap<&String, usize> = HashMap::new();
+        known.iter().for_each(|l| *left.entry(l).or_default() += 1);
+        all.iter().filter(|l| left.get_mut(l).filter(|n| **n > 0).map(|n| *n -= 1).is_none()).cloned().collect()
+    };
+    let (new, old) = (without(now, before), without(before, now));
+    let added: Vec<String> = new.iter().filter(|l| !ticked(&old, l, elapsed)).cloned().collect();
+    TextChange { clock: added.len() < new.len(), added, gone: old.iter().filter(|l| !ticked(&new, l, elapsed)).cloned().collect() }
+}
+
+/// Is NOW a line of BEFORE in which only a clock (h:mm:ss) went on, by no more than ELAPSED allows?
+fn ticked(before: &[String], now: &str, elapsed: f64) -> bool {
+    let clock = |line: &str| -> Option<(String, i64)> {
+        let b = line.as_bytes();
+        let digits = |at: usize, n: usize| b.get(at..at + n).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+        let colon = (1..b.len()).find(|&i| b[i] == b':' && digits(i - 1, 1) && digits(i + 1, 2) && b.get(i + 3) == Some(&b':') && digits(i + 4, 2))?;
+        let start = if colon >= 2 && digits(colon - 2, 1) { colon - 2 } else { colon - 1 };
+        let part = |r: std::ops::Range<usize>| line[r].parse::<i64>().unwrap_or(0);
+        Some((format!("{}\0{}", &line[..start], &line[colon + 6..]), part(start..colon) * 3600 + part(colon + 1..colon + 3) * 60 + part(colon + 4..colon + 6)))
+    };
+    let Some((rest, at)) = clock(now) else { return false };
+    before.iter().filter_map(|l| clock(l)).any(|(r, was)| r == rest && (at - was).abs() as f64 <= elapsed + 2.0)
 }
 
 /// With an @ in it, `x:y@host` is a sign-in unless x is one of these.
@@ -162,10 +208,29 @@ mod tests {
         for (url, want) in [
             ("https://x.org/login?next=1", "x.org/login"), ("http://localhost:3000/a?token=abc#x", "localhost:3000/a"),
             ("file:///tmp/f%20g.html", "f g.html"), ("https://me:pw@x.org/", "x.org"), ("", ""),
+            ("data:text/html,<p>secret", "a data: page"), ("javascript:send('pw')", "a javascript: page"), ("about:blank", "blank"),
         ] {
             assert_eq!(page_label(url), want);
         }
         assert_eq!((page_key("http://h/a?b#c").as_str(), page_key("about:blank").as_str()), ("http://h/a", "about://blank"));
+    }
+
+    #[test]
+    fn page_text_stays_one_line() {
+        assert_eq!(shown("a\nnavigated \u{1b}[31m  b", 40), "a navigated \\x1b[31m b");
+        assert_eq!((shown("abcdef", 3), shown("it's", 9)), ("abc…".into(), "it's".into()));
+    }
+
+    #[test]
+    fn a_clock_is_no_change() {
+        let before = ["Now 9:59:59 PM".to_owned(), "Total 3".into()];
+        assert!(ticked(&before, "Now 10:00:00 PM", 0.7));
+        for other in ["Now 12:00:00 PM", "Then 10:00:00 PM", "Total 4", "Now PM"] {
+            assert!(!ticked(&before, other, 0.7), "{other}");
+        }
+        let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let t = text_change(&lines("9:00:00\nTea\nnone"), &lines("9:00:01\nTea\nTea"), 0.7);
+        assert_eq!((t.added, t.gone, t.clock), (lines("Tea"), lines("none"), true));
     }
 
     #[test]

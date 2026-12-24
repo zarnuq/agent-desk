@@ -93,7 +93,7 @@ fn check_step(words: &[String]) -> Result<()> {
         Some(_) if matches!(name, "do" | "watch" | "pane" | "help" | "completions") => usage(format!("{name} can't be a step")),
         None if name.starts_with('-') => usage(format!("{name} can't be a step; it goes before `do`")),
         None => cli::unknown_command(name, &words[1..]),
-        Some(_) if name == "browser" => Ok(()),
+        Some(_) if name == "browser" => crate::browser::check(&words[1..]),
         Some(c) => crate::check(name, &c.parse(&words[1..])?),
     }
 }

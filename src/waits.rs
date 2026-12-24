@@ -32,7 +32,7 @@ fn windows_of(state: &Value) -> impl Iterator<Item = &Value> {
 
 /// `3 chromium "Neovim - Wikipedia", 4 kitty "nvim"`
 pub fn window_list(state: &Value) -> String {
-    let all: Vec<String> = windows_of(state).map(|w| format!("{} {} {:?}", w["id"], shown(get_str(w, "appId")), get_str(w, "title"))).collect();
+    let all: Vec<String> = windows_of(state).map(|w| format!("{} {} {:?}", w["id"], safe_name(get_str(w, "appId")), get_str(w, "title"))).collect();
     if all.is_empty() { "no windows".into() } else { all.join(", ") }
 }
 
@@ -194,7 +194,7 @@ pub fn watch(json_out: bool) -> Result<i32> {
         let now: Vec<i64> = done.clone().filter_map(|p| p["pid"].as_i64()).collect();
         if let Some(before) = &exited {
             for p in done.filter(|p| !p["pid"].as_i64().is_some_and(|pid| before.contains(&pid))) {
-                println!("{} ({}) exited {}", p["pid"], shown(get_str(p, "command")), p["exit"]);
+                println!("{} ({}) exited {}", p["pid"], safe_name(get_str(p, "command")), p["exit"]);
             }
         }
         exited = Some(now);
@@ -262,7 +262,7 @@ pub fn ps(json_out: bool) -> Result<i32> {
             Some(code) if code < 0 => format!("killed by signal {}", -code),
             Some(code) => format!("exited {code}"),
         };
-        println!("{:>8} {:<18} {state}", p["pid"], shown(get_str(p, "command")));
+        println!("{:>8} {:<18} {state}", p["pid"], safe_name(get_str(p, "command")));
     }
     if apps.is_empty() {
         println!("no apps were started here");

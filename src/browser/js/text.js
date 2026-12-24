@@ -1,18 +1,21 @@
-let t = document.body ? document.body.innerText : '';
-if (t.trim().length < 200 && [...document.querySelectorAll('*')].some(e => e.shadowRoot)) {
-  const txt = (n) => {
-    if (n.nodeType === 3) return n.data;
-    if (n.nodeType !== 1 && n.nodeType !== 11) return '';
-    if (n.nodeType === 1) {
-      if (/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT)$/.test(n.tagName)) return '';
-      const st = getComputedStyle(n);
-      if (st.display === 'none' || st.visibility === 'hidden') return '';
-      if (n.tagName === 'SLOT') return n.assignedNodes().map(txt).join('');
-      const inner = n.shadowRoot ? txt(n.shadowRoot) : [...n.childNodes].map(txt).join('');
-      return /^(inline|contents)/.test(st.display) ? inner : '\n' + inner + '\n';
-    }
-    return [...n.childNodes].map(txt).join('');
-  };
-  t = txt(document.body);
-}
-return t.replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+// The page's text as a person sees it: innerText, with what shadow roots hold and without the options
+// of closed drop-downs. Only what has one of those inside is walked.
+const walked = new Set();
+for (const e of deepAll('*')) if (rootOf(e) || e.tagName === 'SELECT' || e.tagName === 'SLOT')
+  for (let x = e; x && !walked.has(x); x = x.parentElement || x.getRootNode().host) walked.add(x);
+const text = (n) => {
+  if (n.nodeType === 3) return /^pre|^break/.test(getComputedStyle(n.parentElement || n.getRootNode().host).whiteSpace) ? n.data : n.data.replace(/\s+/g, ' ');
+  if (n.nodeType !== 1 || /^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT|SELECT|TEXTAREA|IFRAME)$/.test(n.tagName)) return n.tagName === 'SELECT' ? ' ' : '';
+  if (n.tagName === 'BR') return '\n';
+  const st = getComputedStyle(n);
+  if (st.display === 'none' || (n.checkVisibility && st.display !== 'contents' && !n.checkVisibility())) return '';
+  let inner;
+  if (!walked.has(n)) inner = st.visibility === 'hidden' ? '' : n.innerText || '';
+  else {
+    const held = n.tagName === 'SLOT' && n.assignedNodes().length ? n.assignedNodes() : (rootOf(n) || n).childNodes;
+    inner = [...held].map(text).join('');
+  }
+  return st.display === 'table-cell' ? inner + '\t' : /^(inline|contents)/.test(st.display) ? inner : '\n' + inner + '\n';
+};
+const page = !document.body ? '' : walked.has(document.body) ? text(document.body) : document.body.innerText;
+return page.replace(/[ \t\u00a0]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
