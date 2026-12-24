@@ -282,9 +282,12 @@ pub fn connected<T>(r: Result<T>) -> Result<T> {
 }
 
 fn stopped() -> anyhow::Error {
-    match session_of(&runtime()).as_str() {
-        MAIN => anyhow!("agent desktop is stopped; run agent-desk start"),
-        name => anyhow!("session {name} is stopped; run agent-desk -s {name} start"),
+    let root = runtime();
+    let error = read_json(&root.join("error.json")).unwrap_or_default();
+    let why = error["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
+    match session_of(&root).as_str() {
+        MAIN => anyhow!("agent desktop is stopped{why}; run agent-desk start"),
+        name => anyhow!("session {name} is stopped{why}; run agent-desk -s {name} start"),
     }
 }
 

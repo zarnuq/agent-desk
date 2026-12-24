@@ -306,6 +306,7 @@ directory names the tab last open in the pane (`{"session": "s2"}`), also after 
 | `build the private WayVNC compatibility binary first` | `python3 scripts/build-wayvnc.py` |
 | `agent input is paused` | You have control, or paused it: `agent-desk resume` |
 | `agent desktop is claimed by …` | Wait, or use another session: `agent-desk -s NAME start` |
+| `river crashed: reached unreachable code` | river 0.5.2 ends when a window closes before it was first drawn, on any desktop. Copy [the patch](patches/river/focus-of-unmapped-window.patch) to `/etc/portage/patches/gui-wm/river/` and rebuild river |
 | `agent desktop is unhealthy` | `agent-desk stop`, then `start`; the reason is in `river.log` or `supervisor.log` |
 | `start` fails | `supervisor.log` and `error.json` in the runtime directory |
 | An app doesn't open | `agent-desk logs` |

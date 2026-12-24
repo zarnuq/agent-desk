@@ -83,6 +83,16 @@ pub(super) fn handle_connection(desktop: &mut Desktop, conn: &mut UnixStream, wa
     (value, watch)
 }
 
+/// Why river is gone, as far as its log tells.
+fn river_end(root: &Path) -> String {
+    let log = fs::read(root.join("river.log")).unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
+    match log.lines().find_map(|l| l.split_once(" panic: ")) {
+        Some((_, why)) => format!("river crashed: {why}; see river.log"),
+        None => "private river exited; see river.log".into(),
+    }
+}
+
 pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, options: &Value) -> Result<()> {
     unsafe {
         libc::umask(0o077);
@@ -177,7 +187,7 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
             watchers.retain_mut(|w| !writable.next().is_some_and(|r| *r) || (w.connected() && w.resume(&last_status)));
             if !ready[0] {
                 if !desktop.procs.alive(desktop.river) {
-                    bail!("private river exited");
+                    bail!("{}", river_end(&desktop.root));
                 }
                 continue;
             }

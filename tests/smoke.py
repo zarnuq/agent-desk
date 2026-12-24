@@ -255,10 +255,10 @@ def smoke(artifacts):
         check('private accessibility contains the test app', any(n['name'] == 'smoke.py' for n in accessibility['nodes']))
         check('private accessibility address', status['runtime']+'/session/' in accessibility['bus'])
         try:
-            q('focus', ['18446744073709551615'])
+            q('focus', ['999999'])
             raise AssertionError('stale ID accepted')
         except RuntimeError as error:
-            check('stale window IDs fail', 'unknown window' in str(error))
+            check('stale window IDs fail', 'no window 999999' in str(error))
         drip = socket.socket(socket.AF_UNIX)
         drip.connect(str(runtime()/'control.sock'))
         drip.send(b'{')  # then nothing: a stalled client must not hold the loop

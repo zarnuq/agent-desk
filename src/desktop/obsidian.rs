@@ -34,20 +34,21 @@ pub(super) fn agent_config(root: &Path) -> String {
     }
 }
 
-/// copytree(symlinks=False, dirs_exist_ok=True) without workspace*.json and sync conflicts.
+/// Copy a folder over another, what symlinks point to as files, without workspace*.json and sync
+/// conflicts.
 pub(super) fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)?.flatten() {
+    fs::create_dir_all(dst).map_err(|e| anyhow!("{}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| anyhow!("{}: {e}", src.display()))?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if (name.starts_with("workspace") && name.ends_with(".json")) || name.contains(".sync-conflict-") {
             continue;
         }
         let from = entry.path();
         let to = dst.join(&name);
-        if fs::metadata(&from)?.is_dir() {
-            copy_tree(&from, &to)?;
-        } else {
-            fs::copy(&from, &to)?;
+        match fs::metadata(&from) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // a link to a plugin build that is gone
+            Ok(m) if m.is_dir() => copy_tree(&from, &to)?,
+            _ => _ = fs::copy(&from, &to).map_err(|e| anyhow!("{}: {e}", from.display()))?,
         }
     }
     Ok(())
@@ -154,6 +155,9 @@ impl Desktop {
     pub(super) fn obsidian_command(&mut self, args: &[String]) -> Result<Vec<String>> {
         let state = session_state(&self.root);
         let plugin = plugin_dir(args, "obsidian", &state)?;
+        if !notes().is_dir() {
+            bail!("no vault at {}; `start` the desktop with AGENT_DESK_VAULT set to yours", notes().display());
+        }
         private_dir(&state)?;
         let scratch = state.join("vault"); // only to bootstrap the profile
         fs::create_dir_all(scratch.join(".obsidian"))?;
@@ -186,7 +190,11 @@ impl Desktop {
             // The real settings, theme, snippets, hotkeys and plugins as they are now;
             // workspace stays the agent's own. Symlinked dev plugins are copied so
             // their data.json writes stay here.
-            copy_tree(&notes.join(".obsidian"), &config)?;
+            let real = notes.join(".obsidian");
+            fs::create_dir_all(&config)?;
+            if real.is_dir() {
+                copy_tree(&real, &config)?;
+            }
         }
         if let Some(plugin) = &plugin {
             install_plugin(plugin, &config, &state, &notes)?;
@@ -265,6 +273,10 @@ impl Desktop {
             }
             let parsed: Option<Value> = serde_json::from_str(output.strip_prefix("=> ").unwrap_or(&output)).ok();
             let ok = parsed.as_ref().and_then(Value::as_array).is_some_and(|a| *a == expected);
+            // river 0.5.2 crashes when a window closes before it was drawn (patches/river), and
+            // Reach lists one earlier than that. Two animation frames mean the first was drawn.
+            let drawn = "code=new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => r('drawn'), 150))))";
+            let _ = self.obsidian_cli(&strings(&["eval", drawn]), scratch, &[pid]);
             // a clean quit flushes localStorage to disk
             let _ = self.obsidian_cli(&strings(&["eval", "code=window.close()"]), scratch, &[pid]);
             if !self.procs.get(idx)?.wait(10.0) {
@@ -316,6 +328,11 @@ mod tests {
         assert!(install_plugin(&plugin, &config, &state, &dir).is_err());
         assert!(plugin_dir(&["--plugin-dir".into(), dir.join("nope").display().to_string()], "obsidian", &state).is_err());
         assert!(plugin_dir(&["--plugin-dir".into(), config.display().to_string()], "obsidian", &state).is_err(), "no main.js");
+        std::os::unix::fs::symlink("/nowhere", config.join("plugins/dangling")).unwrap();
+        fs::write(config.join("workspace.json"), "{}").unwrap();
+        copy_tree(&config, &dir.join("copy")).unwrap();
+        assert!(dir.join("copy/plugins/doc-works/main.js").is_file() && !dir.join("copy/workspace.json").exists());
+        assert!(copy_tree(&dir.join("gone"), &dir.join("copy")).unwrap_err().to_string().contains("gone"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

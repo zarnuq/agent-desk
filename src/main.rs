@@ -293,7 +293,8 @@ fn plugin_dir(p: &Parsed) -> Result<Vec<String>> {
 
 /// Everything that is one request to the supervisor.
 fn supervisor_command(name: &str, p: &Parsed) -> Result<i32> {
-    let result = connected(request(name, &request_args(name, p)?))?;
+    let args = request_args(name, p)?;
+    let result = if name.starts_with("obsidian-") { steps::when_loaded(name, &args)? } else { connected(request(name, &args))? };
     match name {
         "windows" if p.flag("--json") => println!("{result}"),
         "windows" => {

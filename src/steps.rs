@@ -349,6 +349,23 @@ pub fn ask(message: &str, wait: bool, timeout: f64, control_only: bool) -> Resul
     Ok("Miles finished and resumed".into())
 }
 
+/// A request to an Obsidian that may have started just now: its window is up seconds before its
+/// CLI answers, and that before it knows `eval`.
+pub fn when_loaded(command: &str, args: &[String]) -> Result<Value> {
+    let until = monotonic() + 10.0;
+    loop {
+        let result = connected(request(command, args));
+        let early = |e: &anyhow::Error| {
+            let e = e.to_string();
+            e.contains("doesn't answer its CLI yet") || e.contains("Command \"eval\" not found")
+        };
+        if !result.as_ref().is_err_and(early) || monotonic() > until {
+            return result;
+        }
+        sleep(0.25);
+    }
+}
+
 /// Expand a vault file's folders in the private Obsidian's file explorer, scroll it
 /// into view and return the screen X Y of its row, to click with real input.
 pub fn obsidian_reveal(path: &str) -> Result<(i64, i64)> {
@@ -363,7 +380,7 @@ pub fn obsidian_reveal(path: &str) -> Result<(i64, i64)> {
         return JSON.stringify([Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]); }})()"#,
         Value::from(path)
     );
-    let out = connected(request("obsidian-cli", &strings(&["eval", &format!("code={code}")])))?;
+    let out = when_loaded("obsidian-cli", &strings(&["eval", &format!("code={code}")]))?;
     let output = get_str(&out, "output");
     let line = output.lines().find_map(|l| l.strip_prefix("=> ")).unwrap_or("null");
     let mut point: Value = if ["null", "undefined", ""].contains(&line) { Value::Null } else { serde_json::from_str(line)? };

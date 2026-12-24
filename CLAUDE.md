@@ -55,6 +55,7 @@ python3 tests/sessions.py         # several sessions, on a runtime base of its o
 | `src/pane/` | The viewer: `mod.rs` UI, `rfb.rs` view client, `apps.rs`/`icons.rs` Apps menu, `theme.rs`/`style.css` |
 | `src/session.zon` | The Reach config every session runs |
 | `scripts/build-wayvnc.py` | The private WayVNC |
+| `patches/river/` | A fix river needs, not applied by anything here |
 
 A command goes: CLI → JSON line on the session's `control.sock` → `Desktop::handle()` →
 Reach's agent socket (windows), WayVNC's `input.vnc` or `wtype` (input), or grim (screenshots).
@@ -226,7 +227,7 @@ The per-device config override (localStorage `<vaultId>-config` = `.obsidian-age
 - The first launch opens a scratch vault (`~/.local/state/agent-desk/vault`), sets the override and
   plugin trust (`enable-plugin-<vaultId>`), quits cleanly (a killed renderer loses unflushed
   localStorage) and reads both back in a second process. Every later launch re-reads them there
-  first (about 4 s); a mismatch rewrites and re-verifies them, or refuses.
+  first (about 1 s); a mismatch rewrites and re-verifies them, or refuses.
 - Before a launch with no private Obsidian running, the real `.obsidian` is copied without
   `workspace*.json` or sync conflicts, with symlinked plugins as files. `plugin-build.json` records
   the plugin's source, version, vault and hashes.
@@ -258,5 +259,9 @@ The per-device config override (localStorage `<vaultId>-config` = `.obsidian-age
   `WAYVNC_NO_CURSOR_CAPTURE` is set, and `-r` draws the cursor into the output instead. river
   0.5.2's source ignores cursor sessions, so the patch may no longer be needed; that is untested,
   and `start` still requires the patched binary.
+- river 0.5.2 (and `main` on 2026-12-24) panics when a focused window is destroyed before it was
+  mapped: only `Window.unmap()` clears the focus. `patches/river/` has the fix and a reproducer.
+  Reach's `mapped` means "has dimensions", which river also sends when an app is slow to draw, so it
+  doesn't tell. The scratch Obsidian is asked for two animation frames before it is closed.
 - `build-wayvnc.py` records source and binary hashes and the license beside the binary. Another
   WayVNC version needs its patch reviewed; the script stops if the source doesn't match.

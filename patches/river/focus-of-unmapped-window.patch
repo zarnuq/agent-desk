@@ -1,0 +1,46 @@
+river 0.5.2: clear the focus of a window that closes before it was mapped
+
+A window manager may focus a window once river has announced it, before it is
+mapped. Only Window.unmap() took that focus away again, so when such a window
+was destroyed instead, the seat still pointed at it and Window.destroy() failed
+its assertion: "panic: reached unreachable code", and the session was over.
+
+unmapped-window.py, beside this file, does just that to the compositor in
+WAYLAND_DISPLAY.
+
+--- a/river/Window.zig
++++ b/river/Window.zig
+@@ -1231,12 +1231,17 @@
+         window.wlr_toplevel_handle = null;
+     }
+ 
+-    {
+-        var it = server.input_manager.seats.iterator(.forward);
+-        while (it.next()) |seat| {
+-            if (seat.focused == .window and seat.focused.window == window) {
+-                seat.focus(.none);
+-            }
++    window.clearFocus();
++}
++
++/// Called when the window starts closing. The window manager may have focused
++/// it before it was mapped.
++pub fn clearFocus(window: *Window) void {
++    assert(window.state == .closing);
++    var it = server.input_manager.seats.iterator(.forward);
++    while (it.next()) |seat| {
++        if (seat.focused == .window and seat.focused.window == window) {
++            seat.focus(.none);
+         }
+     }
+ }
+--- a/river/XdgToplevel.zig
++++ b/river/XdgToplevel.zig
+@@ -253,6 +253,7 @@
+         // commit but before the window is mapped.
+         .ready, .initialized => {
+             window.state = .closing;
++            window.clearFocus();
+             server.wm.dirtyWindowing();
+         },
+         // State must have been set to closing in Window.unmap()
