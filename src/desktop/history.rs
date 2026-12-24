@@ -1,5 +1,7 @@
 //! `activity.jsonl`, the pane's History: what each request is called there.
 
+use std::os::unix::fs::FileExt;
+
 use super::*;
 
 /// An app's name and what it was opened on. Arguments can hold tokens and scripts, so only
@@ -77,16 +79,17 @@ pub(super) fn trim_logs(root: &Path) {
 
 const KEPT: u64 = 1024 * 1024;
 
-/// Cut a log to its last MB of whole lines, in place: the app goes on appending to this file.
+/// Cut a log to its last MB of whole lines, in place: the app goes on appending to this file. It is
+/// never empty on the way, so whoever reads it now finds something.
 fn keep_end(path: &Path, note: &str) -> Result<()> {
-    let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     file.seek(SeekFrom::End(-(KEPT as i64)))?;
     let mut end = Vec::new();
     (&mut file).take(KEPT).read_to_end(&mut end)?; // it may be growing faster than we read
     let line = end.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
-    file.set_len(0)?;
-    file.write_all(&[note.as_bytes(), &end[line..]].concat())?;
-    Ok(())
+    let kept = [note.as_bytes(), &end[line..]].concat();
+    file.write_all_at(&kept, 0)?;
+    Ok(file.set_len(kept.len() as u64)?)
 }
 
 /// The names given to `press` or `fill`, without options and their values.
