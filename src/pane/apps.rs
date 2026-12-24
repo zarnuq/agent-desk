@@ -11,6 +11,8 @@ pub struct DesktopApp {
     /// For `sh -c`: Exec with its field codes removed (`kitty -e …` when Terminal=true).
     pub command: String,
     pub comment: String,
+    /// The Icon= value: a theme icon name or an absolute path.
+    pub icon: String,
 }
 
 /// `$XDG_DATA_HOME/applications` first, then each of `$XDG_DATA_DIRS`: the
@@ -62,7 +64,7 @@ fn collect(base: &PathBuf, dir: &PathBuf, out: &mut Vec<(String, PathBuf)>) {
 /// The [Desktop Entry] group of one file, or None for anything a launcher
 /// wouldn't list (not an Application, NoDisplay, Hidden, no Exec).
 pub fn parse(text: &str) -> Option<DesktopApp> {
-    let (mut name, mut exec, mut comment) = (None, None, String::new());
+    let (mut name, mut exec, mut comment, mut icon) = (None, None, String::new(), String::new());
     let (mut terminal, mut in_entry) = (false, false);
     for line in text.lines() {
         let line = line.trim();
@@ -84,6 +86,7 @@ pub fn parse(text: &str) -> Option<DesktopApp> {
             "Name" => name = Some(value.to_owned()),
             "Exec" => exec = Some(value.to_owned()),
             "Comment" => comment = value.to_owned(),
+            "Icon" => icon = value.to_owned(),
             "Terminal" => terminal = value == "true",
             _ => {}
         }
@@ -96,6 +99,7 @@ pub fn parse(text: &str) -> Option<DesktopApp> {
         name: name.filter(|n| !n.is_empty())?,
         command: if terminal { format!("kitty -e {command}") } else { command },
         comment,
+        icon,
     })
 }
 
@@ -134,7 +138,7 @@ mod tests {
              [Desktop Action new]\nName=New Window\nExec=firefox --new-window %u\n",
         )
         .unwrap();
-        assert_eq!(app, DesktopApp { name: "Firefox".into(), command: "firefox".into(), comment: "Browse".into() });
+        assert_eq!(app, DesktopApp { name: "Firefox".into(), command: "firefox".into(), comment: "Browse".into(), icon: String::new() });
     }
 
     #[test]
@@ -154,7 +158,7 @@ mod tests {
 
     #[test]
     fn filter() {
-        let app = DesktopApp { name: "GNU Image Manipulation".into(), command: "gimp-2.10".into(), comment: String::new() };
+        let app = DesktopApp { name: "GNU Image Manipulation".into(), command: "gimp-2.10".into(), comment: String::new(), icon: String::new() };
         assert!(matches(&app, "gimp") && matches(&app, "image") && matches(&app, "") && !matches(&app, "krita"));
     }
 }

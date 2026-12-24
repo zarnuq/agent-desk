@@ -42,6 +42,74 @@ pub fn runtime() -> PathBuf {
     run.join("agent-desk")
 }
 
+/// The session every command uses unless one is named: it lives in the base
+/// runtime dir itself, the others in `sessions/NAME` below it.
+pub const MAIN: &str = "main";
+
+/// The runtime dir all sessions share: `runtime()` without its `sessions/NAME`.
+pub fn base_of(root: &Path) -> PathBuf {
+    match (root.parent(), session_of(root)) {
+        (Some(dir), name) if name != MAIN => dir.parent().unwrap_or(dir).to_path_buf(),
+        _ => root.to_path_buf(),
+    }
+}
+
+/// The session a runtime dir belongs to.
+pub fn session_of(root: &Path) -> String {
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let named = root.parent().and_then(Path::file_name).is_some_and(|d| d == "sessions");
+    if named && check_name(&name).is_ok() { name } else { MAIN.into() }
+}
+
+pub fn session_root(base: &Path, name: &str) -> PathBuf {
+    if name == MAIN { base.to_path_buf() } else { base.join("sessions").join(name) }
+}
+
+/// Session names become directories, socket paths (108 bytes at most) and vault
+/// config folders, so they stay short and plain.
+pub fn check_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 24
+        && !name.starts_with('-')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !ok || name == "all" {
+        bail!("bad session name {name:?}: 1..24 of a-z 0-9 - _, not starting with -, and not \"all\"");
+    }
+    Ok(())
+}
+
+/// `main`, then every named session with a runtime dir (running or stopped), by name.
+pub fn session_names(base: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(base.join("sessions"))
+        .map(|dir| {
+            dir.flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != MAIN && check_name(n).is_ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.insert(0, MAIN.into());
+    names
+}
+
+/// status.json and control.sock outlive a killed supervisor; its process does not.
+pub fn supervisor_alive(root: &Path) -> bool {
+    let Ok(record) = read_json(&root.join("supervisor.json")) else { return false };
+    let (Some(pid), Some(start)) = (record["pid"].as_i64(), record["starttime"].as_str()) else { return false };
+    process_identity(pid).ok().as_deref() == Some(start)
+}
+
+/// Where a session keeps what must outlast it (browser and Obsidian profiles):
+/// main's own dir is `state_dir()`, as before there were others.
+pub fn session_state(root: &Path) -> PathBuf {
+    match session_of(root).as_str() {
+        MAIN => state_dir(),
+        name => state_dir().join("sessions").join(name),
+    }
+}
+
 /// `~/.local/state/agent-desk`: profiles, the xdg-open shim, pane.log.
 pub fn state_dir() -> PathBuf {
     env_dir("XDG_STATE_HOME", ".local/state").join("agent-desk")
@@ -153,14 +221,27 @@ pub fn not_running(error: &anyhow::Error) -> bool {
 
 /// One request to the supervisor. Errors from the supervisor become this error's text.
 pub fn request_at(root: &Path, command: &str, args: &[String]) -> Result<Value> {
+    let claim = std::env::var("AGENT_DESK_CLAIM").ok().filter(|c| !c.is_empty());
+    let result = request_with(root, command, args, claim.as_deref());
+    // A supervisor from before sessions compares the whole variable: offer it each token.
+    match (&result, &claim) {
+        (Err(e), Some(all)) if all.contains(',') && e.to_string().contains("claimed by ") => {
+            all.split(',').map(|one| request_with(root, command, args, Some(one))).find(Result::is_ok).unwrap_or(result)
+        }
+        _ => result,
+    }
+}
+
+fn request_with(root: &Path, command: &str, args: &[String], claim: Option<&str>) -> Result<Value> {
     let mut sock = UnixStream::connect(root.join("control.sock"))?;
     sock.set_read_timeout(Some(Duration::from_secs(90)))?; // first `obsidian` bootstraps a profile
     sock.set_write_timeout(Some(Duration::from_secs(90)))?;
-    let claim = std::env::var("AGENT_DESK_CLAIM").ok().filter(|c| !c.is_empty());
     // The pane's runner sets this for the user's own run/close/focus: those skip the
     // agent's claim and pause gates. Advisory, like the history (same uid).
     let user = std::env::var("AGENT_DESK_AS_USER").is_ok_and(|v| v == "1");
-    let msg = serde_json::json!({"command": command, "args": args, "claim": claim, "user": user});
+    // `run` starts the app here, not wherever the desktop happened to be started.
+    let cwd = std::env::current_dir().ok().map(|d| d.display().to_string());
+    let msg = serde_json::json!({"command": command, "args": args, "claim": claim, "user": user, "cwd": cwd});
     sock.write_all(format!("{msg}\n").as_bytes())?;
     let result = receive_line(&mut sock, 1024 * 1024)?;
     if result["ok"].as_bool() != Some(true) {
@@ -356,4 +437,29 @@ pub fn py_float(v: f64) -> String {
 
 pub fn get_str<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_paths_round_trip() {
+        let base = Path::new("/run/user/1/agent-desk");
+        assert_eq!(session_root(base, MAIN), base);
+        let named = session_root(base, "fix-42");
+        assert_eq!(named, Path::new("/run/user/1/agent-desk/sessions/fix-42"));
+        assert_eq!((session_of(&named).as_str(), base_of(&named).as_path()), ("fix-42", base));
+        assert_eq!((session_of(base).as_str(), base_of(base).as_path()), (MAIN, base));
+    }
+
+    #[test]
+    fn session_names_stay_inside_the_runtime_dir() {
+        for bad in ["", "..", "a/b", "A", "-x", "all", "a b", "a,b", "abcdefghijklmnopqrstuvwxy"] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+        for good in ["a", "main", "fix-42", "x_1"] {
+            assert!(check_name(good).is_ok(), "{good:?}");
+        }
+    }
 }

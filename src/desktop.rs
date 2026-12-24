@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use crate::keys::{chord_symbols, press, us_chord, Rfb};
 use crate::util::*;
 
-pub const MUTATIONS: [&str; 17] = [
-    "run", "obsidian-cli", "obsidian", "obsidian-reload", "key", "type", "move", "click", "scroll", "drag", "focus", "desktop",
+pub const MUTATIONS: [&str; 18] = [
+    "run", "obsidian-cli", "obsidian", "obsidian-reload", "key", "type", "move", "click", "scroll", "drag", "focus", "desktop", "send",
     "geometry", "close", "clip", "release", "kill",
 ];
 const BROWSER: &str = "browser"; // also a mutation: its gate shares the claim and pause checks
@@ -38,7 +38,7 @@ const HOST_ENDPOINTS: [&str; 16] = [
 ];
 
 /// What the user may do from the pane's runner whatever the agent's claim or pause.
-const USER_COMMANDS: [&str; 5] = ["run", "close", "focus", "kill", "desktop"];
+const USER_COMMANDS: [&str; 6] = ["run", "close", "focus", "kill", "desktop", "send"];
 
 fn is_mutation(command: &str) -> bool {
     MUTATIONS.contains(&command) || command == BROWSER
@@ -71,7 +71,14 @@ fn vault_from(config: &Value) -> Option<PathBuf> {
         .and_then(path)
         .or_else(|| vaults.values().max_by_key(|v| v["ts"].as_i64().unwrap_or(0)).and_then(path))
 }
-const AGENT_CONFIG: &str = ".obsidian-agent";
+/// Per session: two Obsidians on one config folder would overwrite each other's
+/// workspace and plugin build, so a comparison would compare one build with itself.
+fn agent_config(root: &Path) -> String {
+    match session_of(root).as_str() {
+        MAIN => ".obsidian-agent".into(),
+        name => format!(".obsidian-agent-{name}"),
+    }
+}
 
 pub fn host_env() -> Env {
     std::env::vars().collect()
@@ -82,6 +89,7 @@ pub fn base_env() -> Env {
     for key in HOST_ENDPOINTS {
         env.remove(key);
     }
+    env.remove("AGENT_DESK_SESSION"); // would outrank the AGENT_DESK_RUNTIME apps get
     for (k, v) in [
         ("XDG_SESSION_TYPE", "wayland"),
         ("XDG_CURRENT_DESKTOP", "river"),
@@ -94,9 +102,9 @@ pub fn base_env() -> Env {
     env
 }
 
-/// Is a pane for this runtime open? It holds pane.lock while it runs.
+/// Is the pane open? One pane shows every session and holds the base dir's pane.lock.
 pub fn pane_running(root: &Path) -> bool {
-    let Ok(file) = File::open(root.join("pane.lock")) else { return false };
+    let Ok(file) = File::open(base_of(root).join("pane.lock")) else { return false };
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
         return false; // closing the file drops the probe lock
     }
@@ -164,6 +172,7 @@ pub struct Desktop {
     last_move: Option<Vec<String>>, // pointer target the next click's activity line names
     last_shot_logged: f64,
     last_windows: Value, // the last window list reach gave, reused while a `list` fails
+    desktop: Option<i64>, // the one on screen; an older Reach leaves an empty one unknown
     list_retry: f64,     // monotonic time before which a failed reach isn't asked again
 }
 
@@ -204,16 +213,22 @@ impl Desktop {
             last_move: None,
             last_shot_logged: 0.0,
             last_windows: json!([]),
+            desktop: None,
             list_retry: 0.0,
         }
     }
 
     fn spawn(&mut self, args: &[String], env: &Env, name: &str) -> Result<usize> {
+        self.spawn_in(args, env, name, &home())
+    }
+
+    fn spawn_in(&mut self, args: &[String], env: &Env, name: &str, cwd: &Path) -> Result<usize> {
         let log = OpenOptions::new().create(true).append(true).mode(0o600).open(self.root.join(format!("{name}.log")))?;
         let mut cmd = Command::new(&args[0]);
         cmd.args(&args[1..])
             .env_clear()
             .envs(env)
+            .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -495,7 +510,10 @@ impl Desktop {
                 stale = Value::from("window list from before: reach did not answer");
             } else {
                 match reach_request(&self.env, "list") {
-                    Ok(list) => self.last_windows = list["windows"].clone(),
+                    Ok(list) => {
+                        self.desktop = current_desktop(&list);
+                        self.last_windows = list["windows"].clone();
+                    }
                     Err(e) => {
                         self.list_retry = monotonic() + 10.0;
                         stale = Value::from(format!("window list from before: {e}"));
@@ -517,7 +535,7 @@ impl Desktop {
             })
             .collect();
         Ok(json!({
-            "ok": true, "running": running, "paused": self.paused, "manual": self.manual,
+            "ok": true, "session": session_of(&self.root), "desktop": self.desktop, "running": running, "paused": self.paused, "manual": self.manual,
             "windows": windows, "runtime": self.root.display().to_string(),
             "width": self.width, "height": self.height, "reach": self.reach.display().to_string(),
             "reach_pid": self.reach_pid, "reach_starttime": self.reach_identity, "reach_sha256": self.reach_sha256,
@@ -597,7 +615,7 @@ impl Desktop {
     /// (~4 s); written only when missing, then read back by a fresh process, since a
     /// killed renderer loses unflushed localStorage.
     fn obsidian_override(&mut self, profile: &Path, scratch: &Path, notes_id: &str) -> Result<()> {
-        let keys = [(format!("{notes_id}-config"), AGENT_CONFIG.to_owned()), (format!("enable-plugin-{notes_id}"), "true".to_owned())];
+        let keys = [(format!("{notes_id}-config"), agent_config(&self.root)), (format!("enable-plugin-{notes_id}"), "true".to_owned())];
         let read = format!(
             "JSON.stringify([{}])",
             keys.iter().map(|(k, _)| format!("localStorage.getItem({})", Value::from(k.clone()))).collect::<Vec<_>>().join(",")
@@ -743,6 +761,7 @@ impl Desktop {
             "obsidian" => Some("Opened Obsidian".into()),
             "obsidian-reload" => Some("Reloaded the Obsidian plugin".into()),
             "obsidian-cli" => Some(format!("Ran Obsidian command {}", args.first().map(String::as_str).unwrap_or(""))),
+            "send" if args.len() == 2 => Some(format!("Sent window {} to desktop {}", args[0], args[1])),
             "focus" | "close" | "geometry" | "kill" | "desktop" if !args.is_empty() => Some(format!(
                 "{}{}",
                 match command {
@@ -793,6 +812,8 @@ impl Desktop {
 
     /// The pane (`agent-desk pane`): it stays open across sessions and handoffs.
     fn open_viewer(&mut self) -> Result<()> {
+        // An open pane switches to the session named here; a new one starts on it.
+        fs::write(base_of(&self.root).join("pane.show"), session_of(&self.root))?;
         if pane_running(&self.root) {
             return Ok(());
         }
@@ -807,6 +828,7 @@ impl Desktop {
                 .arg(exe())
                 .arg("pane")
                 .env("AGENT_DESK_RUNTIME", &self.root)
+                .env_remove("AGENT_DESK_SESSION")
                 .stdout(log.try_clone()?)
                 .stderr(log),
             Duration::from_secs(5),
@@ -818,7 +840,10 @@ impl Desktop {
         }
     }
 
-    pub fn handle(&mut self, command: &str, args: &[String], token: Option<&str>, user: bool) -> Result<Value> {
+    pub fn handle(&mut self, command: &str, args: &[String], token: Option<&str>, user: bool, cwd: Option<&Path>) -> Result<Value> {
+        // `-s a,b claim` hands out one variable holding every session's token.
+        let ours = self.claim.as_ref().map(|c| c.token.clone());
+        let token = token.and_then(|t| t.split(',').find(|t| Some(*t) == ours.as_deref()));
         let user = user && USER_COMMANDS.contains(&command);
         if command == "status" {
             return self.status();
@@ -854,7 +879,9 @@ impl Desktop {
             return Ok(json!({"ok": true}));
         }
         // The user's own controls (view, pause, resume, stop) are never gated.
-        if (is_mutation(command) || command == "record") && !user {
+        // A look at another desktop switches to it for a moment: that takes the claim too.
+        let switches = command == "shot" && args.iter().any(|a| a == "--desktop");
+        if (is_mutation(command) || switches || command == "record") && !user {
             let held = self.claim_info();
             if !held.is_null() {
                 if token != self.claim.as_ref().map(|c| c.token.as_str()) {
@@ -877,7 +904,7 @@ impl Desktop {
             bail!("agent desktop is unhealthy; stop and start it again");
         }
         // Under manual control Miles uses clip himself to paste into the desktop.
-        if is_mutation(command) && self.paused && !user && !(command == "clip" && self.manual) {
+        if (is_mutation(command) || switches) && self.paused && !user && !(command == "clip" && self.manual) {
             bail!("agent input is paused; resume explicitly before acting");
         }
         match command {
@@ -912,7 +939,12 @@ impl Desktop {
             // and pause checks above refuse it like any input.
             "browser" => Ok(json!({"ok": true})),
             "windows" => reach_request(&self.env, "list"),
-            "focus" | "desktop" | "geometry" | "close" => reach_request(&self.env, &[command].iter().map(|s| s.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ")),
+            "send" if args.len() != 2 => bail!("send requires WINDOW_ID DESKTOP"),
+            "focus" | "desktop" | "send" | "geometry" | "close" => {
+                let line = [command].iter().map(|s| s.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
+                reach_request(&self.env, &line)
+                    .map_err(|e| if command == "send" && e.to_string() == "invalid command or arguments" { anyhow!("{e} (desktops are 1-9; a Reach from before 2026-12-23 has no `send`)") } else { e })
+            }
             "obsidian-reload" => {
                 // The edit-build-test loop without a restart: copy the build again and
                 // turn the plugin off and on in the running private Obsidian.
@@ -921,8 +953,8 @@ impl Desktop {
                     bail!("no private Obsidian is running; start it with `agent-desk obsidian`");
                 }
                 let plugin =
-                    plugin_dir(args, "obsidian-reload")?.ok_or_else(|| anyhow!("no plugin to reload; pass --plugin-dir PATH"))?;
-                let build = install_plugin(&plugin, &notes().join(AGENT_CONFIG), &state_dir(), &notes())?;
+                    plugin_dir(args, "obsidian-reload", &session_state(&self.root))?.ok_or_else(|| anyhow!("no plugin to reload; pass --plugin-dir PATH"))?;
+                let build = install_plugin(&plugin, &notes().join(agent_config(&self.root)), &session_state(&self.root), &notes())?;
                 let id = get_str(&build, "id").to_owned();
                 let code = format!(
                     "(async () => {{ const p = app.plugins; await p.disablePlugin({id:?}); await p.loadManifests(); await p.enablePlugin({id:?}); \
@@ -949,7 +981,7 @@ impl Desktop {
                 )?;
                 Ok(json!({"ok": true, "accessibility": serde_json::from_slice::<Value>(&out.stdout)?}))
             }
-            "run" | "obsidian" => self.run_app(command, args),
+            "run" | "obsidian" => self.run_app(command, args, cwd),
             "kill" => {
                 // `close` only asks a window to close; an app can answer with a dialog.
                 // Windows carry no PID, so this ends a launched app by the PID
@@ -974,7 +1006,33 @@ impl Desktop {
         }
     }
 
+    /// Screenshot another desktop without leaving this one: requests are serialized,
+    /// so nothing else runs while it is up.
     fn shot(&mut self, args: &[String]) -> Result<Value> {
+        let Some(i) = args.iter().position(|a| a == "--desktop") else { return self.shot_here(args) };
+        let wanted = int(args.get(i + 1).ok_or_else(|| anyhow!("--desktop needs a number"))?)?;
+        let mut args = args.to_vec();
+        args.drain(i..i + 2);
+        let list = reach_request(&self.env, "list")?;
+        let Some(current) = current_desktop(&list) else {
+            bail!("this Reach doesn't say which empty desktop is on screen, so there is no way back to it; use `desktop N` and `shot`");
+        };
+        if wanted == current {
+            return self.shot_here(&args);
+        }
+        reach_request(&self.env, &format!("desktop {wanted}"))?;
+        sleep(0.15); // river presents the switch, windows keep their last frame
+        let result = self.shot_here(&args);
+        let back = reach_request(&self.env, &format!("desktop {current}"));
+        // `desktop` focuses the top window, which need not be the one that had focus.
+        if let Some(id) = list["windows"].as_array().and_then(|ws| ws.iter().find(|w| w["focused"] == true)).and_then(|w| w["id"].as_i64()) {
+            let _ = reach_request(&self.env, &format!("focus {id}"));
+        }
+        back?;
+        result
+    }
+
+    fn shot_here(&mut self, args: &[String]) -> Result<Value> {
         let cursor = args.iter().any(|a| a == "--cursor");
         let mut args: Vec<String> = args.iter().filter(|a| *a != "--cursor").cloned().collect();
         let mut region = strings(&["-o", "HEADLESS-1"]);
@@ -1109,11 +1167,11 @@ impl Desktop {
         }
     }
 
-    fn run_app(&mut self, command: &str, args: &[String]) -> Result<Value> {
+    fn run_app(&mut self, command: &str, args: &[String], cwd: Option<&Path>) -> Result<Value> {
         let mut argv: Vec<String> = args.to_vec();
         if command == "obsidian" {
-            let plugin = plugin_dir(args, "obsidian")?;
-            let state = state_dir();
+            let state = session_state(&self.root);
+            let plugin = plugin_dir(args, "obsidian", &state)?;
             private_dir(&state)?;
             let scratch = state.join("vault"); // only to bootstrap the profile
             fs::create_dir_all(scratch.join(".obsidian"))?;
@@ -1140,7 +1198,7 @@ impl Desktop {
             settings["cli"] = true.into();
             settings["updateDisabled"] = true.into();
             write_json(&profile_config, &settings)?;
-            let config = notes.join(AGENT_CONFIG);
+            let config = notes.join(agent_config(&self.root));
             let running = !self.owned_obsidian().is_empty();
             if !running {
                 // The real settings, theme, snippets, hotkeys and plugins as they are now;
@@ -1163,7 +1221,10 @@ impl Desktop {
             bail!("run requires a command");
         }
         let env = self.app_env();
-        let idx = self.spawn(&argv, &env, "app-new")?;
+        // The caller's directory, as a shell would; one that is gone would stop
+        // sandboxed apps from starting at all.
+        let cwd = cwd.filter(|d| d.is_dir()).map(Path::to_path_buf).unwrap_or_else(home);
+        let idx = self.spawn_in(&argv, &env, "app-new", &cwd)?;
         let pid = self.procs[idx].pid();
         // One log per launch, named by the PID `run` prints. Commands are serialized,
         // so no other launch can be writing app-new.log.
@@ -1316,6 +1377,13 @@ impl Desktop {
     }
 }
 
+/// The desktop on screen: a Reach that says so, else the one a visible window is on.
+fn current_desktop(list: &Value) -> Option<i64> {
+    list["desktop"].as_i64().or_else(|| {
+        list["windows"].as_array()?.iter().find(|w| w["visible"] == true)?["desktop"].as_i64()
+    })
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1434,8 +1502,9 @@ fn handle_connection(desktop: &mut Desktop, conn: &mut UnixStream) -> Value {
             .unwrap_or_default();
         let token = message["claim"].as_str().map(str::to_owned);
         let user = message["user"].as_bool() == Some(true);
+        let cwd = message["cwd"].as_str().map(PathBuf::from);
         let entry = desktop.describe(&command, &args, user);
-        let result = desktop.handle(&command, &args, token.as_deref(), user);
+        let result = desktop.handle(&command, &args, token.as_deref(), user, cwd.as_deref());
         Ok((result.unwrap_or_else(|e| { desktop.release_input(); json!({"ok": false, "error": e.to_string()}) }), entry))
     })();
     match result {
@@ -1538,9 +1607,9 @@ pub fn serve(root: PathBuf, reach: &str, width: u32, height: u32, wayvnc: &str, 
 /// The plugin `obsidian`/`obsidian-reload` install: `--plugin-dir PATH` must be a
 /// plugin build (an explicit path that isn't one is an error, not a silent launch
 /// without it); with no argument, the last one installed, else none.
-fn plugin_dir(args: &[String], command: &str) -> Result<Option<PathBuf>> {
+fn plugin_dir(args: &[String], command: &str, state: &Path) -> Result<Option<PathBuf>> {
     if args.is_empty() {
-        let last = read_json(&state_dir().join("plugin-build.json")).ok().map(|b| PathBuf::from(get_str(&b, "source")));
+        let last = read_json(&state.join("plugin-build.json")).ok().map(|b| PathBuf::from(get_str(&b, "source")));
         return Ok(last.filter(|d| d.join("main.js").is_file() && d.join("manifest.json").is_file()));
     }
     if args.len() != 2 || args[0] != "--plugin-dir" {
@@ -1588,7 +1657,7 @@ fn install_plugin(plugin: &Path, config: &Path, state: &Path, notes: &Path) -> R
     entries.retain(|e| if seen.contains(e) { false } else { seen.push(e.clone()); true });
     write_json(&enabled, &Value::Array(entries))?;
     let build = json!({"source": plugin.display().to_string(), "id": plugin_id, "version": manifest["version"],
-                       "vault": notes.display().to_string(), "config": AGENT_CONFIG, "sha256": hashes});
+                       "vault": notes.display().to_string(), "config": config.file_name().map(|n| n.to_string_lossy().into_owned()), "sha256": hashes});
     write_json(&state.join("plugin-build.json"), &build)?;
     Ok(build)
 }
@@ -1624,8 +1693,8 @@ mod tests {
         assert_eq!(read_json(&config.join("community-plugins.json")).unwrap(), json!(["other", "doc-works"]));
         fs::write(plugin.join("manifest.json"), r#"{"id": "../evil"}"#).unwrap();
         assert!(install_plugin(&plugin, &config, &state, &dir).is_err());
-        assert!(plugin_dir(&["--plugin-dir".into(), dir.join("nope").display().to_string()], "obsidian").is_err());
-        assert!(plugin_dir(&["--plugin-dir".into(), config.display().to_string()], "obsidian").is_err(), "no main.js");
+        assert!(plugin_dir(&["--plugin-dir".into(), dir.join("nope").display().to_string()], "obsidian", &state).is_err());
+        assert!(plugin_dir(&["--plugin-dir".into(), config.display().to_string()], "obsidian", &state).is_err(), "no main.js");
         let _ = fs::remove_dir_all(&dir);
     }
 }

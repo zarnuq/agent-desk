@@ -19,6 +19,50 @@ pane mouse/keyboard input. `resume` revokes it; closing the pane alone leaves
 the agent paused. `stop` closes the private desktop and its owned apps. No
 viewer is opened automatically by startup or unattended tests.
 
+## Sessions
+
+Each session is a desktop of its own: river/Reach, screen, input, clipboard,
+D-Bus, claim, history, browser. Everything without a name is `main`, as before
+there were others. An idle one costs about 100 MB and starts in 0.3 s.
+
+```sh
+agent-desk -s fix-42 start                 # any command takes -s NAME (or $AGENT_DESK_SESSION)
+agent-desk -s fix-42 browser open localhost:3000
+agent-desk sessions [--json]               # what runs, who has it
+agent-desk -s old,new run -- ./app --demo  # one command in each at once, output prefixed "old| "
+agent-desk -s all shot /tmp/{}.png         # {} becomes the session's name; all = every running one
+agent-desk diff old new --diff /tmp/d.png  # exit 1 when they differ
+agent-desk -s fix-42 stop; agent-desk -s fix-42 remove   # remove drops its logs
+```
+
+- `-s` comes before the command. It outranks `AGENT_DESK_SESSION`, which outranks
+  `AGENT_DESK_RUNTIME`; inside a session, apps get that session's
+  `AGENT_DESK_RUNTIME`, so a plain `agent-desk` there means its own desktop.
+- Named sessions live in `$XDG_RUNTIME_DIR/agent-desk/sessions/NAME`. Browser and
+  Obsidian profiles are per session (`~/.local/state/agent-desk/sessions/NAME`),
+  so a new name starts signed out; `remove` keeps them. The browser port is
+  `main`'s 2899 or a free one. Obsidian's config folder in the vault is
+  `.obsidian-agent-NAME`: ignore `/.obsidian-agent*` if the vault syncs.
+- Files are still shared: two sessions editing one file race like any two programs.
+- `-s a,b claim NAME` prints one `AGENT_DESK_CLAIM` that holds both tokens.
+- `diff A B` compares pixels and window lists (app, title, geometry, desktop).
+  Its tolerance is 0, unlike `compare`'s 0.002: one machine renders both, and a
+  whole extra line of terminal text is under 0.1% of the screen. `--mask X Y W H`
+  (repeatable) blanks a clock, `--timeout S` waits for the slower side, `--text`
+  also compares OCR text.
+- The supervisor runs in `$HOME` and `run` starts apps in the caller's directory
+  (`$HOME` if it is gone). Both used to be wherever `start` ran; once that folder
+  was deleted, bwrap-wrapped apps died with "Can't chdir". Relative `shot` and
+  `record` paths are the caller's too.
+
+**Sessions or desktops?** A session has one keyboard focus, one pointer and one
+visible desktop, so desktops inside it don't let two things run at once: use a
+session per task, agent or variant. Desktops keep one task's windows full size
+(app on 1, browser on 2, logs on 3) with nothing covering what is under test.
+`send ID N` moves a window there and `shot --desktop N` looks at it without
+leaving the current one. Both want a Reach whose agent socket has `send` and
+reports `desktop`; without it `send` says so.
+
 ## Install
 
 ```sh
@@ -40,8 +84,18 @@ gdbus, wl-clipboard; optional: tesseract (OCR), wf-recorder, Firefox, Obsidian,
 
 ## Pane (`agent-desk pane`)
 
-A persistent window (app id `agent-desk-pane`, one per runtime through
-`pane.lock`; a second launch exits at once): the live desktop over its own RFB
+A persistent window (app id `agent-desk-pane`, one for all sessions through the
+base runtime dir's `pane.lock`; a second launch exits at once). A tab per
+session (**Ctrl+Alt+1..9**, **+** starts one, × removes a stopped one; its square
+is green while the agent works, mauve while you drive, peach when stopped), and
+three views: **Single**; **Grid**, every running session live; **Compare**, two side
+by side with differing pixels marked and counted. There **Drive both** makes Take
+over apply to both and sends each your mouse and keyboard. `-s NAME view` raises
+that session's tab, unless you are driving another. Hidden tabs ask WayVNC for
+no frames. The window row groups windows by desktop: a number shows that
+desktop, a right click on a window sends it to another.
+
+Per session: the live desktop over its own RFB
 client on `view.vnc`, a status line (idle / working / stopped / you have
 control), Take over / Hand back (also **Ctrl+Alt+Space**, caught before the
 view forwards keys, so it works while you type into the desktop and never
@@ -316,10 +370,10 @@ Commands:
 | `obsidian-reload [--plugin-dir PATH]` | Copy the plugin build again and reload it in the running private Obsidian |
 | `obsidian-cli COMMAND …` | Direct checked private Obsidian Unix CLI connection |
 | `windows [--json]` / `focus ID` | Discover and select managed windows |
-| `desktop N` | Select desktop 1–9 |
+| `desktop N` / `send ID N` | Select desktop 1–9 / move a window to one |
 | `geometry ID X Y W H` | Float and place a window using output-local geometry |
 | `close ID` | Ask the named app window to close |
-| `shot [--cursor] [--window ID] PATH` | Capture the virtual output (or one visible window) using grim |
+| `shot [--cursor] [--desktop N] [--window ID] PATH` | Capture the virtual output (or one visible window, or another desktop) using grim |
 | `wait-window TEXT [--timeout S]` | Print the id of a window whose appId/title contains TEXT |
 | `clip set TEXT` / `get` / `types` / `clear` `[--type MIME]` | The private clipboard (wl-copy/wl-paste); never bridged to the host |
 | `record start PATH` / `record stop` | wf-recorder video of the output |
@@ -442,6 +496,7 @@ target without signalling it.
 python3 tests/unit.py   # no desktop needed
 cargo build --release && agent-desk start && agent-desk move 0 0
 AGENT_DESK_BIN=target/release/agent-desk /usr/bin/python3 tests/smoke.py
+python3 tests/sessions.py --browser   # its own runtime base; --reach PATH also tests `send`
 ```
 
 This starts a real GTK app only in the existing private desktop, exercises

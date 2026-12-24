@@ -1,6 +1,6 @@
 //! Screen-level checks on the client side: wait-idle, compare, OCR, find-text.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -8,7 +8,9 @@ use anyhow::{anyhow, bail, Result};
 use image::{imageops, GrayImage, Luma, Rgb, RgbImage};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-use crate::util::{request, run_checked, runtime, which};
+use serde_json::Value;
+
+use crate::util::{get_str, request, request_at, run_checked, runtime, which};
 
 pub enum Where {
     Screen,
@@ -91,15 +93,7 @@ pub fn compare(a: &str, b: &str, tolerance: f64, level: u8, diff: Option<&str>) 
     let fraction = changed_fraction(&a, &b, level);
     if let Some(out) = diff {
         if a.dimensions() == b.dimensions() {
-            let mut img = RgbImage::new(a.width(), a.height());
-            for ((o, p), q) in img.pixels_mut().zip(a.pixels()).zip(b.pixels()) {
-                *o = if differs(p, q, level) {
-                    Rgb([255, 0, 0])
-                } else {
-                    Rgb([(p[0] as f32 * 0.4) as u8, (p[1] as f32 * 0.4) as u8, (p[2] as f32 * 0.4) as u8])
-                };
-            }
-            img.save(out)?;
+            diff_image(&a, &b, level)?.save(out)?;
         }
     }
     let note = if a.dimensions() == b.dimensions() {
@@ -108,6 +102,112 @@ pub fn compare(a: &str, b: &str, tolerance: f64, level: u8, diff: Option<&str>) 
         format!(" (sizes differ: {:?} vs {:?})", a.dimensions(), b.dimensions())
     };
     Ok((format!("{fraction:.5} of pixels differ{note}"), fraction > tolerance))
+}
+
+/// Changes in red over a dimmed copy of A.
+pub fn diff_image(a: &RgbImage, b: &RgbImage, level: u8) -> Result<RgbImage> {
+    if a.dimensions() != b.dimensions() {
+        bail!("no diff image: sizes differ ({:?} vs {:?})", a.dimensions(), b.dimensions());
+    }
+    let mut img = RgbImage::new(a.width(), a.height());
+    for ((o, p), q) in img.pixels_mut().zip(a.pixels()).zip(b.pixels()) {
+        *o = if differs(p, q, level) { Rgb([255, 0, 0]) } else { Rgb(p.0.map(|c| (c as f32 * 0.4) as u8)) };
+    }
+    Ok(img)
+}
+
+/// Black out X Y W H (a clock, a caret) before comparing.
+pub fn blank(image: &mut RgbImage, [x, y, w, h]: &[i64; 4]) {
+    let clamp = |v: i64, max: u32| v.clamp(0, max as i64) as u32;
+    let (x1, y1) = (clamp(x.saturating_add(*w), image.width()), clamp(y.saturating_add(*h), image.height()));
+    for py in clamp(*y, image.height())..y1 {
+        for px in clamp(*x, image.width())..x1 {
+            image.put_pixel(px, py, Rgb([0, 0, 0]));
+        }
+    }
+}
+
+/// One session at one moment, for `diff`.
+pub struct Snapshot {
+    pub image: RgbImage,
+    windows: Vec<String>,
+}
+
+pub fn snapshot(root: &Path) -> Result<Snapshot> {
+    let path = root.join(format!("capture-{}.ppm", std::process::id()));
+    let image = request_at(root, "shot", &[path.display().to_string()]).and_then(|_| Ok(image::open(&path)?.to_rgb8()));
+    let _ = std::fs::remove_file(&path);
+    let list = request_at(root, "windows", &[])?;
+    // Ids are per session, so windows are told apart by what they are.
+    let mut windows: Vec<String> = list["windows"].as_array().into_iter().flatten().map(describe_window).collect();
+    windows.sort();
+    Ok(Snapshot { image: image?, windows })
+}
+
+fn describe_window(w: &Value) -> String {
+    format!("{} \"{}\" {}x{} at {},{} on desktop {}", get_str(w, "appId"), get_str(w, "title"), w["width"], w["height"], w["x"], w["y"], w["desktop"])
+}
+
+/// What only one of two lists holds, counting repeats: `- ` for a's, `+ ` for b's.
+fn only_in_one(a: &[String], b: &[String]) -> Vec<String> {
+    let mut rest = b.to_vec();
+    let mut out = Vec::new();
+    for item in a {
+        match rest.iter().position(|r| r == item) {
+            Some(i) => drop(rest.remove(i)),
+            None => out.push(format!("- {item}")),
+        }
+    }
+    out.extend(rest.into_iter().map(|r| format!("+ {r}")));
+    out
+}
+
+/// The box around every differing pixel: x, y, width, height.
+fn changed_box(a: &RgbImage, b: &RgbImage, level: u8) -> Option<[u32; 4]> {
+    let mut found: Option<[u32; 4]> = None;
+    for ((x, y, p), q) in a.enumerate_pixels().zip(b.pixels()) {
+        if differs(p, q, level) {
+            let f = found.get_or_insert([x, y, x, y]);
+            *f = [f[0].min(x), f[1].min(y), f[2].max(x), f[3].max(y)];
+        }
+    }
+    found.map(|[x0, y0, x1, y1]| [x0, y0, x1 - x0 + 1, y1 - y0 + 1])
+}
+
+pub struct Report {
+    pub same: bool,
+    pub text: String,
+}
+
+pub fn diff(name_a: &str, a: &Snapshot, name_b: &str, b: &Snapshot, tolerance: f64, level: u8, text: bool) -> Result<Report> {
+    let sized = a.image.dimensions() == b.image.dimensions();
+    let fraction = changed_fraction(&a.image, &b.image, level);
+    let mut lines = vec![if !sized {
+        format!("screen: sizes differ, {:?} vs {:?}", a.image.dimensions(), b.image.dimensions())
+    } else {
+        let at = changed_box(&a.image, &b.image, level).map(|[x, y, w, h]| format!(", inside {x} {y} {w} {h}")).unwrap_or_default();
+        format!("screen: {:.3}% of pixels differ{at}", fraction * 100.0)
+    }];
+    let mut same = sized && fraction <= tolerance;
+    let mut list = |what: &str, a: &[String], b: &[String]| {
+        let changes = only_in_one(a, b);
+        if changes.is_empty() {
+            lines.push(format!("{what}: same"));
+        } else {
+            same = false;
+            lines.push(format!("{what}: differ"));
+            lines.extend(changes.into_iter().map(|c| format!("  {c}")));
+        }
+    };
+    list("windows", &a.windows, &b.windows);
+    if text {
+        let read = |image: &RgbImage| -> Result<Vec<String>> {
+            Ok(tesseract(image, &["--psm", "6"])?.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect())
+        };
+        list("text", &read(&a.image)?, &read(&b.image)?);
+    }
+    lines.insert(0, if same { format!("same: {name_a} and {name_b}") } else { format!("different: - {name_a}, + {name_b}") });
+    Ok(Report { same, text: lines.join("\n") })
 }
 
 const OCR_SCALE: u32 = 2;
@@ -210,4 +310,29 @@ pub fn find_text(text: &str, window: Option<i64>, all: bool, timeout: f64) -> Re
         crate::util::sleep(0.35);
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shot(windows: &[&str]) -> Snapshot {
+        Snapshot { image: RgbImage::new(40, 20), windows: windows.iter().map(|w| w.to_string()).collect() }
+    }
+
+    #[test]
+    fn diff_sees_pixels_windows_and_masks() {
+        let (a, mut b) = (shot(&["kitty"]), shot(&["kitty"]));
+        assert!(diff("a", &a, "b", &b, 0.002, 24, false).unwrap().same);
+        for x in 10..15 {
+            b.image.put_pixel(x, 4, Rgb([255, 255, 255]));
+        }
+        let r = diff("a", &a, "b", &b, 0.002, 24, false).unwrap();
+        assert!(!r.same && r.text.contains("inside 10 4 5 1"), "{}", r.text);
+        blank(&mut b.image, &[8, 0, 1000, 10]);
+        assert!(diff("a", &a, "b", &b, 0.002, 24, false).unwrap().same, "masked");
+        let r = diff("a", &a, "b", &shot(&["kitty", "kitty"]), 0.002, 24, false).unwrap();
+        assert!(!r.same && r.text.contains("+ kitty"), "a second window counts: {}", r.text);
+        assert!(!diff("a", &a, "b", &Snapshot { image: RgbImage::new(41, 20), windows: vec!["kitty".into()] }, 1.0, 24, false).unwrap().same);
+    }
 }

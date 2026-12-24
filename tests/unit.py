@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helpers'))
 from browser import (Usage, engine_of, unpacked_id, drag_steps, format_a11y, format_console, tab_stuck, format_net, format_responsive, parse_widths, normalize_url, parse_fill, parse_storage,  # noqa: E402
-                     describe, render_report, upload_files)
+                     describe, render_report, upload_files, default_profile, session_name)
 
 CASES = {
     'localhost': 'http://localhost',
@@ -241,4 +241,12 @@ if [engine_of(b) for b in ('chromium', '/usr/bin/google-chrome-stable', 'firefox
     failed += 1
     print('FAIL engine_of')
 print('chromium helpers checked')
+
+base = Path('/run/user/1/agent-desk')
+if session_name(base) or session_name(base / 'sessions' / 'x') != 'x' \
+        or default_profile(base, 'firefox').parts[-2:] != ('agent-desk', 'firefox') \
+        or default_profile(base / 'sessions' / 'x', 'firefox').parts[-4:] != ('agent-desk', 'sessions', 'x', 'firefox'):
+    failed += 1
+    print('FAIL session profiles')
+print('session profiles checked')
 sys.exit(1 if failed else 0)

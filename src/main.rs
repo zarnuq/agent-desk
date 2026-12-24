@@ -11,6 +11,7 @@ mod vision;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -20,19 +21,24 @@ use serde_json::{json, Value};
 
 use util::*;
 
-const USAGE: &str = "usage: agent-desk COMMAND [ARGS]
+const USAGE: &str = "usage: agent-desk [-s SESSION[,SESSION...]|all] COMMAND [ARGS]
+
+Sessions:   each is its own desktop: display, input, clipboard, claim, browser. Default: main.
+            -s NAME start | -s NAME CMD | sessions [--json] | -s NAME remove
+            -s a,b CMD (or -s all CMD): CMD in each at once; {} in ARGS becomes the session's name
+            diff A B [--tolerance F] [--level N] [--diff OUT] [--mask X Y W H]... [--text] [--timeout S]
 
 Lifecycle:  start [--real-config] [--reach PATH] [--wayvnc PATH] [--width N --height N]
             status [--json] | stop | pause | resume | view [--control] [--no-open] | pane
 Apps:       run [--wait-window TEXT [--timeout S]] -- CMD... | logs PID [--tail N]
             obsidian [--plugin-dir P] [--wait-window TEXT] | obsidian-reload [--plugin-dir P] | obsidian-cli CMD...
             | obsidian-reveal PATH
-            windows [--json] | focus ID | desktop N | geometry ID X Y W H | close ID | kill PID
+            windows [--json] | focus ID | desktop N | send ID N | geometry ID X Y W H | close ID | kill PID
             wait-window TEXT [--timeout S] [--exact] | opened
 Input:      move X Y | click [left|middle|right] | scroll DIR [N] | drag X1 Y1 X2 Y2
             type [--keycodes] [--hold MS] [--delay MS] -- TEXT
             key [--repeat N] [--hold MS] [--delay MS] [--down|--up] CHORD... | release
-Screen:     shot [--cursor] [--scale F] [--window ID | --region X Y W H] PATH
+Screen:     shot [--cursor] [--scale F] [--desktop N] [--window ID | --region X Y W H] PATH
             wait-idle [--timeout S] [--quiet S] [--threshold F] [--window ID | --region X Y W H]
             compare A B [--tolerance F] [--level N] [--diff OUT]
             find-text TEXT [--window ID] [--all] [--timeout S]
@@ -139,7 +145,162 @@ fn main() {
     }
 }
 
-fn run(argv: Vec<String>) -> Result<i32> {
+/// `-s NAMES`, else `$AGENT_DESK_SESSION`; what is left is the command. `None`:
+/// no session was named, so `$AGENT_DESK_RUNTIME` or main decides. The flag: fan
+/// out, also for an `all` that is one session today.
+fn take_sessions(argv: &mut Vec<String>) -> Result<Option<(Vec<String>, bool)>> {
+    let spec = match argv.first().map(String::as_str) {
+        Some("-s" | "--session") => {
+            if argv.len() < 2 {
+                bail!("{} needs a session name", argv[0]);
+            }
+            argv.remove(0);
+            argv.remove(0)
+        }
+        _ => match std::env::var("AGENT_DESK_SESSION").ok().filter(|v| !v.is_empty()) {
+            Some(v) => v,
+            None => return Ok(None),
+        },
+    };
+    if spec == "all" {
+        let base = base_of(&runtime());
+        let live: Vec<String> = session_names(&base).into_iter().filter(|n| supervisor_alive(&session_root(&base, n))).collect();
+        if live.is_empty() {
+            bail!("no session is running");
+        }
+        return Ok(Some((live, true)));
+    }
+    let mut names: Vec<String> = Vec::new();
+    for name in spec.split(',') {
+        check_name(name)?;
+        if names.iter().any(|n| n == name) {
+            bail!("session {name} is named twice");
+        }
+        names.push(name.to_owned());
+    }
+    let many = names.len() > 1;
+    Ok(Some((names, many)))
+}
+
+/// One command in several sessions at once, each line of output prefixed with its
+/// session. The exit code is the highest any of them returned.
+fn fan_out(names: &[String], argv: &[String]) -> Result<i32> {
+    let command = argv.first().map(String::as_str).unwrap_or("");
+    if matches!(command, "pane" | "sessions" | "diff" | "_serve" | "_init") {
+        bail!("{command} doesn't take a list of sessions");
+    }
+    let writes_file = command == "shot" || (command == "record" && argv.get(1).map(String::as_str) == Some("start"));
+    if writes_file && !argv.iter().any(|a| a.contains("{}")) {
+        bail!("{command} would write one file {} times; put {{}} in the path (it becomes the session's name)", names.len());
+    }
+    let jobs: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let args: Vec<String> = argv.iter().map(|a| a.replace("{}", name)).collect();
+            let name = name.clone();
+            std::thread::spawn(move || Command::new(exe()).arg("-s").arg(&name).args(&args).stdin(Stdio::null()).output())
+        })
+        .collect();
+    let mut code = 0;
+    let mut tokens: Vec<String> = Vec::new();
+    for (name, job) in names.iter().zip(jobs) {
+        let out = job.join().map_err(|_| anyhow!("{name}: the command panicked"))??;
+        code = code.max(out.status.code().unwrap_or(1));
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            match line.strip_prefix("export AGENT_DESK_CLAIM=") {
+                Some(held) => {
+                    for t in held.split(',') {
+                        if !tokens.iter().any(|h| h == t) {
+                            tokens.push(t.to_owned());
+                        }
+                    }
+                }
+                None => println!("{name}| {line}"),
+            }
+        }
+        for line in String::from_utf8_lossy(&out.stderr).lines() {
+            eprintln!("{name}| {line}");
+        }
+    }
+    if !tokens.is_empty() {
+        // One line to eval, as for a single claim: each session takes its own token from it.
+        println!("export AGENT_DESK_CLAIM={}", tokens.join(","));
+    }
+    Ok(code)
+}
+
+fn print_sessions(json_out: bool) -> Result<()> {
+    let base = base_of(&runtime());
+    let rows: Vec<Value> = session_names(&base)
+        .into_iter()
+        .map(|name| {
+            let root = session_root(&base, &name);
+            let running = supervisor_alive(&root);
+            let status = if running { read_json(&root.join("status.json")).unwrap_or_default() } else { Value::Null };
+            json!({
+                "name": name, "runtime": root.display().to_string(), "running": running && status["running"].as_bool() == Some(true),
+                "paused": status["paused"].as_bool() == Some(true), "manual": status["manual"].as_bool() == Some(true),
+                "claim": status["claim"]["name"], "width": status["width"], "height": status["height"],
+                "windows": status["windows"].as_array().cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
+    if json_out {
+        println!("{}", Value::Array(rows));
+        return Ok(());
+    }
+    for r in &rows {
+        if r["running"].as_bool() != Some(true) {
+            println!("{:<24} stopped", get_str(r, "name"));
+            continue;
+        }
+        let state = if r["manual"] == true { "manual control" } else if r["paused"] == true { "paused" } else { "agent input enabled" };
+        let claim = r["claim"].as_str().map(|c| format!(" \u{b7} claimed by {c}")).unwrap_or_default();
+        let apps: Vec<&str> = r["windows"].as_array().into_iter().flatten().map(|w| get_str(w, "appId")).collect();
+        println!("{:<24} {}x{} \u{b7} {state}{claim} \u{b7} {}", get_str(r, "name"), r["width"], r["height"], if apps.is_empty() { "no windows".into() } else { apps.join(", ") });
+    }
+    Ok(())
+}
+
+/// Forget a stopped named session: its runtime dir (logs, history). The browser and
+/// Obsidian profiles stay in the state dir, so a session of that name keeps its sign-ins.
+fn remove_session() -> Result<()> {
+    let root = runtime();
+    let name = session_of(&root);
+    if name == MAIN {
+        bail!("main can't be removed; name a session: agent-desk -s NAME remove");
+    }
+    if !root.exists() {
+        bail!("no session {name}");
+    }
+    let lock = OpenOptions::new().create(true).append(true).open(root.join("lifecycle.lock"))?;
+    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }; // not under a `start`
+    if supervisor_alive(&root) {
+        bail!("session {name} is running; stop it first");
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// The supervisor has its own working directory, so paths leave here absolute.
+fn absolute(path: &str) -> Result<String> {
+    Ok(std::path::absolute(path)?.display().to_string())
+}
+
+fn run(mut argv: Vec<String>) -> Result<i32> {
+    if !matches!(argv.first().map(String::as_str), Some("_serve" | "_init")) {
+        if let Some((names, many)) = take_sessions(&mut argv)? {
+            if many {
+                return fan_out(&names, &argv);
+            }
+            let root = session_root(&base_of(&runtime()), &names[0]);
+            // Everything below, and every child, finds the session through this alone.
+            unsafe {
+                std::env::set_var("AGENT_DESK_RUNTIME", root);
+                std::env::remove_var("AGENT_DESK_SESSION");
+            }
+        }
+    }
     let Some(command) = argv.first().cloned() else {
         eprintln!("{USAGE}");
         return Ok(2);
@@ -159,6 +320,19 @@ fn run(argv: Vec<String>) -> Result<i32> {
             desktop::serve(PathBuf::from(&args[0]), &args[1], args[2].parse()?, args[3].parse()?, &args[4], &options)?;
             return Ok(0);
         }
+        "sessions" => {
+            let p = parse(args, &[("--json", 0)], false)?;
+            print_sessions(p.flag("--json"))?;
+            return Ok(0);
+        }
+        "remove" => {
+            if !args.is_empty() {
+                bail!("usage: agent-desk -s NAME remove");
+            }
+            remove_session()?;
+            return Ok(0);
+        }
+        "diff" => return diff(args),
         "pane" => {
             pane::run()?;
             return Ok(0);
@@ -224,6 +398,7 @@ fn run(argv: Vec<String>) -> Result<i32> {
             println!("{x} {y}");
             return Ok(0);
         }
+        "send" if args.len() != 2 => bail!("send requires WINDOW_ID DESKTOP"),
         "opened" => {
             print!("{}", fs::read_to_string(runtime().join("opened.log")).unwrap_or_default());
             return Ok(0);
@@ -285,7 +460,7 @@ fn run(argv: Vec<String>) -> Result<i32> {
             if command == "status" || command == "stop" {
                 json!({"ok": true, "running": false, "paused": false, "manual": false, "windows": []})
             } else {
-                bail!("agent desktop is stopped; run agent-desk start");
+                return Err(stopped());
             }
         }
         Err(e) => return Err(e),
@@ -318,7 +493,12 @@ fn run(argv: Vec<String>) -> Result<i32> {
             }
         }
         "obsidian-cli" | "obsidian-reload" | "clip" if result.get("output").is_some() => print!("{}", get_str(&result, "output")),
-        "claim" => println!("export AGENT_DESK_CLAIM={}", get_str(&result, "token")),
+        "claim" => {
+            // Keep what is held elsewhere: `eval` replaces the variable.
+            let (new, held) = (get_str(&result, "token"), std::env::var("AGENT_DESK_CLAIM").unwrap_or_default());
+            let all: Vec<&str> = held.split(',').filter(|t| !t.is_empty() && *t != new).chain([new]).collect();
+            println!("export AGENT_DESK_CLAIM={}", all.join(","));
+        }
         "record" | "shot" => println!("{}", get_str(&result, "path")),
         "a11y" => println!("{}", result["accessibility"]),
         "view" if values.iter().any(|v| v == "--no-open") => println!("{}", get_str(&result, "socket")),
@@ -410,7 +590,67 @@ fn wait_window(text: &str, exact: bool, timeout: f64, pid: Option<i64>, skip: &[
 }
 
 fn connected(r: Result<Value>) -> Result<Value> {
-    r.map_err(|e| if not_running(&e) { anyhow!("agent desktop is stopped; run agent-desk start") } else { e })
+    r.map_err(|e| if not_running(&e) { stopped() } else { e })
+}
+
+fn stopped() -> anyhow::Error {
+    match session_of(&runtime()).as_str() {
+        MAIN => anyhow!("agent desktop is stopped; run agent-desk start"),
+        name => anyhow!("session {name} is stopped; run agent-desk -s {name} start"),
+    }
+}
+
+/// Do two sessions show the same thing? Their screens' pixels and their window
+/// lists, both read at the same moment; with --text, the words on screen as well.
+/// `--timeout` keeps looking until they agree, for a side that is only slower.
+fn diff(args: &[String]) -> Result<i32> {
+    let mut args = args.to_vec();
+    let mut masks: Vec<[i64; 4]> = Vec::new();
+    while let Some(i) = args.iter().position(|a| a == "--mask") {
+        let v: Vec<i64> = args.iter().skip(i + 1).take(4).filter_map(|a| a.parse().ok()).collect();
+        let [x, y, w, h] = v[..] else { bail!("--mask needs X Y W H integers") };
+        masks.push([x, y, w, h]);
+        args.drain(i..i + 5);
+    }
+    let p = parse(&args, &[("--tolerance", 1), ("--level", 1), ("--diff", 1), ("--text", 0), ("--timeout", 1)], false)?;
+    let [a, b] = p.rest.as_slice() else { bail!("diff requires two session names") };
+    check_name(a)?;
+    check_name(b)?;
+    if a == b {
+        bail!("diff needs two different sessions");
+    }
+    let base = base_of(&runtime());
+    // Strict, unlike `compare`: one machine renders both, and a changed line of text is
+    // under 0.1% of the screen.
+    let (tolerance, level) = (p.f64("--tolerance", 0.0)?, p.i64("--level")?.unwrap_or(24).clamp(0, 255) as u8);
+    let deadline = monotonic() + p.f64("--timeout", 0.0)?;
+    let roots = [session_root(&base, a), session_root(&base, b)];
+    loop {
+        let [left, right] = std::thread::scope(|s| roots.each_ref().map(|r| s.spawn(move || vision::snapshot(r))).map(|t| t.join()));
+        let side = |name: &str, r: std::thread::Result<Result<vision::Snapshot>>| {
+            r.map_err(|_| anyhow!("{name}: capture failed"))?.map_err(|e| {
+                if not_running(&e) { anyhow!("session {name} is stopped; run agent-desk -s {name} start") } else { anyhow!("{name}: {e}") }
+            })
+        };
+        let (mut left, mut right) = (side(a, left)?, side(b, right)?);
+        for m in &masks {
+            vision::blank(&mut left.image, m);
+            vision::blank(&mut right.image, m);
+        }
+        let report = vision::diff(a, &left, b, &right, tolerance, level, p.flag("--text"))?;
+        if !report.same && monotonic() < deadline {
+            sleep(0.3);
+            continue;
+        }
+        if let Some(out) = p.value("--diff") {
+            match vision::diff_image(&left.image, &right.image, level) {
+                Ok(image) => image.save(out)?,
+                Err(e) => eprintln!("agent-desk: {e}"), // the report below still says how they differ
+            }
+        }
+        println!("{}", report.text);
+        return Ok(if report.same { 0 } else { 1 });
+    }
 }
 
 fn print_status(result: &Value) {
@@ -453,9 +693,12 @@ fn request_values(command: &str, args: &[String]) -> Result<(Vec<String>, bool)>
             (v, false)
         }
         "shot" => {
-            let p = parse(args, &[("--cursor", 0), ("--window", 1), ("--region", 4), ("--scale", 1)], true)?;
+            let p = parse(args, &[("--cursor", 0), ("--window", 1), ("--region", 4), ("--scale", 1), ("--desktop", 1)], true)?;
             exclusive(&p, "--window", "--region")?;
-            let mut v = p.rest.clone();
+            let mut v: Vec<String> = p.rest.iter().map(|a| absolute(a)).collect::<Result<_>>()?;
+            if let Some(d) = p.i64("--desktop")? {
+                v.splice(0..0, [s("--desktop"), d.to_string()]);
+            }
             if let Some(w) = p.i64("--window")? {
                 v.splice(0..0, [s("--window"), w.to_string()]);
             }
@@ -499,22 +742,38 @@ fn request_values(command: &str, args: &[String]) -> Result<(Vec<String>, bool)>
             let p = parse(args, &[("--plugin-dir", 1)], true)?;
             let mut v = Vec::new();
             if let Some(d) = p.value("--plugin-dir") {
-                v.extend([s("--plugin-dir"), s(d)]);
+                // `~` is the supervisor's to expand
+                v.extend([s("--plugin-dir"), if d.starts_with('~') { s(d) } else { absolute(d)? }]);
             }
             v.extend(p.rest);
             (v, false)
         }
-        "run" | "move" | "click" | "scroll" | "drag" | "focus" | "desktop" | "geometry" | "close" | "obsidian-cli"
-        | "a11y" | "clip" | "claim" | "record" | "kill" => (parse(args, &[], true)?.rest, false),
+        "record" => {
+            let mut v = parse(args, &[], true)?.rest;
+            if v.len() == 2 && v[0] == "start" {
+                v[1] = absolute(&v[1])?;
+            }
+            (v, false)
+        }
+        "run" | "move" | "click" | "scroll" | "drag" | "focus" | "desktop" | "send" | "geometry" | "close" | "obsidian-cli"
+        | "a11y" | "clip" | "claim" | "kill" => (parse(args, &[], true)?.rest, false),
         other => bail!("unknown command {other:?}; see agent-desk --help"),
     })
 }
 
 fn start(reach: Option<&str>, wayvnc: Option<&str>, width: i64, height: i64, real_config: bool) -> Result<Value> {
     let root = runtime();
-    private_dir(&root)?;
-    let lock = OpenOptions::new().create(true).append(true).open(root.join("lifecycle.lock"))?;
-    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+    private_dir(&base_of(&root))?;
+    let _lock = loop {
+        private_dir(&root)?;
+        let path = root.join("lifecycle.lock");
+        let lock = OpenOptions::new().create(true).append(true).open(&path)?;
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+        // A `remove` that held it deleted this file with the dir: lock the new one.
+        if fs::metadata(&path).is_ok_and(|now| lock.metadata().is_ok_and(|ours| ours.ino() == now.ino())) {
+            break lock;
+        }
+    };
     match request_at(&root, "status", &[]) {
         Ok(info) if info["running"].as_bool() == Some(true) => return Ok(info),
         Ok(_) => bail!("existing desktop is unhealthy; stop it before restarting"),
@@ -532,9 +791,9 @@ fn start(reach: Option<&str>, wayvnc: Option<&str>, width: i64, height: i64, rea
     for name in ["control.sock", "environment.json", "error.json", "session/agent.sock"] {
         let _ = fs::remove_file(root.join(name));
     }
-    let reach = reach.unwrap_or("/usr/bin/reach").to_owned();
+    let reach = absolute(reach.unwrap_or("/usr/bin/reach"))?;
     let wayvnc = match wayvnc {
-        Some(w) => w.to_owned(),
+        Some(w) => absolute(w)?,
         None => std::env::var("XDG_CACHE_HOME")
             .ok()
             .filter(|v| !v.is_empty())
@@ -553,7 +812,10 @@ fn start(reach: Option<&str>, wayvnc: Option<&str>, width: i64, height: i64, rea
         .arg(json!({"real_config": real_config}).to_string())
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log);
+        .stderr(log)
+        // Children inherit it: one deleted later (`start` in a scratch dir) would break
+        // every sandboxed app, since bwrap enters its parent's directory.
+        .current_dir(home());
     new_session(&mut cmd);
     let mut child = cmd.spawn()?;
     let deadline = monotonic() + 25.0;
@@ -582,11 +844,15 @@ fn start(reach: Option<&str>, wayvnc: Option<&str>, width: i64, height: i64, rea
 /// wait: block for the answer. Take control pauses the agent, so this returns
 /// once Resume is pressed; View returns at once; a dismissal fails.
 fn ask(message: &str, wait: bool, timeout: f64, control_only: bool) -> Result<String> {
+    let title = match session_of(&runtime()).as_str() {
+        MAIN => "Agent needs you".to_owned(),
+        name => format!("Agent needs you ({name})"),
+    };
     let mut note = strings(&["notify-send", "-a", "Agent desktop", "-u", "critical", "-A", "control=Take control"]);
     if !control_only {
         note.extend(strings(&["-A", "view=View"]));
     }
-    note.extend(strings(&["--", "Agent needs you", message]));
+    note.extend(strings(&["--", &title, message]));
     let me = exe().display().to_string();
     if !wait {
         let mut cmd = Command::new("sh");
@@ -666,6 +932,17 @@ mod tests {
 
     fn v(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn sessions_come_first_and_once() {
+        let mut a = v(&["-s", "a,b", "key", "-s", "x"]);
+        assert_eq!(take_sessions(&mut a).unwrap(), Some((v(&["a", "b"]), true)));
+        assert_eq!(a, v(&["key", "-s", "x"]), "only a leading -s is ours");
+        assert!(take_sessions(&mut v(&["-s", "a,a", "status"])).is_err());
+        assert!(take_sessions(&mut v(&["-s", "../x", "status"])).is_err());
+        assert!(take_sessions(&mut v(&["-s"])).is_err());
+        assert!(fan_out(&v(&["a", "b"]), &v(&["shot", "/tmp/x.png"])).is_err(), "both would write one file");
     }
 
     #[test]

@@ -6,6 +6,7 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -24,8 +25,18 @@ pub struct Frame {
     pub error: Option<String>,
 }
 
+/// Which updates to ask WayVNC for: none for a session nobody is looking at.
+struct Flow {
+    visible: bool,
+    /// The request held back while hidden: incremental, width, height.
+    owed: Option<(bool, usize, usize)>,
+}
+
 pub struct Shared {
     pub frame: Mutex<Frame>,
+    flow: Mutex<Flow>,
+    /// The session is gone from the pane: stop reconnecting.
+    quit: AtomicBool,
     writer: Mutex<Option<UnixStream>>,
 }
 
@@ -41,8 +52,34 @@ impl Shared {
                 connected: false,
                 error: None,
             }),
+            flow: Mutex::new(Flow { visible: true, owed: None }),
+            quit: AtomicBool::new(false),
             writer: Mutex::new(None),
         })
+    }
+
+    pub fn quit(&self) {
+        self.quit.store(true, Ordering::SeqCst);
+        if let Some(stream) = self.writer.lock().unwrap().as_ref() {
+            let _ = stream.shutdown(std::net::Shutdown::Both); // wakes the reader thread
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        let mut flow = self.flow.lock().unwrap();
+        flow.visible = visible;
+        if visible {
+            if let Some((incremental, w, h)) = flow.owed.take() {
+                self.send_request(incremental, w, h);
+            }
+        }
+    }
+
+    fn send_request(&self, incremental: bool, w: usize, h: usize) {
+        let mut msg = [3, incremental as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+        msg[6..8].copy_from_slice(&(w as u16).to_be_bytes());
+        msg[8..10].copy_from_slice(&(h as u16).to_be_bytes());
+        self.send(&msg);
     }
 
     fn send(&self, bytes: &[u8]) {
@@ -69,10 +106,11 @@ impl Shared {
 /// Keep a connection to `socket` for the life of the process: wait for it to
 /// appear, reconnect whenever it drops (desktop stopped or restarted).
 pub fn spawn(socket: PathBuf, shared: Arc<Shared>, ctx: egui::Context) {
-    thread::spawn(move || loop {
+    thread::spawn(move || while !shared.quit.load(Ordering::SeqCst) {
         if socket.exists() {
             let result = session(&socket, &shared, &ctx);
             *shared.writer.lock().unwrap() = None;
+            shared.flow.lock().unwrap().owed = None;
             let mut frame = shared.frame.lock().unwrap();
             frame.connected = false;
             frame.error = result.err().map(|e| e.to_string());
@@ -124,10 +162,12 @@ fn reason(s: &mut UnixStream) -> io::Error {
 }
 
 fn request_update(shared: &Shared, incremental: bool, w: usize, h: usize) {
-    let mut msg = [3, incremental as u8, 0, 0, 0, 0, 0, 0, 0, 0];
-    msg[6..8].copy_from_slice(&(w as u16).to_be_bytes());
-    msg[8..10].copy_from_slice(&(h as u16).to_be_bytes());
-    shared.send(&msg);
+    let mut flow = shared.flow.lock().unwrap();
+    if flow.visible {
+        shared.send_request(incremental, w, h);
+    } else {
+        flow.owed = Some((incremental, w, h)); // one is outstanding at a time
+    }
 }
 
 /// The agent desktop is one output; 8K by 8K is far past any real one. Anything
@@ -321,6 +361,21 @@ mod tests {
         let r = request.expect("a request after the resize");
         assert_eq!(r[0..2], [3, 0], "non-incremental");
         assert_eq!(r[6..10], [3, 32, 2, 88], "800x600");
+    }
+
+    #[test]
+    fn a_hidden_session_asks_again_when_shown() {
+        let (ours, mut server) = UnixStream::pair().unwrap();
+        let shared = Shared::new();
+        *shared.writer.lock().unwrap() = Some(ours);
+        server.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        shared.set_visible(false);
+        request_update(&shared, true, 800, 600);
+        assert!(read_exact::<10>(&mut server).is_err(), "nothing while hidden");
+        shared.set_visible(true);
+        assert_eq!(read_exact::<10>(&mut server).unwrap()[..2], [3, 1]);
+        shared.set_visible(true);
+        assert!(read_exact::<10>(&mut server).is_err(), "asked once");
     }
 
     #[test]

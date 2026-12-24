@@ -16,6 +16,8 @@ Exit status: 0 done, 1 failed, 2 bad arguments, 3 not found / stale / ambiguous,
 """
 import base64
 import concurrent.futures
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -33,8 +35,6 @@ from pathlib import Path
 ELEM = 'element-6066-11e4-a52e-4f735466cecf'
 DEFAULT_PORT = 2899  # certs workers use 2828+N on the same desktop
 STATE_HOME = Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'agent-desk'
-DEFAULT_PROFILE = STATE_HOME / 'firefox'
-CHROMIUM_PROFILE = STATE_HOME / 'chromium'
 DOWNLOADS = Path.home() / 'Downloads' / 'agent-desk'
 # Names and autocomplete tokens of fields that take secrets. Checked in the page too.
 SECRET_RE = (r'(^|[^a-z0-9])(pass(word|code|phrase)?|pwd|pin|otp|one ?time|2fa|totp|cvv|cvc|csc|card ?(number|no)|'
@@ -801,6 +801,43 @@ def rt_path(runtime, name):
     return Path(runtime) / name
 
 
+def session_name(runtime):
+    """The named session this runtime dir belongs to; '' for main."""
+    runtime = Path(runtime)
+    return runtime.name if runtime.parent.name == 'sessions' else ''
+
+
+def default_profile(runtime, engine):
+    """A profile per session: one profile can't be open in two browsers at once."""
+    name = session_name(runtime)
+    return (STATE_HOME / 'sessions' / name if name else STATE_HOME) / engine
+
+
+@contextlib.contextmanager
+def port_lock(port):
+    """Held from "is it free?" until our browser listens: two sessions starting on
+    one port would otherwise both take the first listener for their own."""
+    STATE_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(STATE_HOME / f'port-{port}.lock', 'w') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def log_tail(runtime, pid, lines=8):
+    """What the app said before it died: the reason is there, not in our timeout."""
+    try:
+        text = rt_path(runtime, f'app-{pid}.log').read_text(errors='replace').strip()
+    except OSError:
+        return ''
+    return '; its log ends:\n' + '\n'.join(text.splitlines()[-lines:]) if text else ' (it wrote nothing)'
+
+
 def load_json(path, default):
     try:
         return json.loads(Path(path).read_text())
@@ -838,10 +875,13 @@ class Browser:
         self.info = load_json(self.info_file, {})
         self.explicit = bool(port or os.environ.get('AGENT_DESK_BROWSER_PORT'))
         self.port = int(port or os.environ.get('AGENT_DESK_BROWSER_PORT') or self.info.get('port') or DEFAULT_PORT)
-        self.state_file = rt_path(runtime, f'browser-state-{self.port}.json')
+        self.load_state()
+        self.m = None
+
+    def load_state(self):
+        self.state_file = rt_path(self.runtime, f'browser-state-{self.port}.json')
         self.state = load_json(self.state_file, {})
         self.state.setdefault('next', 1)
-        self.m = None
 
     # ---- lifecycle -------------------------------------------------------
     def running(self):
@@ -867,11 +907,18 @@ class Browser:
             return f"running pid {self.info['pid']} port {self.info['port']}" + (' (plain)' if plain else '')
         if self.running():
             self.stop()
+        if session_name(self.runtime) and not self.explicit:
+            self.port = free_port()  # ports are shared by all sessions; 2899 is main's
+            self.load_state()
+        with port_lock(self.port):
+            return self.launch(wanted, binary, plain, url, want_ext)
+
+    def launch(self, wanted, binary, plain, url, want_ext):
         if port_open(self.port):  # not ours (ours was stopped above): never drive another browser
             raise RuntimeError(f'port {self.port} is already taken (a certs worker?); pass --port N')
         binary = binary or self.info.get('binary') or 'firefox'
         engine = engine_of(binary)
-        default = CHROMIUM_PROFILE if engine == 'chromium' else DEFAULT_PROFILE
+        default = default_profile(self.runtime, engine)
         last = self.info.get('profile') if engine_of(self.info.get('binary')) == engine else None
         profile = wanted or Path(last or default)
         profile.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -907,7 +954,7 @@ class Browser:
             deadline = time.monotonic() + 30
             while not port_open(self.port):
                 if time.monotonic() > deadline or not pid_alive(pid):
-                    raise RuntimeError(f'Marionette did not open port {self.port}; see app-{pid}.log')
+                    raise RuntimeError(f'Marionette did not open port {self.port}; see app-{pid}.log' + log_tail(self.runtime, pid))
                 time.sleep(.3)
         return f'started pid {pid} port {self.port}' + (' (plain: no Marionette)' if plain else '')
 
@@ -939,7 +986,8 @@ class Browser:
             deadline = time.monotonic() + 30
             while not port_open(self.port):
                 if time.monotonic() > deadline or not pid_alive(pid):
-                    raise RuntimeError(f'Chromium did not open its DevTools port {self.port}; see app-{pid}.log')
+                    raise RuntimeError(f'Chromium did not open its DevTools port {self.port}; see app-{pid}.log'
+                                       + log_tail(self.runtime, pid))
                 time.sleep(.3)
             exe = os.environ.get('AGENT_DESK_CHROMEDRIVER') or shutil.which('chromedriver') \
                 or str(Path.home() / '.local/share/grabbit/bin/chromedriver')
@@ -2676,12 +2724,30 @@ def _standalone():
                Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / 'agent-desk')
     exe = os.environ.get('AGENT_DESK_EXE', 'agent-desk')
 
+    try:
+        cwd = os.getcwd()
+    except OSError:  # deleted under us; the supervisor picks a real one
+        cwd = None
+
     def request(command, args=()):
+        claim = os.environ.get('AGENT_DESK_CLAIM')
+        try:
+            return request_with(command, args, claim)
+        except RuntimeError as error:
+            # A supervisor from before sessions compares the whole variable: offer it each token.
+            if ',' not in (claim or '') or 'claimed by ' not in str(error):
+                raise
+            for one in claim.split(','):
+                with contextlib.suppress(RuntimeError):
+                    return request_with(command, args, one)
+            raise
+
+    def request_with(command, args, claim):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(90)
             sock.connect(str(runtime / 'control.sock'))
             sock.sendall(json.dumps({'command': command, 'args': list(args),
-                                     'claim': os.environ.get('AGENT_DESK_CLAIM')}).encode() + b'\n')
+                                     'claim': claim, 'cwd': cwd}).encode() + b'\n')
             data = bytearray()
             while b'\n' not in data:
                 block = sock.recv(65536)
