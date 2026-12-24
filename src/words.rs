@@ -7,17 +7,29 @@ pub fn quote(s: &str) -> String {
     let mut out = String::from(q);
     for c in s.chars() {
         match c {
-            '\n' => out.push_str("\\n"),
+            '\n' | '\u{2028}' | '\u{2029}' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
             '\\' => out.push_str("\\\\"),
             c if c == q => out.extend(['\\', c]),
             c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if unseen(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
             c => out.push(c),
         }
     }
     out.push(q);
     out
+}
+
+/// Characters that show nothing and reorder or hide what is around them. Emoji and some scripts
+/// need the joiners, U+200C and U+200D.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// What an app calls itself or its window, printed bare: one line, no control characters, not long.
+pub fn tame(s: &str, chars: usize) -> String {
+    cut(&squeeze(&s.replace(|c: char| c.is_control() || unseen(c), " ")), chars).to_owned()
 }
 
 pub fn squeeze(s: &str) -> String {
@@ -88,6 +100,8 @@ mod tests {
     #[test]
     fn values_print_on_one_line() {
         assert_eq!((quote("it's"), quote("a\n'\"")), ("\"it's\"".into(), "'a\\n\\'\"'".into()));
+        assert_eq!(quote("a\u{202e}b\u{1b}"), "'a\\u{202e}b\\x1b'");
+        assert_eq!(tame(" a\nok\u{1b}[31m\u{200b} ", 6), "a ok [");
         assert_eq!((cut("æøå", 2), squeeze(" a \n b "), s(1), s(2)), ("æø", "a b".into(), "", "s"));
     }
 }

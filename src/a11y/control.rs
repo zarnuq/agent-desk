@@ -5,15 +5,16 @@ use super::*;
 pub(super) const CHECKS: &[&str] = &["check box", "toggle button", "check menu item", "switch", "radio button", "radio menu item"];
 /// On top of the browser's list: a file manager or an editor loses data in these words.
 pub(super) const LOSES: &[&str] = &[
-    "trash", "don't save", "don’t save", "dont save", "without saving", "overwrite", "replace", "reset", "revert", "uninstall", "format disk",
+    "trash", "don't save", "don’t save", "dont save", "without saving", "overwrite", "reset", "revert", "uninstall", "format disk",
     "format partition", "format volume", "format drive", "format device", "format card", "format usb",
 ];
-/// And in a dialog's question.
-pub(super) const WARNS: &[&str] = &["lost", "lose", "undone"];
+/// And in a dialog's question. An editor's own Replace button can be undone.
+pub(super) const WARNS: &[&str] =
+    &["replace", "lost", "lose", "undone", "unsaved", "deleted", "removed", "erased", "overwritten", "discarded", "irreversible", "cannot be recovered"];
 /// The answers to such a question that lose nothing, by their first word.
 pub(super) const SAFE: &[&str] = &["no", "cancel", "keep", "save", "help", "skip", "rename", "back", "details"];
-/// These open a dialog or a menu.
-pub(super) const HARMLESS: &[&str] = &["find & replace", "find and replace", "search and replace"];
+/// The same when it asks whether to save.
+pub(super) const SAVES: &[&str] = &["yes", "ok", "cancel", "keep", "save", "help", "back", "details"];
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -23,21 +24,24 @@ pub(super) struct Window {
     pub(super) front: bool,
     /// The text of a dialog.
     pub(super) says: String,
-    /// That is a question about losing something.
-    pub(super) warns: bool,
+    /// That is a question about losing something: the first words of answers that don't.
+    pub(super) warns: Option<&'static [&'static str]>,
+    /// Nothing else of the app can be used while it is open.
+    pub(super) modal: bool,
 }
 
 impl Window {
     /// Window I of an app, with WINDOW the window of each of SEEN.
-    pub(super) fn read(pid: i64, seen: &[Seen], window: &[usize], i: usize) -> Window {
+    pub(super) fn read(pid: i64, seen: &[Seen], window: &[usize], i: usize, front: bool) -> Window {
         let w = &seen[i];
-        let title = squeeze(&w.name);
+        let title = cut(&squeeze(&w.name), 200).to_owned();
         let here = || (0..seen.len()).filter(|&n| window[n] == i).map(|n| &seen[n]);
         let mut says: Vec<String> = Vec::new();
-        if matches!(w.role.as_str(), "alert" | "dialog") {
+        let asks = |s: &Seen| matches!(s.role.as_str(), "alert" | "dialog");
+        if asks(w) || (w.role == "frame" && here().any(asks)) {
             let bare = |s: &str| s.trim_end_matches(':').to_owned();
-            let named: HashSet<String> = here().filter_map(|s| s.control.as_ref()).map(|c| bare(&c.name)).collect();
-            for text in here().filter(|s| s.role == "label").map(|s| squeeze(&s.name)) {
+            let named: HashSet<String> = here().filter_map(|s| s.control.as_ref()).filter(|c| !c.minor).map(|c| bare(&c.name)).collect();
+            for text in here().filter(|s| s.is_text() || s.role == "heading").map(|s| plain_name(&s.name)) {
                 if !text.is_empty() && text != title && !named.contains(&bare(&text)) && !says.contains(&text) {
                     says.push(text);
                 }
@@ -45,13 +49,27 @@ impl Window {
         }
         let says = cut(&says.join(" "), 300).to_owned();
         let answers = here().filter_map(|s| s.control.as_ref()).filter(|c| c.role == "button" && !matches!(c.name.as_str(), "" | "Close")).count();
-        let warns = answers > 1 && (risky(&says) || has_word(&says, LOSES) || has_word(&says, WARNS));
-        Window { id: Some((pid, w.node.clone())), title, front: w.is(State::Active), says, warns }
+        let asked = format!("{title}. {says}");
+        let to_save = asked.split_inclusive(['.', '?', '!']).any(|s| s.ends_with('?') && has_word(s, &["save"]));
+        let warns = answers > 1 && (to_save || risky(&asked) || has_word(&asked, LOSES) || has_word(&asked, WARNS));
+        Window { id: Some((pid, w.node.clone())), title, front, says, warns: warns.then_some(if to_save { SAVES } else { SAFE }), modal: w.is(State::Modal) }
     }
 
     pub(super) fn said(&self) -> String {
         if self.says.is_empty() { String::new() } else { format!(" {}", quote(&self.says)) }
     }
+
+    pub(super) fn called(&self) -> String {
+        if self.title.is_empty() { String::new() } else { format!(" {}", quote(&self.title)) }
+    }
+}
+
+/// A label: text that is not a control's name.
+#[derive(Clone)]
+pub(super) struct Text {
+    pub(super) id: Id,
+    pub(super) window: Option<Id>,
+    pub(super) says: String,
 }
 
 #[derive(Clone)]
@@ -64,6 +82,12 @@ pub(super) struct Control {
     pub(super) value: Option<String>,
     pub(super) states: Vec<&'static str>,
     pub(super) actions: Vec<String>,
+    /// The list or table it is a row or a tab of.
+    pub(super) selects: Option<Node>,
+    /// It can take the focus.
+    pub(super) focuses: bool,
+    /// Only repeats what another control does, or can do nothing: listed with --all.
+    pub(super) minor: bool,
     /// A drop-down whose choice can be set without opening it.
     pub(super) chooses: bool,
 }
@@ -80,14 +104,14 @@ impl Control {
     /// Pressing it may lose data. "Format" alone is a disk tool's button or an editor's menu.
     pub(super) fn may_lose(&self) -> bool {
         let name = self.name.to_lowercase();
-        let yes = self.window.warns && self.role == "button" && !name.split([' ', ',']).next().is_some_and(|w| SAFE.contains(&w));
-        self.role != "menu"
-            && !HARMLESS.iter().any(|h| name.contains(h))
-            && (yes || risky(&name) || has_word(&name, LOSES) || name.trim_end_matches(['.', '…']) == "format")
+        let first = name.split([' ', ',']).next().unwrap_or_default();
+        let yes = self.role == "button" && self.window.warns.is_some_and(|safe| !safe.contains(&first));
+        self.role != "menu" && (yes || risky(&name) || has_word(&name, LOSES) || name.trim_end_matches(['.', '…']) == "format")
     }
 
     pub(super) fn label(&self) -> String {
-        format!("{} {}", self.role, quote(&self.name))
+        let short = cut(&self.name, 120);
+        format!("{} {}{}", self.role, quote(short), if short.len() < self.name.len() { "…" } else { "" })
     }
 
     pub(super) fn line(&self, number: &str) -> String {
@@ -100,4 +124,19 @@ impl Control {
     pub(super) fn looks(&self) -> (&str, &str, Option<&str>, Vec<&str>) {
         (&self.role, &self.name, self.value.as_deref(), self.states.iter().copied().filter(|s| *s != "focused").collect())
     }
+}
+
+/// A name without what only a font can show: icon glyphs and zero-width characters.
+pub(super) fn plain_name(s: &str) -> String {
+    squeeze(&s.replace(|c| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{200b}' | '\u{fffc}' | '\u{feff}'), " "))
+}
+
+/// A name as it would be typed on a keyboard.
+pub(super) fn typed(s: &str) -> String {
+    squeeze(s).to_lowercase().replace('’', "'").replace('…', "...")
+}
+
+pub(super) fn same_name(a: &str, b: &str) -> bool {
+    let fold = |s: &str| typed(s).trim_end_matches([':', '.']).to_owned();
+    fold(a) == fold(b)
 }

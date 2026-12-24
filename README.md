@@ -224,9 +224,9 @@ These use the app's accessibility tree instead of pixels.
 
 | Command | Purpose |
 | --- | --- |
-| `controls [--find TEXT] [--app NAME] [--all]` | The buttons, fields and menus of native apps and Chromium pages, numbered, the window in front first. A number stays with its control and never comes to mean another. A field without a name goes by its label |
-| `press NAME\|N [--action A] [--confirmed]` | Use one, whatever covers it, and report what changed; a dialog it opens comes with its question. Of several with one name it takes the one in the window in front, and part of a name only counts there. One that may lose data, by its name or as the answer to such a question, needs `--confirmed` (exit 4) |
-| `fill NAME=VALUE …` | Fields, checkboxes (`on`/`off`), numbers and GTK 3 drop-downs, each read back. Never a password field |
+| `controls [--find TEXT] [--app NAME] [--all]` | The buttons, fields, rows and menus of native apps and Chromium pages, numbered, the window in front first. `--find` looks in names and values. A number stays with its control and never comes to mean another. A field without a name goes by its label. Of a long table it lists what is on screen |
+| `press NAME\|N [--action A] [--confirmed]` | Use one, whatever covers it, and report what changed: windows, controls, labels, and how the app ended if it did. A row, cell or tab is selected and gets the focus. Of several with one name it takes the one in the window in front, and whole words of a longer name only count there. Nothing behind a dialog that waits for an answer can be pressed. One that may lose data, by its name or as the answer to such a question, needs `--confirmed` (exit 4). `#7` is always number 7 |
+| `fill NAME=VALUE …` | Fields, checkboxes (`on`/`off`), numbers and GTK 3 drop-downs, each read back. All are checked before the first is changed. Never a password field. A spreadsheet cell takes only typing: `press C2`, then `type` |
 | `a11y apps` / `a11y tree [--depth N] [--limit N]` | Read the private accessibility tree; `left_out` counts nodes past the limit (300) |
 
 ### Obsidian

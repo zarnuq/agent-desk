@@ -151,7 +151,8 @@ shows as "you".
 ## Accessibility
 
 - AT-SPI is asked level by level in batches of 100 calls; one round trip per object took seconds in
-  a big window. `call_all` gives up only when nothing at all arrives for a second.
+  a big window. `call_all` gives up when nothing at all arrives for a second, and a connection
+  after 25 s: an app that answers a little at a time would otherwise hold up a pause.
 - Ask an object only for interfaces it has: GTK logs a critical warning otherwise, and under
   `G_DEBUG=fatal-criticals` that ends the app.
 - What changes something goes over the app's own socket (`GetApplicationBusAddress`). A GTK app
@@ -161,15 +162,28 @@ shows as "you".
   polls for up to 0.6 s.
 - `controls.json` holds what each number stands for. Numbers only grow.
 - Which names may lose data is `Control::may_lose`: the words in `words.rs` and `LOSES`, and in a
-  dialog that warns (`Window::warns`) every button that isn't in `SAFE`. An error with only an OK
-  asks nothing. Opening a menu and filling a field are never risky.
+  dialog that warns (`Window::warns`: `WARNS`, or a question about saving) every button whose first
+  word isn't in `SAFE`, or `SAVES` when saving is what it asks. An error with only an OK asks
+  nothing. Opening a menu and filling a field are never risky.
+- Nothing behind a modal window may be pressed or filled, by name or number: a person couldn't
+  either. libadwaita and Qt Quick draw a dialog inside its window; it counts as one of its own.
+- An exact name wins, then one that differs in case or punctuation, then whole words in the window
+  in front. Half a word only gets a hint: `press Out` once pressed "Output".
+- `Control::minor` marks what repeats the control it is in or around, or can do nothing. Only
+  `--all` lists it, and a name means it only when nothing else has that name.
+- Selecting gives the focus too, as a click does. Without it, LibreOffice marked C2 and typed into
+  A1, and `End` after pressing a row moved the tabs.
+- A table with over 500 cells is read from the one at its top left (`in_view`): a sheet's first
+  500 are all in row 1. LibreOffice ignores `SetTextContents` on a cell, makes its cells anew all
+  the time, and calls them enabled but never sensitive.
 - A press reports once two looks agree, or after 0.6 s: a dialog closes in several steps.
 - GTK 4 shows its controls only with `GTK_A11Y=atspi`. Nemo's icons claim no state at all, so one
   without any counts as shown and enabled. LibreOffice has a second, empty menu bar of height 0.
-- A GTK 3 drop-down takes `Selection.SelectChild` and then calls itself by its choice, so its label is
-  its name. GTK 4 check boxes have no action and refuse the focus, and an open GTK 4 list doesn't say
-  what is in it: only a click works there. Qt capitalises its actions, and its drop-downs take only
-  the focus. Gentoo's `dev-qt/qtbase` needs USE `accessibility` for Qt apps to list anything.
+- A GTK 3 drop-down takes `Selection.SelectChild` and then calls itself by its choice, so its label
+  is its name. GTK 4 check boxes have no action and refuse the focus: only a click works. A choice
+  in an open GTK 4 list is pressed, then `key Return` takes it. Qt capitalises its actions, and its
+  drop-downs take only the focus. A GTK 4 menu item's name is only in the text of the label it is
+  labelled by. Gentoo's `dev-qt/qtbase` needs USE `accessibility` for Qt apps to list anything.
 
 ## Session's Reach config
 

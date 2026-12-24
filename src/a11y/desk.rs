@@ -10,6 +10,9 @@ pub(super) const PATIENCE: f64 = 1.0;
 /// What GTK 4 offers on every label, window and list row.
 pub(super) const ALWAYS: &[&str] = &["clipboard.", "selection.", "link.", "menu.", "text.", "window.", "default.", "listitem.scroll-to"];
 
+/// What a click selects, whether or not it has an action.
+pub(super) const ROWS: &[&str] = &["list item", "table row", "table cell", "tree item", "page tab", "icon"];
+
 /// The names of AT-SPI's roles by number, as libatspi gives them.
 pub(super) const ROLES: &[&str] = &[
     "invalid", "accelerator label", "alert", "animation", "arrow", "calendar", "canvas", "check box", "check menu item", "color chooser",
@@ -34,6 +37,7 @@ pub(super) const VALUE: &str = "org.a11y.atspi.Value";
 pub(super) const TEXT: &str = "org.a11y.atspi.Text";
 pub(super) const EDITABLE: &str = "org.a11y.atspi.EditableText";
 pub(super) const SELECTION: &str = "org.a11y.atspi.Selection";
+pub(super) const TABLE: &str = "org.a11y.atspi.Table";
 pub(super) const COMPONENT: &str = "org.a11y.atspi.Component";
 pub(super) const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -43,11 +47,15 @@ pub(super) enum State {
     Active = 1,
     Checked = 4,
     Editable = 7,
+    Enabled = 8,
     Focused = 12,
+    Modal = 16,
     Pressed = 20,
     Selected = 23,
     Sensitive = 24,
     Showing = 25,
+    Visible = 30,
+    ReadOnly = 43,
 }
 
 /// Where an app keeps an object: its name on the bus and the object's path.
@@ -88,6 +96,8 @@ pub(super) struct Seen {
     pub(super) interfaces: Vec<String>,
     pub(super) children: i64,
     pub(super) control: Option<Control>,
+    /// Scrolled out of view.
+    pub(super) away: bool,
 }
 
 impl Seen {
@@ -100,6 +110,21 @@ impl Seen {
         self.states == 0 || self.is(State::Showing)
     }
 
+    /// Hidden, but perhaps only by scrolling: in a scrolled view, and not on a closed menu or another
+    /// tab. Rows are left out: a long list would bury the rest.
+    fn may_be_scrolled_away(&self, all: &[Seen]) -> bool {
+        let closed = |role: &str| role.starts_with("menu") || matches!(role, "page tab" | "combo box" | "popup menu");
+        if !self.is(State::Visible) || !self.has(COMPONENT) || ROWS.contains(&self.role.as_str()) || all.get(self.parent).is_none_or(|p| closed(&p.role)) {
+            return false;
+        }
+        std::iter::successors(all.get(self.parent), |p| all.get(p.parent)).any(|p| matches!(p.role.as_str(), "scroll pane" | "viewport"))
+    }
+
+    /// Text that only says something.
+    pub(super) fn is_text(&self) -> bool {
+        matches!(self.role.as_str(), "label" | "static")
+    }
+
     pub(super) fn has(&self, interface: &str) -> bool {
         self.interfaces.iter().any(|i| i == interface)
     }
@@ -109,6 +134,13 @@ pub(super) struct App {
     pub(super) name: String,
     pub(super) pid: i64,
     pub(super) root: Node,
+    pub(super) chromium: bool,
+}
+
+impl App {
+    pub(super) fn is(&self, name: &str) -> bool {
+        self.name.to_lowercase().contains(&name.to_lowercase())
+    }
 }
 
 /// LibreOffice's combo box is a box around a field and a button, and only the button has the name.
@@ -127,6 +159,57 @@ pub(super) fn name_inner_fields(seen: &mut [Seen]) {
     }
 }
 
+/// Name what has no name by the text in it, say what selects a row, and set aside what only
+/// repeats the control it is in or around.
+fn name_by_content(seen: &mut [Seen]) {
+    let mut inside: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut around: HashMap<(usize, String), String> = HashMap::new(); // a control's role, by what it is in and its name
+    for i in 0..seen.len() {
+        let text = plain_name(&seen[i].name);
+        if text.is_empty() || !(seen[i].is_text() || seen[i].control.is_some()) {
+            continue;
+        }
+        let mut up = seen[i].parent;
+        while let Some(p) = seen.get(up) {
+            if seen[i].control.as_ref().is_some_and(|c| !c.minor) {
+                around.insert((up, text.clone()), seen[i].role.clone());
+            }
+            if p.control.is_some() {
+                if seen[i].is_text() && p.control.as_ref().is_some_and(|c| c.name.is_empty()) {
+                    let all = inside.entry(up).or_default();
+                    if all.len() < 12 && !all.contains(&text) {
+                        all.push(text.clone());
+                    }
+                }
+                break;
+            }
+            up = p.parent;
+        }
+    }
+    for i in 0..seen.len() {
+        let parent = seen.get(seen[i].parent);
+        let selects = parent.filter(|p| p.has(SELECTION) || p.has(TABLE)).map(|p| p.node.clone());
+        let within = parent.and_then(|p| p.control.as_ref()).map(|c| c.name.clone());
+        let s = &mut seen[i];
+        let (row, role) = (ROWS.contains(&s.role.as_str()), s.role.clone());
+        let Some(c) = &mut s.control else { continue };
+        if row {
+            c.selects = selects;
+            c.minor |= c.selects.is_none() && c.actions.is_empty(); // only a click reaches it
+        }
+        if c.name.is_empty() && !c.is("editable") {
+            c.name = cut(&inside.remove(&i).unwrap_or_default().join(" "), 200).to_owned();
+        }
+        if c.name.is_empty() || c.is("editable") {
+            continue;
+        }
+        let inner = around.get(&(i, c.name.clone()));
+        let wraps = inner.is_some_and(|inner| row || *inner == role);
+        let block = matches!(role.as_str(), "heading" | "section" | "panel");
+        c.minor |= wraps || (block && (within.as_ref() == Some(&c.name) || inner.is_some() || c.name.starts_with("Please press enter to go into child control")));
+    }
+}
+
 /// One look at the apps on the bus.
 pub(super) struct Desk {
     pub(super) bus: Bus,
@@ -139,6 +222,8 @@ pub(super) struct Desk {
     pub(super) cut: bool,
     /// The windows the last `controls` saw.
     pub(super) windows: Vec<Rc<Window>>,
+    /// And their labels.
+    pub(super) texts: Vec<Text>,
     pub(super) until: f64,
 }
 
@@ -148,7 +233,7 @@ pub(super) fn number_text(n: f64) -> String {
 
 impl Desk {
     pub(super) fn open(address: &str) -> Result<Desk> {
-        let mut d = Desk { bus: Bus::connect(address)?, apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], until: 0.0 };
+        let mut d = Desk { bus: Bus::connect(address)?, apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], texts: vec![], until: 0.0 };
         d.find_apps()?;
         Ok(d)
     }
@@ -176,14 +261,17 @@ impl Desk {
         let pids = self.ask(&pids)?;
         let names: Vec<Call> = roots.iter().map(|r| r.get(ACCESSIBLE, "Name")).collect();
         let names = self.ask(&names)?;
-        for ((root, pid), name) in roots.into_iter().zip(pids).zip(names) {
+        let kits: Vec<Call> = roots.iter().map(|r| r.get(APPLICATION, "ToolkitName")).collect();
+        let kits = self.ask(&kits)?;
+        for (((root, pid), name), kit) in roots.into_iter().zip(pids).zip(names).zip(kits) {
             let Some(pid) = pid.value().and_then(|p| p.as_i64()) else { continue }; // it just quit
             self.alive.insert(pid);
             match name {
                 Reply::Silence => self.silent.push((pid, format!("app {pid}"))),
                 name => {
-                    let name = name.value().and_then(|n| n.as_str().map(str::to_owned)).filter(|n| !n.is_empty()).unwrap_or_else(|| "app".into());
-                    self.apps.push(App { name, pid, root });
+                    let name = name.value().and_then(|n| n.as_str().map(|n| tame(n, 60))).filter(|n| !n.is_empty()).unwrap_or_else(|| "app".into());
+                    let chromium = kit.value().is_some_and(|k| k == "Chromium");
+                    self.apps.push(App { name, pid, root, chromium });
                 }
             }
         }
@@ -217,6 +305,7 @@ impl Desk {
                 .collect();
             let mut replies = self.ask(&calls)?.into_iter();
             let first = all.len();
+            let mut away = Vec::new();
             for (node, parent) in std::mem::take(&mut level) {
                 let got: Vec<Reply> = replies.by_ref().take(ASKED).collect();
                 if got.iter().any(|r| *r == Reply::Silence) {
@@ -232,10 +321,17 @@ impl Desk {
                 let interfaces = next().map(|i| i.as_array().into_iter().flatten().filter_map(|i| Some(i.as_str()?.to_owned())).collect()).unwrap_or_default();
                 let children = next().and_then(|c| c.as_i64()).unwrap_or(0);
                 let role = ROLES.get(role).unwrap_or(&"unknown").to_string();
-                let seen = Seen { node, parent, states, role, name, interfaces, children, control: None };
-                if hidden || at < 2 || seen.is_shown() {
+                let seen = Seen { node, parent, states, role, name, interfaces, children, control: None, away: false };
+                // Of an open menu Chromium says only that the first item is on screen.
+                if hidden || at == 0 || seen.is_shown() || (app.chromium && seen.is(State::Visible) && seen.role.contains("menu item")) {
                     all.push(seen);
+                } else if controls && seen.may_be_scrolled_away(&all) {
+                    away.push(all.len());
+                    all.push(Seen { away: true, ..seen });
                 }
+            }
+            if !away.is_empty() {
+                self.drop_undrawn(&mut all, &away)?;
             }
             if controls {
                 self.drop_flat(&mut all, first)?;
@@ -276,6 +372,17 @@ impl Desk {
         }).collect())
     }
 
+    /// Of these, leave out what never got a size: it isn't scrolled away but on a hidden page.
+    pub(super) fn drop_undrawn(&mut self, all: &mut Vec<Seen>, away: &[usize]) -> Result<()> {
+        let calls: Vec<Call> = away.iter().map(|&i| all[i].node.call(COMPONENT, "GetExtents", vec![Arg::U(1)])).collect();
+        for (reply, &i) in self.ask(&calls)?.into_iter().zip(away).rev() {
+            if !reply.value().is_some_and(|at| at[2].as_i64() > Some(1) && at[3].as_i64() > Some(1)) {
+                all.remove(i);
+            }
+        }
+        Ok(())
+    }
+
     /// Leave out menu bars with no height. LibreOffice keeps a second, empty one with the same menus.
     pub(super) fn drop_flat(&mut self, all: &mut Vec<Seen>, first: usize) -> Result<()> {
         let bars: Vec<usize> = (first..all.len()).filter(|&i| all[i].role == "menu bar" && all[i].has(COMPONENT)).collect();
@@ -293,12 +400,18 @@ impl Desk {
     pub(super) fn children_of(&mut self, seen: &[Seen], first: usize) -> Result<Option<Vec<(Node, usize)>>> {
         let (mut calls, mut of) = (Vec::new(), Vec::new());
         for (i, s) in seen.iter().enumerate() {
+            if s.children <= 0 {
+                continue;
+            }
             // A spreadsheet has millions: never ask such a one for all of them.
-            let whole = s.children <= MAX_CHILDREN;
-            let count = if s.children <= 0 { 0 } else if whole { 1 } else { MAX_CHILDREN };
-            for n in 0..count {
-                calls.push(if whole { s.node.call(ACCESSIBLE, "GetChildren", vec![]) } else { s.node.call(ACCESSIBLE, "GetChildAtIndex", vec![Arg::I(n as i32)]) });
-                of.push((first + i, whole));
+            if s.children <= MAX_CHILDREN {
+                calls.push(s.node.call(ACCESSIBLE, "GetChildren", vec![]));
+                of.push((first + i, true));
+                continue;
+            }
+            for n in self.in_view(s)? {
+                calls.push(s.node.call(ACCESSIBLE, "GetChildAtIndex", vec![Arg::I(n as i32)]));
+                of.push((first + i, false));
             }
         }
         let mut out = Vec::new();
@@ -313,11 +426,43 @@ impl Desk {
         Ok(Some(out))
     }
 
+    /// Which of its many children are likely on screen: of a table, the cells from the one at its top left on.
+    fn in_view(&mut self, s: &Seen) -> Result<Vec<i64>> {
+        let start: Vec<i64> = (0..MAX_CHILDREN).collect();
+        if !s.has(TABLE) || !s.has(COMPONENT) {
+            return Ok(start);
+        }
+        let mut got = self.ask(&[s.node.get(TABLE, "NColumns"), s.node.call(COMPONENT, "GetExtents", vec![Arg::U(1)])])?.into_iter().map(|r| r.value().unwrap_or_default());
+        let (Some(columns), Some(at)) = (got.next().and_then(|n| n.as_i64()).filter(|n| *n > 0), got.next()) else { return Ok(start) };
+        let n = |i: usize| at[i].as_i64().unwrap_or(0) as i32;
+        let mut cell = |y: i32| -> Result<i64> {
+            let at = self.bus.call(s.node.call(COMPONENT, "GetAccessibleAtPoint", vec![Arg::I(n(0).saturating_add(4)), Arg::I(y), Arg::U(1)]), PATIENCE)?;
+            let Some(cell) = at.value().and_then(|v| Node::read(&v)) else { return Ok(0) };
+            Ok(self.bus.call(cell.call(ACCESSIBLE, "GetIndexInParent", vec![]), PATIENCE)?.value().and_then(|i| i.as_i64()).unwrap_or(0).max(0))
+        };
+        // At the top may be the headers, which don't say how far down it is.
+        let (top, middle) = (cell(n(1).saturating_add(4))?, cell(n(1).saturating_add(n(3) / 2))?);
+        let wide = columns.min(25);
+        let rows = (2 * MAX_CHILDREN / wide).min(80);
+        let row = if top >= columns || middle / columns < rows { top / columns } else { middle / columns - rows / 2 };
+        let left = (top % columns).min(columns - wide);
+        let headers = if row > 0 && wide == columns { 0..columns } else { 0..0 };
+        Ok(headers.chain((row..row + rows).flat_map(|r| (left..left + wide).map(move |c| r * columns + c))).filter(|i| *i < s.children).collect())
+    }
+
     /// Fill in what an agent can use each of these for. False when the app fell silent.
     pub(super) fn controls_of(&mut self, app: &App, seen: &mut [Seen]) -> Result<bool> {
+        // Some GTK 4 labels have their words only as text.
+        let quiet: Vec<usize> = (0..seen.len()).filter(|&i| seen[i].role == "label" && seen[i].name.is_empty() && seen[i].has(TEXT)).collect();
+        let texts = self.ask(&quiet.iter().map(|&i| seen[i].node.call(TEXT, "GetText", vec![Arg::I(0), Arg::I(-1)])).collect::<Vec<_>>())?;
+        for (reply, i) in texts.into_iter().zip(quiet) {
+            seen[i].name = reply.value().and_then(|t| t.as_str().map(|t| cut(t, 300).to_owned())).unwrap_or_default();
+        }
+        let stays = |s: &Seen| CHECKS.contains(&s.role.as_str()) || ROWS.contains(&s.role.as_str());
+        let edits = |s: &Seen| s.is(State::Editable) && !s.is(State::ReadOnly);
         let kind = |s: &Seen| {
             let number = s.has(VALUE) && matches!(s.role.as_str(), "spin button" | "slider");
-            (s.is(State::Editable), number, s.has(ACTION) || CHECKS.contains(&s.role.as_str()))
+            (edits(s), number, s.has(ACTION) || stays(s))
         };
         let usable: Vec<usize> = (0..seen.len()).filter(|&i| matches!(kind(&seen[i]), (true, ..) | (_, true, _) | (.., true))).collect();
         let mut asked = Vec::new();
@@ -338,7 +483,7 @@ impl Desk {
             let s = &seen[i];
             let (editable, number, acts) = kind(s);
             let actions = if acts { got[0].as_i64().unwrap_or(0).clamp(0, 50) } else { 0 };
-            if !editable && !number && actions == 0 && !CHECKS.contains(&s.role.as_str()) {
+            if !editable && !number && actions == 0 && !stays(s) {
                 continue;
             }
             calls.extend((0..actions).map(|a| s.node.call(ACTION, "GetName", vec![Arg::I(a as i32)])));
@@ -357,26 +502,30 @@ impl Desk {
         let mut chosen = self.chosen(seen, &combos)?;
         let mut more = self.ask(&calls)?.into_iter().map(|r| r.value().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default());
         for (i, actions, number, reads, description) in plan {
-            let actions: Vec<String> = more.by_ref().take(actions).collect();
+            let mut actions: Vec<String> = more.by_ref().take(actions).map(|a| tame(&a, 60)).collect();
             let text = if reads { more.next() } else { None };
-            if !actions.is_empty() && !reads && number.is_none() && actions.iter().all(|a| ALWAYS.iter().any(|x| a.starts_with(x))) {
+            let s = &seen[i];
+            actions.retain(|a| !ALWAYS.iter().any(|x| a.starts_with(x)));
+            if actions.is_empty() && !reads && number.is_none() && !stays(s) && !edits(s) {
                 continue;
             }
-            let s = &seen[i];
             let on = CHECKS.contains(&s.role.as_str()) && (s.is(State::Checked) || s.is(State::Pressed));
             let mut states = vec![];
-            for (state, holds) in [("focused", s.is(State::Focused)), ("disabled", s.states != 0 && !s.is(State::Sensitive)), ("on", on), ("selected", s.is(State::Selected)),
-                                   ("editable", s.is(State::Editable)), ("secret", s.role == "password text")] {
+            for (state, holds) in [("focused", s.is(State::Focused)), ("disabled", s.states != 0 && !s.is(State::Sensitive) && !s.is(State::Enabled)), ("on", on), ("selected", s.is(State::Selected) || (s.role == "page tab" && s.is(State::Checked))),
+                                   ("editable", edits(s)), ("secret", s.role == "password text"), ("out of view", s.away)] {
                 states.extend(holds.then_some(state));
             }
             let label = labels.remove(&i).unwrap_or_default();
             let value = number.map(number_text).or(text).or(chosen.remove(&i));
             // GTK 3 calls a drop-down by what is chosen in it.
             let own = if value.as_ref() == Some(&s.name) && !label.is_empty() { &label } else { &s.name };
-            let name = squeeze([own, &label, &description].into_iter().find(|n| !n.is_empty()).unwrap_or(&label));
+            let name = [own, &label, &description].into_iter().map(|n| cut(&plain_name(n), 1000).to_owned()).find(|n| !n.is_empty()).unwrap_or_default();
+            let only = |some: &[&str]| actions.iter().all(|a| some.iter().any(|s| a.eq_ignore_ascii_case(s)));
+            let minor = !edits(s) && !stays(s) && number.is_none()
+                && (only(&["clickAncestor", "showContextMenu"]) || (s.is_text() && only(&["set focus"])) || (matches!(s.role.as_str(), "frame" | "document web") && only(&["doDefault", "showContextMenu"])));
             let chooses = combos.contains(&i);
             let id = (app.pid, s.node.clone());
-            seen[i].control = Some(Control { id, app: app.name.clone(), window: Default::default(), role: seen[i].role.clone(), name, value, states, actions, chooses });
+            seen[i].control = Some(Control { id, app: app.name.clone(), window: Default::default(), role: seen[i].role.clone(), name, value, states, actions, chooses, selects: None, focuses: seen[i].has(COMPONENT), minor });
         }
         Ok(true)
     }
@@ -391,7 +540,7 @@ impl Desk {
 
     /// The choices of a drop-down, in order.
     pub(super) fn choices(&mut self, c: &Control) -> Result<Vec<String>> {
-        let app = App { name: c.app.clone(), pid: c.id.0, root: c.id.1.clone() };
+        let app = App { name: c.app.clone(), pid: c.id.0, root: c.id.1.clone(), chromium: false };
         let below = self.walk(&app, false, 3, true, MAX_NODES)?;
         Ok(below.iter().filter(|s| matches!(s.role.as_str(), "menu item" | "check menu item" | "list item" | "table cell")).map(|s| squeeze(&s.name)).collect())
     }
@@ -401,17 +550,21 @@ impl Desk {
     pub(super) fn labels(&mut self, seen: &[Seen], unnamed: &[usize]) -> Result<HashMap<usize, String>> {
         const LABELLED_BY: u64 = 2;
         let calls: Vec<Call> = unnamed.iter().map(|&i| seen[i].node.call(ACCESSIBLE, "GetRelationSet", vec![])).collect();
-        let (mut names, mut of) = (Vec::new(), Vec::new());
+        let mut by: Vec<(usize, Node)> = Vec::new();
         for (reply, &i) in self.ask(&calls)?.into_iter().zip(unnamed) {
             let relations = reply.value().unwrap_or_default();
-            let by = relations.as_array().into_iter().flatten().find(|r| r[0] == LABELLED_BY);
-            if let Some(label) = by.and_then(|r| Node::read(&r[1][0])) {
-                names.push(label.get(ACCESSIBLE, "Name"));
-                of.push(i);
-            }
+            let label = relations.as_array().into_iter().flatten().find(|r| r[0] == LABELLED_BY);
+            by.extend(label.and_then(|r| Node::read(&r[1][0])).map(|label| (i, label)));
         }
-        let names = self.ask(&names)?.into_iter().map(|r| r.value().and_then(|n| n.as_str().map(str::to_owned)).unwrap_or_default());
-        Ok(of.into_iter().zip(names).collect())
+        let text = |r: Reply| r.value().and_then(|n| n.as_str().map(str::to_owned)).unwrap_or_default();
+        let names = self.ask(&by.iter().map(|(_, l)| l.get(ACCESSIBLE, "Name")).collect::<Vec<_>>())?;
+        let (named, quiet): (Vec<_>, Vec<_>) = by.into_iter().zip(names.into_iter().map(text)).partition(|(_, name)| !name.is_empty());
+        // The label of a GTK 4 menu item has its words only as text.
+        let has = self.ask(&quiet.iter().map(|((_, l), _)| l.call(ACCESSIBLE, "GetInterfaces", vec![])).collect::<Vec<_>>())?;
+        let has = has.into_iter().map(|r| r.value().is_some_and(|all| all.as_array().is_some_and(|all| all.iter().any(|i| i == TEXT))));
+        let calls = quiet.iter().zip(has).map(|(((_, l), _), has)| has.then(|| l.call(TEXT, "GetText", vec![Arg::I(0), Arg::I(-1)]))).collect();
+        let texts = self.ask_some(calls)?.into_iter().map(|r| cut(&text(r), 300).to_owned());
+        Ok(named.into_iter().map(|((i, _), name)| (i, name)).chain(quiet.into_iter().zip(texts).map(|(((i, _), _), text)| (i, text))).collect())
     }
 
     /// What can be used in every app, or in those whose name contains APP. The window in front
@@ -420,22 +573,34 @@ impl Desk {
         let mut found = Vec::new();
         (self.cut, self.until) = (false, monotonic() + 10.0);
         self.windows.clear();
+        self.texts.clear();
         let mut left = MAX_NODES;
         for a in std::mem::take(&mut self.apps) {
-            if app.is_none_or(|want| a.name.to_lowercase().contains(&want.to_lowercase())) && left > 0 {
+            if app.is_none_or(|want| a.is(want)) && left > 0 {
                 let mut seen = self.walk(&a, true, MAX_DEPTH, false, left)?;
                 left -= seen.len();
                 name_inner_fields(&mut seen);
+                name_by_content(&mut seen);
                 let mut window: Vec<usize> = Vec::with_capacity(seen.len()); // of each: the child of the app it is under
+                let mut front: Vec<bool> = seen.iter().map(|s| s.is(State::Active)).collect();
                 for (i, s) in seen.iter().enumerate() {
                     window.push(match s.parent {
                         usize::MAX | 0 => i,
+                        // Libadwaita and Qt Quick draw a dialog inside the window it belongs to.
+                        parent if s.is(State::Modal) && matches!(s.role.as_str(), "dialog" | "alert") => {
+                            front[i] = std::mem::take(&mut front[window[parent]]);
+                            i
+                        }
                         parent => window[parent],
                     });
                 }
-                let windows: HashMap<usize, Rc<Window>> =
-                    (0..seen.len()).filter(|&i| window[i] == i).map(|i| (i, Rc::new(Window::read(a.pid, &seen, &window, i)))).collect();
-                self.windows.extend((0..seen.len()).filter(|&i| seen[i].parent == 0).map(|i| windows[&i].clone()));
+                let windows: BTreeMap<usize, Rc<Window>> =
+                    (0..seen.len()).filter(|&i| window[i] == i).map(|i| (i, Rc::new(Window::read(a.pid, &seen, &window, i, front[i])))).collect();
+                self.windows.extend(windows.iter().filter(|(i, _)| **i > 0).map(|(_, w)| w.clone()));
+                let named: HashSet<&str> = seen.iter().filter_map(|s| s.control.as_ref()).filter(|c| !c.minor).map(|c| c.name.as_str()).collect();
+                let labels = (0..seen.len()).filter(|&i| seen[i].is_text()).map(|i| (i, plain_name(&seen[i].name)));
+                let labels = labels.filter(|(_, text)| !text.is_empty() && !named.contains(text.as_str()));
+                self.texts.extend(labels.map(|(i, says)| Text { id: (a.pid, seen[i].node.clone()), window: windows[&window[i]].id.clone(), says }));
                 let mut here = Vec::new();
                 for (mut s, w) in seen.into_iter().zip(window) {
                     here.extend(s.control.take().map(|c| Control { window: windows[&w].clone(), ..c }));
@@ -461,7 +626,7 @@ impl Desk {
 
     /// One control as it is now.
     pub(super) fn again(&mut self, c: &Control) -> Result<Option<Control>> {
-        let app = App { name: c.app.clone(), pid: c.id.0, root: c.id.1.clone() };
+        let app = App { name: c.app.clone(), pid: c.id.0, root: c.id.1.clone(), chromium: false };
         let mut seen = self.walk(&app, false, 0, true, 1)?;
         self.controls_of(&app, &mut seen)?;
         Ok(seen.pop().and_then(|s| s.control))

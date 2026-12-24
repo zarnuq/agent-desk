@@ -8,7 +8,22 @@ impl Desktop {
         let Some(spec) = crate::cli::find(command) else { bail!("unknown command {command}") };
         let list = reach_request(&self.env, "list").unwrap_or_default();
         let front = list["windows"].as_array().into_iter().flatten().find(|w| w["focused"] == true).map(|w| (get_str(w, "appId").to_owned(), get_str(w, "title").to_owned()));
-        let (text, code) = crate::a11y::command(self.a11y_bus()?, &self.root, front, command, &spec.parse(args)?)?;
+        let running: Vec<i32> = self.procs.iter_mut().filter_map(|p| (p.app && p.alive()).then_some(p.pid())).collect();
+        let (mut text, code) = crate::a11y::command(self.a11y_bus()?, &self.root, front, command, &spec.parse(args)?)?;
+        // Its last words say whether it crashed or was told to quit.
+        let until = monotonic() + 0.2;
+        for p in self.procs.iter_mut().filter(|p| running.contains(&p.pid())) {
+            // It leaves the bus a moment before it exits.
+            if text.contains(" ended\n") {
+                p.wait(until - monotonic());
+            }
+            if let Some(exit) = p.exit() {
+                let log = fs::read(self.root.join(format!("app-{}.log", p.pid()))).unwrap_or_default();
+                let log = String::from_utf8_lossy(&log).lines().rev().find(|l| !l.trim().is_empty()).map(|l| format!("; its log ends {}", crate::words::quote(crate::words::cut(l, 300)))).unwrap_or_default();
+                let how = if exit < 0 { format!("was killed by signal {}", -exit) } else { format!("exited with {exit}") };
+                text.push_str(&format!("{} {how}{}\n", p.pid(), if exit == 0 { String::new() } else { log }));
+            }
+        }
         Ok(json!({"ok": true, "output": text, "code": code}))
     }
 

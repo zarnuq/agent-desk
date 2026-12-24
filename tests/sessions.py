@@ -209,6 +209,20 @@ class HangButton(Gtk.Button):
 HangButton.set_accessible_type(Hang)
 add(HangButton(label='Hang'))
 add(Gtk.Button(label='Off')).set_sensitive(False)
+state = add(Gtk.Label(label='idle'))
+rows = add(Gtk.ListBox())
+for x in ('Ada', 'Grace'):
+    rows.add(Gtk.Label(label=x))
+rows.connect('row-selected', lambda _, r: state.set_label(f'chose row {r.get_index()}') if r else None)
+long = add(Gtk.ScrolledWindow(min_content_height=60))
+inner = Gtk.Box(orientation=1)
+long.add(inner)
+for i in range(30):
+    inner.add(Gtk.Button(label=f'Entry {i}'))
+def crash(_):
+    print('out of cheese', flush=True)
+    os._exit(3)
+add(Gtk.Button(label='Crash')).connect('clicked', crash)
 w.show_all()
 Gtk.main()
 """
@@ -320,6 +334,15 @@ def check_native(name, kitty, tmp):
     check('a missing name is refused', code(*s, 'press', 'Nowhere')[0] == 3)
     c, said = code(*s, 'fill', 'City=x', 'Nowhere=y')
     check('fill changes nothing if one field is missing', c == 3 and 'Málaga' in desk(*s, 'controls'))
+    c, said = code(*s, 'fill', 'City=x', 'Count=many')
+    check('nor if one value does not fit', c == 2 and 'Málaga' in desk(*s, 'controls', '--find', 'málaga'))
+    said = desk(*s, 'press', 'Grace')
+    check('a row is selected, and a changed label is told', "~ text 'idle' is now 'chose row 1'" in said and "'Grace' (selected)" in said)
+    check('what is scrolled away is listed as such', "'Entry 29' (out of view)" in desk(*s, 'controls', '--find', 'entry 29'))
+    c, said = code(*s, 'press', 'entry')
+    check('a word that fits many is refused', c == 3 and '30 controls match' in said and '18 more' in said)
+    c, said = code(*s, 'press', 'Grac')
+    check('and half a word is no name, but is hinted at', c == 3 and 'parts of longer' in said and "'Grace'" in said)
     # The app hangs while it handles the press, and finishes it later.
     try:
         said = code(*s, 'press', 'Hang')[1]
@@ -333,6 +356,8 @@ def check_native(name, kitty, tmp):
     said = desk(*s, 'controls')
     c, partly = code(*s, 'press', 'Out')
     check('part of a name is not looked for behind a dialog', c == 3 and 'window in front has none' in partly and "'Output'" not in code(*s, 'press', 'nonsense')[1])
+    c, blocked = code(*s, 'press', 'Save')
+    check('nothing behind a modal dialog is pressed', c == 3 and "until the dialog 'Information' is answered: 'Sure?'" in blocked and "'OK'" in blocked)
     check('the window in front is listed first', said.index("'OK'") < said.index("'City'") and "'native-form':" in said)
     c, said = code(*s, 'press', numbers(said, "'OK'")[0])
     check('the new dialog button can be pressed by its number', c == 0 and "click button 'OK'" in said)
@@ -360,8 +385,10 @@ def check_native(name, kitty, tmp):
     until('a restarted app is listed', lambda: "'City'" in desk(*s, 'controls'))
     check('with numbers never used before', int(numbers(desk(*s, 'controls'), "'City'")[0]) > last)
     check('and the old numbers are gone', code(*s, 'press', save)[0] == 3)
+    said = desk(*s, 'press', 'Crash')
+    check('a press that ends the app says how', 'form.py ended' in said and f"{pid} exited with 3; its log ends 'out of cheese'" in said)
     until('text reads a terminal exactly', lambda: 'exact  Il1|O0 text' in desk(*s, 'text', term[0]))
-    for p in (pid, term[0]):
+    for p in (term[0],):
         desk(*s, 'kill', p)
         desk(*s, 'wait', 'exit', p)
     check('text says when no terminal is open', 'kitty' in desk(*s, 'text', term[0], ok=False))

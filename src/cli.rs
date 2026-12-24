@@ -150,7 +150,7 @@ pub const GROUPS: &[(&str, &[Command])] = &[
     ]),
     ("Controls by name", &[
         c("controls", "", (0, 0), "buttons, fields and menus of the focused app, numbered", &[
-            o("--find", "TEXT", "only those whose name contains TEXT"), o("--app", "NAME", "another app"), o("--all", "", "hidden and plain ones too"),
+            o("--find", "TEXT", "only those with TEXT in their name or value"), o("--app", "NAME", "another app"), o("--all", "", "hidden and plain ones too"),
         ]),
         c("press", "NAME|N", (1, 1), "press a control", &[
             o("--action", "A", "another of its actions"), o("--app", "NAME", "another app"), o("--confirmed", "", "for one that deletes, sends or buys"),

@@ -8,7 +8,7 @@ mod control;
 mod desk;
 mod session;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
@@ -50,9 +50,10 @@ pub fn command(address: &str, root: &Path, front: Option<(String, String)>, name
     let (app, confirmed) = (p.value("--app"), p.flag("--confirmed"));
     let mut s = Session { desk: Desk::open(address)?, numbers: Numbers::load(&file), app, confirmed, out: String::new() };
     let found = s.desk.controls(app)?;
-    let windows = s.desk.windows.clone();
+    let (windows, texts) = (s.desk.windows.clone(), s.desk.texts.clone());
+    let usable = |c: &Control| !c.actions.is_empty() || c.selects.is_some();
     let done = match name {
-        "press" => s.pick(&p.rest[0], &found, |c| !c.actions.is_empty()).and_then(|c| s.press(&c, p.value("--action"))).and_then(|()| s.report(&found, &windows)),
+        "press" => s.pick(&p.rest[0], &found, &usable).and_then(|c| s.press(&c, p.value("--action"))).and_then(|()| s.report(&found, &windows, &texts)),
         "fill" => s.fill_all(&p.rest, &found),
         _ => {
             // An app that shows no controls would go unnoticed behind the ones that do.
@@ -130,7 +131,7 @@ mod tests {
 
     fn control(name: &str, n: u8) -> Control {
         let id = (7, Node { bus: ":1.5".into(), path: format!("/{n}") });
-        Control { id, app: "app".into(), window: Rc::new(Window { title: "w".into(), front: true, ..Default::default() }), role: "button".into(), name: name.into(), value: None, states: vec![], actions: vec!["click".into()], chooses: false }
+        Control { id, app: "app".into(), window: Rc::new(Window { title: "w".into(), front: true, ..Default::default() }), role: "button".into(), name: name.into(), value: None, states: vec![], actions: vec!["click".into()], selects: None, focuses: false, minor: false, chooses: false }
     }
 
     #[test]
@@ -149,7 +150,7 @@ mod tests {
 
     #[test]
     fn a_press_nobody_answered_may_have_happened() {
-        let desk = Desk { bus: Bus::deaf(), apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], until: 0.0 };
+        let desk = Desk { bus: Bus::deaf(), apps: vec![], alive: HashSet::new(), silent: vec![], cut: false, windows: vec![], texts: vec![], until: 0.0 };
         let numbers = Numbers { file: Path::new("/dev/null"), last: 0, refs: vec![] };
         let mut s = Session { desk, numbers, app: None, confirmed: false, out: String::new() };
         s.press(&Control { actions: vec!["Set Focus".into(), "Press".into()], ..control("Send", 1) }, None).unwrap();
@@ -168,14 +169,15 @@ mod tests {
         assert!(c.looks() == Control { states: vec!["on"], ..c.clone() }.looks(), "the focus is no change");
         assert_eq!((ROLES[7], ROLES[43], ROLES[79], ROLES.len()), ("check box", "button", "entry", 131));
         assert_eq!((number_text(7.0), number_text(0.1 + 0.2)), ("7".into(), "0.3".into()));
-        for yes in ["Don't Save", "Close without saving", "Replace", "Format…", "Format Disk…", "Delete"] {
+        for yes in ["Don't Save", "Close without saving", "Overwrite", "Format…", "Format Disk…", "Delete"] {
             assert!(control(yes, 1).may_lose(), "{yes}");
         }
-        for no in ["Information", "Use Text CSV Format", "Format Cells…", "Find and Replace…"] {
+        for no in ["Information", "Use Text CSV Format", "Format Cells…", "Find and Replace…", "Replace"] {
             assert!(!control(no, 1).may_lose(), "{no}");
         }
         assert!(!Control { role: "menu".into(), ..control("Format", 1) }.may_lose());
-        let asked = |name| Control { window: Rc::new(Window { warns: true, ..Default::default() }), ..control(name, 1) };
-        assert!(asked("Yes").may_lose() && asked("OK").may_lose() && !asked("No").may_lose() && !asked("Save As…").may_lose());
+        let asked = |name, safe| Control { window: Rc::new(Window { warns: Some(safe), ..Default::default() }), ..control(name, 1) }.may_lose();
+        assert!(asked("Yes", SAFE) && asked("Replace", SAFE) && !asked("No", SAFE) && !asked("Save As…", SAFE));
+        assert!(asked("No", SAVES) && asked("Don't Save", SAVES) && !asked("Yes", SAVES) && !asked("Cancel", SAVES), "asked whether to save");
     }
 }
