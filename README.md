@@ -92,7 +92,8 @@ three views: **Single**; **Grid**, every running session live; **Compare**, two 
 by side with differing pixels marked and counted. There **Drive both** makes Take
 over apply to both and sends each your mouse and keyboard. `-s NAME view` raises
 that session's tab, unless you are driving another. Hidden tabs ask WayVNC for
-no frames. The window row groups windows by desktop: a number shows that
+no frames. The open tab's name is kept in `pane.json` (`{"session": "s2"}`) in the
+base runtime dir, also after the pane closes, so a host bar can show that session. The window row groups windows by desktop: a number shows that
 desktop, a right click on a window sends it to another.
 
 Per session: the live desktop over its own RFB

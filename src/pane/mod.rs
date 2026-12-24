@@ -14,7 +14,7 @@ mod icons;
 pub mod rfb;
 mod theme;
 
-use crate::util::{base_of, check_name, home, runtime, session_names, session_of, session_root, supervisor_alive, MAIN};
+use crate::util::{base_of, check_name, home, runtime, session_names, session_of, session_root, supervisor_alive, write_json, MAIN};
 use theme::theme;
 
 use std::collections::HashMap;
@@ -34,7 +34,7 @@ use eframe::egui::{
     self, text::LayoutJob, Color32, CornerRadius, EventFilter, FontId, Key, Pos2, Rect, RichText,
     Sense, Stroke, TextFormat, TextureHandle, TextureOptions, Vec2,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Apps menu icons: drawn at ICON_SIZE points, rendered at twice that for HiDPI.
 const ICON_SIZE: f32 = 18.0;
@@ -432,6 +432,8 @@ struct App {
     new_name: String,
     /// A session just asked for: its tab opens once it exists.
     open_next: Option<String>,
+    /// The open tab as last written to pane.json, which the host's bar follows.
+    published: String,
     next_poll: Instant,
     show_history: bool,
     run_text: String,
@@ -484,6 +486,7 @@ impl App {
             difference: None,
             new_name: String::new(),
             open_next: Some(first),
+            published: String::new(),
             next_poll: Instant::now(),
             show_history: true,
             run_text: String::new(),
@@ -565,6 +568,10 @@ impl App {
         if let Some(i) = self.open_next.as_deref().and_then(|n| self.index_of(n)) {
             self.open_next = None;
             self.select(i);
+        }
+        let open = &self.session().name;
+        if *open != self.published && write_json(&self.base.join("pane.json"), &json!({"session": open})).is_ok() {
+            self.published = open.clone();
         }
     }
 
