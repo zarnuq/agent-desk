@@ -30,10 +30,6 @@ pub fn base_env() -> Env {
     env
 }
 
-pub(super) fn shim_dir() -> PathBuf {
-    state_dir().join("bin")
-}
-
 /// `_init`, run by river inside the private session: publish the session
 /// environment, then become Reach.
 pub fn init(root: &Path, reach: &str) -> Result<()> {
@@ -103,13 +99,14 @@ impl Desktop {
         let dirs: String = app_dirs()
             .iter()
             .cloned()
+            .chain(opener_env())
             .chain([("PATH", path)])
             .map(|(k, v)| format!("  .{{ \"{k}\", {} }},\n", serde_json::to_string(&v).unwrap()))
             .collect();
         fs::write(
             config.join("zz-agent-desk.zon"),
             format!(
-                ".{{\n .env = .{{\n  .{{ \"XDG_CURRENT_DESKTOP\", \"river\" }}, .{{ \"XDG_SESSION_TYPE\", \"wayland\" }},\n  .{{ \"QT_QPA_PLATFORM\", \"wayland\" }},\n{dirs} }},\n .autostart = .{{}},\n .gamma = .{{ .temperature = 6500 }},\n .cursor = .{{ .shake = .{{ .enabled = false }} }},\n}}\n"
+                ".{{\n .env = .{{\n  .{{ \"XDG_SESSION_TYPE\", \"wayland\" }},\n  .{{ \"QT_QPA_PLATFORM\", \"wayland\" }},\n{dirs} }},\n .autostart = .{{}},\n .gamma = .{{ .temperature = 6500 }},\n .cursor = .{{ .shake = .{{ .enabled = false }} }},\n}}\n"
             ),
         )?;
         private_dir(&self.root.join("session"))?;
@@ -181,12 +178,7 @@ impl Desktop {
         // it read-write, which dropped every viewer. The pane sends no input unless manual.
         // The input server is already an unauthenticated writable socket in this 0700 dir.
         self.viewer_server = Some(self.start_vnc("view")?);
-        // $XDG_RUNTIME_DIR is mounted noexec here, so the shim lives in state.
-        let bin = shim_dir();
-        fs::create_dir_all(&bin)?;
-        let shim = bin.join("xdg-open");
-        fs::write(&shim, "#!/bin/sh\nprintf '%s\\t%s\\n' \"$(date -Is)\" \"$*\" >> \"$AGENT_DESK_RUNTIME/opened.log\"\n")?;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+        let shim = opening::install()?;
         if which("xdg-open", self.app_env().get("PATH").map(String::as_str)) != Some(shim.clone()) {
             bail!("{} is not what apps would run as xdg-open (noexec mount?)", shim.display());
         }

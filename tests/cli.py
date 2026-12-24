@@ -167,6 +167,25 @@ def part_apps(tmp, reach):
     check('compare names the missing file', 'gone.png' in desk('compare', tmp / 'a.png', tmp / 'gone.png', ok=False))
 
 
+def part_openers(tmp, reach):
+    """What an app opens is logged: no browser or Obsidian of the person's may start here."""
+    s = desktop()
+    says = tmp / 'says'
+    kinds = 'text/html', 'text/markdown', 'x-scheme-handler/https', 'x-scheme-handler/obsidian'
+    pid = desk(*s, 'run', '--', 'sh', '-c', f'for t in {" ".join(kinds)}; do gio mime $t | head -1; done > {says}').strip()
+    desk(*s, 'wait', 'exit', pid)
+    if not says.read_text():
+        return print('skip gio is not installed')
+    # Only once every type is known to be covered: a miss would start the real thing.
+    check('GTK apps find the logger as the default app', says.read_text().count('agent-desk-opened.desktop') == len(kinds))
+    for n, opener in enumerate(('gio open', 'xdg-open')):
+        desk(*s, 'run', '--', 'sh', '-c', f'{opener} https://openers.invalid/{n}')
+    until('links are logged whichever way they are opened', lambda: all(f'openers.invalid/{n}' in desk(*s, 'opened') for n in (0, 1)))
+    check('and nothing opened', desk(*s, 'windows') == '')
+    host = subprocess.run(['gio', 'mime', 'text/html'], capture_output=True, text=True).stdout
+    check('outside, nothing changed', 'agent-desk-opened' not in host)
+
+
 def part_history(tmp, reach):
     """activity.jsonl may be read over a shoulder in the pane: no typed text, no tokens."""
     s = desktop()

@@ -11,7 +11,8 @@ README table.
 ```sh
 cargo build --release --locked
 cargo test --release --locked     # Rust unit tests
-python3 tests/cli.py              # the command line, on one session of its own
+python3 tests/cli.py              # the command line, on sessions of its own
+python3 tests/pages.py            # browser verbs on a local test site, Firefox and Chromium
 python3 tests/sessions.py         # several sessions, on a runtime base of its own
 ```
 
@@ -95,9 +96,13 @@ Reach's agent socket (windows), WayVNC's `input.vnc` or `wtype` (input), or grim
 - `status.json` and `pane.json` are read by the host's quickshell bar
   (`~/.config/quickshell/AgentDesktopState.qml`), which also writes `pane.show`. Its window
   previews read `environment.json` too. Changing these files or their fields breaks it.
-- Apps get `~/.local/state/agent-desk/bin` first in `PATH`, holding an `xdg-open` that only logs.
+- Nothing an app opens may start the person's own apps (`src/desktop/opening.rs`). Apps get
+  `~/.local/state/agent-desk/bin` first in `PATH`, holding an `xdg-open` that only logs.
   It lives in state because `/run/user` is mounted noexec; `start` refuses if apps would resolve
-  another. An unshimmed `xdg-open` once started a second Zen on the real profile.
+  another. An unshimmed `xdg-open` once started a second Zen on the real profile. GTK apps never run
+  it, and grabbit environments replace `PATH` and `XDG_DATA_DIRS`: a file opened in Nemo started
+  Obsidian on the real vault. So `XDG_CURRENT_DESKTOP` is `agent-desk:river`, for which
+  `~/.config/agent-desk-mimeapps.list` makes a logger the default app for every type.
 - The supervisor runs in `$HOME` and `run` starts apps in the caller's directory. Both used to be
   wherever `start` ran; once that was deleted, bwrap-wrapped apps died with "Can't chdir".
 
@@ -153,6 +158,8 @@ shows as "you".
 - GTK answers `DoAction` before it handles it, so "click" means sent. The report after a press
   polls for up to 0.6 s.
 - `controls.json` holds what each number stands for. Numbers only grow.
+- GTK 4 shows its controls only with `GTK_A11Y=atspi`. Nemo's icons claim no state at all, so one
+  without any counts as shown and enabled. LibreOffice has a second, empty menu bar of height 0.
 
 ## Session's Reach config
 

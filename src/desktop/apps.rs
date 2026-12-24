@@ -8,14 +8,14 @@ impl Desktop {
     /// their real profiles).
     pub(super) fn app_env(&self) -> Env {
         let mut env = self.env.clone();
-        for (k, v) in app_dirs() {
+        for (k, v) in app_dirs().into_iter().chain(opener_env()) {
             env.insert(k.into(), v);
         }
         let path = env.get("PATH").cloned().unwrap_or_default();
         env.insert("PATH".into(), format!("{}:{path}", shim_dir().display()));
-        // Electron, Chromium and Qt keep their controls to themselves unless told.
-        for key in ["ACCESSIBILITY_ENABLED", "QT_LINUX_ACCESSIBILITY_ALWAYS_ON"] {
-            env.insert(key.into(), "1".into());
+        // Electron, Chromium, Qt and GTK 4 keep their controls to themselves unless told.
+        for (key, on) in [("ACCESSIBILITY_ENABLED", "1"), ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1"), ("GTK_A11Y", "atspi")] {
+            env.insert(key.into(), on.into());
         }
         env
     }

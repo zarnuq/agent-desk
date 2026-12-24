@@ -161,15 +161,17 @@ for a moment. View, pause, resume and stop stay yours and are never refused.
 | `ps [--json]` | The apps started here, running and exited, with their exit codes |
 | `logs [PID] [--tail N] [--follow]` | The last N (40) lines of an app's stdout/stderr, the newest app's without PID; `--follow` keeps printing until it exits |
 | `kill PID` | End an app `run`/`obsidian` launched (its process group); `close` only asks |
-| `opened` | Links/`xdg-open` calls apps made (logged by a shim, never opened) |
+| `opened` | Links and files apps tried to open in another app: logged, never opened |
 | `windows [--json]` / `focus ID` | List windows / focus one, going to its desktop |
 | `desktop N` / `send ID N` | Select desktop 1–9 / move a window to one |
 | `geometry ID X Y W H` | Float and place a window using output-local geometry |
 | `close ID` | Ask the named app window to close |
 | `text [--all] [--wait TEXT [--timeout S]] [PID]` | The exact text of a kitty started with `run`, with `--all` its scrollback too: no OCR. `--wait` returns once it contains TEXT |
 
-Window ids are valid until the session restarts. Links that apps open go to a log
-(`opened`), never to your own browser.
+Window ids are valid until the session restarts. What an app opens in another app, a link or a
+double-clicked file, goes to a log (`opened`) and not to your browser or Obsidian, which would
+start on their real profiles. To see a file, `run` a viewer on it. An app you pick yourself, as in
+a file manager's Open With, does start.
 
 **Throwaway home.** `run --throwaway` lets an app read your real home while its writes land
 in the session's runtime directory. `changes PID` lists them and `stop` deletes them. Only
@@ -222,8 +224,8 @@ These use the app's accessibility tree instead of pixels.
 
 | Command | Purpose |
 | --- | --- |
-| `controls [--find TEXT] [--app NAME] [--all]` | The buttons, fields and menus of native apps and Chromium pages, numbered. A number stays with its control and never comes to mean another |
-| `press NAME\|N [--action A] [--confirmed]` | Use one, whatever covers it, and report what changed. One that may lose data needs `--confirmed` (exit 4) |
+| `controls [--find TEXT] [--app NAME] [--all]` | The buttons, fields and menus of native apps and Chromium pages, numbered, the window in front first. A number stays with its control and never comes to mean another. A field without a name goes by its label |
+| `press NAME\|N [--action A] [--confirmed]` | Use one, whatever covers it, and report what changed. Of several with one name it takes the one in the window in front. One that may lose data needs `--confirmed` (exit 4) |
 | `fill NAME=VALUE …` | Fields, checkboxes (`on`/`off`) and numbers, each read back. Never a password field |
 | `a11y apps` / `a11y tree --depth N` | Read the private accessibility tree |
 
@@ -272,6 +274,7 @@ not found, stale or ambiguous, 4 for refused until `--confirmed`.
 | `$XDG_RUNTIME_DIR/agent-desk/` | `main`: sockets, `status.json`, logs. Named sessions in `sessions/NAME/` |
 | `~/.local/state/agent-desk/` | Browser and Obsidian profiles; named sessions in `sessions/NAME/` |
 | `~/.config/agent-desk/style.css` | Pane theme |
+| `~/.config/agent-desk-mimeapps.list`, `~/.local/share/agent-desk/opened`, `~/.local/share/applications/agent-desk-opened.desktop` | Written by `start`; what makes `opened` work. Apps outside a session ignore them |
 | `~/.cache/agent-desk/wayvnc-compat/` | The private WayVNC |
 
 **Window manager.** Sessions don't read your Reach config. They use a built-in one with

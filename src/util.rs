@@ -23,7 +23,7 @@ pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
-fn env_dir(key: &str, fallback: &str) -> PathBuf {
+pub fn env_dir(key: &str, fallback: &str) -> PathBuf {
     std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(fallback))
 }
 

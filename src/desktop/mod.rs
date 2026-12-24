@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -30,6 +30,7 @@ mod history;
 mod input;
 mod native;
 mod obsidian;
+mod opening;
 mod procs;
 mod serve;
 mod windows;
@@ -37,9 +38,9 @@ mod windows;
 pub use boot::{host_env, init};
 pub use serve::serve;
 
-use boot::shim_dir;
 use claim::Claim;
 use obsidian::*;
+use opening::{opener_env, shim_dir};
 use procs::{Proc, Procs};
 use windows::current_desktop;
 
