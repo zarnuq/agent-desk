@@ -67,19 +67,10 @@ pub fn wait_window(text: &str, exact: bool, timeout: f64, pid: Option<i64>, skip
             return Ok(Some(w.clone()));
         }
         let Some(pid) = pid else { return Ok(None) };
-        if let Some(code) = exit_code(state, pid)?.filter(|c| *c != 0) {
-            let log = fs::read(runtime().join(format!("app-{pid}.log"))).unwrap_or_default();
-            let how = if code < 0 { format!("was killed by signal {}", -code) } else { format!("exited {code}") };
-            bail!(
-                "{how} after {:.1} s, before a window matching {text:?}; app-{pid}.log ends:\n{}",
-                monotonic() - start,
-                match tail_lines(&String::from_utf8_lossy(&log), 20).trim_end() {
-                    "" => "(nothing written)".to_owned(),
-                    t => t.to_owned(),
-                }
-            );
+        match exit_code(state, pid)? {
+            None | Some(0) => Ok(None),
+            Some(code) => bail!("{}", how_it_ended(pid, code, &format!("after {:.1} s, before a window matching {text:?}", monotonic() - start))),
         }
-        Ok(None)
     })?;
     found.map_err(|state| {
         // Firefox, VS Code and other apps that run once hand over to the one already running.
@@ -91,6 +82,25 @@ pub fn wait_window(text: &str, exact: bool, timeout: f64, pid: Option<i64>, skip
 }
 
 /// The exit code of an app this session started (negative: a signal), None while it runs.
+/// "exited 1 WHEN; app-7.log ends: …"
+fn how_it_ended(pid: i64, code: i64, when: &str) -> String {
+    let log = fs::read(runtime().join(format!("app-{pid}.log"))).unwrap_or_default();
+    let how = if code < 0 { format!("was killed by signal {}", -code) } else { format!("exited {code}") };
+    let log = tail_lines(&String::from_utf8_lossy(&log), 20);
+    format!("{how} {when}; app-{pid}.log ends:\n{}", if log.trim_end().is_empty() { "(nothing written)" } else { log.trim_end() })
+}
+
+/// Refuse an app that ended while it was being prepared.
+pub fn check_started(pid: i64) -> Result<()> {
+    if fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty()) {
+        return Ok(());
+    }
+    match wait_state(2.0, |state| exit_code(state, pid))? {
+        Ok(0) | Err(_) => Ok(()),
+        Ok(code) => bail!("{}", how_it_ended(pid, code, "while it was being prepared")),
+    }
+}
+
 fn exit_code(state: &Value, pid: i64) -> Result<Option<i64>> {
     let mut all = state["processes"].as_array().into_iter().flatten();
     let p = all.find(|p| p["pid"].as_i64() == Some(pid)).ok_or_else(|| anyhow!("{pid} is not a process this session started"))?;

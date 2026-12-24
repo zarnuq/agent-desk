@@ -13,6 +13,7 @@ cargo build --release --locked
 cargo test --release --locked     # Rust unit tests
 python3 tests/cli.py              # the command line, on sessions of its own
 python3 tests/pages.py            # browser verbs on a local test site, Firefox and Chromium
+python3 tests/obsidian.py         # the private Obsidian, on a vault made for the test
 python3 tests/sessions.py         # several sessions, on a runtime base of its own
 ```
 
@@ -232,6 +233,10 @@ come from it, and a test wants a history line for each. What runs in the page is
 The per-device config override (localStorage `<vaultId>-config` = `.obsidian-agent`) must exist
 **before** the vault first opens in the profile, or Obsidian uses and rewrites the real `.obsidian`.
 
+- All of this happens in the launched process (`agent-desk _obsidian`, `obsidian::prepare`), which then
+  execs Obsidian and so keeps its pid. In the supervisor it held up every request, a pause included,
+  for seconds. Until the exec, `preparing(pid)` refuses other launches and CLI requests: a scratch
+  Obsidian that is handed the vault would open it without the override.
 - The first launch opens a scratch vault (`~/.local/state/agent-desk/vault`), sets the override and
   plugin trust (`enable-plugin-<vaultId>`), quits cleanly (a killed renderer loses unflushed
   localStorage) and reads both back in a second process. Every later launch re-reads them there

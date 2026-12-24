@@ -350,17 +350,22 @@ pub fn ask(message: &str, wait: bool, timeout: f64, control_only: bool) -> Resul
 }
 
 /// A request to an Obsidian that may have started just now: its window is up seconds before its
-/// CLI answers, and that before it knows `eval`.
+/// CLI answers, and that before it knows all of its commands.
 pub fn when_loaded(command: &str, args: &[String]) -> Result<Value> {
     let until = monotonic() + 10.0;
     loop {
         let result = connected(request(command, args));
-        let early = |e: &anyhow::Error| {
-            let e = e.to_string();
-            e.contains("doesn't answer its CLI yet") || e.contains("Command \"eval\" not found")
-        };
-        if !result.as_ref().is_err_and(early) || monotonic() > until {
+        let Err(e) = &result else { return result };
+        let e = e.to_string();
+        let unknown = e.contains("Command \"") && e.contains("\" not found");
+        if !(unknown || e.contains("doesn't answer its CLI yet")) || monotonic() > until {
             return result;
+        }
+        if unknown {
+            let ready = request("obsidian-cli", &strings(&["eval", "code=app.workspace.layoutReady"]));
+            if ready.is_ok_and(|r| get_str(&r, "output").contains("true")) {
+                return connected(request(command, args)); // all there now: really unknown, or was just late
+            }
         }
         sleep(0.25);
     }

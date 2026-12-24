@@ -1,5 +1,7 @@
 //! The private Obsidian: the real vault with a config folder of its own.
 
+use std::os::unix::process::CommandExt;
+
 use super::*;
 
 /// Private Obsidian opens the real vault (files 1:1) with its own config folder,
@@ -118,100 +120,48 @@ impl Desktop {
         self.procs.iter_mut().filter(|p| ours(p)).filter_map(|p| p.alive().then(|| p.pid())).collect()
     }
 
-    pub(super) fn obsidian_cli(&mut self, args: &[String], cwd: &Path, owners: &[i32]) -> Result<String> {
-        let path = PathBuf::from(self.env.get("XDG_RUNTIME_DIR").cloned().unwrap_or_default()).join(".obsidian-cli.sock");
-        let mut cli = UnixStream::connect(&path).map_err(|e| anyhow!("the private Obsidian doesn't answer its CLI yet: {e}"))?;
-        cli.set_read_timeout(Some(Duration::from_secs(15)))?;
-        cli.set_write_timeout(Some(Duration::from_secs(15)))?;
-        let (peer, uid) = peer_cred(cli.as_raw_fd())?;
-        // Electron rewrites its process title/environment memory, so /proc/PID/environ
-        // is not a reliable instance identity.
-        if uid != unsafe { libc::getuid() } || !owners.contains(&unsafe { libc::getpgid(peer) }) {
-            bail!("Obsidian CLI peer is not an owned private-session process");
+    /// The private Obsidian, ready to be asked.
+    pub(super) fn loaded_obsidian(&mut self) -> Result<Vec<i32>> {
+        let owners = self.owned_obsidian();
+        if owners.is_empty() {
+            bail!("no private Obsidian is running; start it with `agent-desk obsidian`");
         }
-        let msg = json!({"argv": args, "tty": false, "cwd": cwd.display().to_string()});
-        cli.write_all(format!("{msg}\n").as_bytes())?;
-        let mut chunks = Vec::new();
-        let mut block = [0u8; 65536];
-        loop {
-            let n = cli.read(&mut block)?;
-            if n == 0 {
-                break;
-            }
-            chunks.extend_from_slice(&block[..n]);
-            if chunks.len() > 1024 * 1024 {
-                bail!("Obsidian CLI output exceeds 1 MiB");
-            }
+        if owners.iter().any(|pid| preparing(i64::from(*pid))) {
+            bail!("the private Obsidian doesn't answer its CLI yet: it is being prepared");
         }
-        let output = String::from_utf8(chunks)?;
-        if ["Error:", "Command line interface is not enabled.", "Vault not found."].iter().any(|p| output.starts_with(p)) {
-            bail!("{}", output.trim());
-        }
-        Ok(output)
+        Ok(owners)
     }
 
-    /// Bring the profile, the vault's own config folder and the plugin up to date; the
-    /// command that then opens the vault.
+    pub(super) fn obsidian_cli(&mut self, args: &[String], owners: &[i32]) -> Result<String> {
+        ask_obsidian(Path::new(self.env.get("XDG_RUNTIME_DIR").map_or("", String::as_str)), args, &notes(), owners)
+    }
+
+    /// The command that opens the vault: Obsidian itself if one runs already, else `prepare`.
     pub(super) fn obsidian_command(&mut self, args: &[String]) -> Result<Vec<String>> {
         let state = session_state(&self.root);
         let plugin = plugin_dir(args, "obsidian", &state)?;
-        if !notes().is_dir() {
-            bail!("no vault at {}; `start` the desktop with AGENT_DESK_VAULT set to yours", notes().display());
+        let notes = notes();
+        if !notes.is_dir() {
+            bail!("no vault at {}; `start` the desktop with AGENT_DESK_VAULT set to yours", notes.display());
         }
         private_dir(&state)?;
-        let scratch = state.join("vault"); // only to bootstrap the profile
-        fs::create_dir_all(scratch.join(".obsidian"))?;
-        let profile = state.join("obsidian");
-        fs::create_dir_all(&profile)?;
-        let profile_config = profile.join("obsidian.json");
-        let mut settings = if profile_config.exists() { read_json(&profile_config)? } else { json!({}) };
-        if !settings.is_object() {
-            settings = json!({});
+        if self.owned_obsidian().is_empty() {
+            let plugin = plugin.unwrap_or_default();
+            let paths = [&self.root, &state, &notes, &plugin].map(|p| p.display().to_string());
+            return Ok(["/proc/self/exe".to_owned(), PREPARE.to_owned()].into_iter().chain(paths).collect());
         }
-        let notes = notes();
-        let mut ids = BTreeMap::new();
-        {
-            let vaults = settings.as_object_mut().unwrap().entry("vaults").or_insert_with(|| json!({}));
-            for vault in [&scratch, &notes] {
-                let id = hex(&Sha256::digest(vault.display().to_string().as_bytes()))[..16].to_owned();
-                if let Some(map) = vaults.as_object_mut() {
-                    map.entry(id.clone())
-                        .or_insert_with(|| json!({"path": vault.display().to_string(), "ts": (epoch() * 1000.0) as i64}));
-                }
-                ids.insert(vault.clone(), id);
-            }
-        }
-        settings["cli"] = true.into();
-        settings["updateDisabled"] = true.into();
-        write_json(&profile_config, &settings)?;
-        let config = notes.join(agent_config(&self.root));
-        let running = !self.owned_obsidian().is_empty();
-        if !running {
-            // The real settings, theme, snippets, hotkeys and plugins as they are now;
-            // workspace stays the agent's own. Symlinked dev plugins are copied so
-            // their data.json writes stay here.
-            let real = notes.join(".obsidian");
-            fs::create_dir_all(&config)?;
-            if real.is_dir() {
-                copy_tree(&real, &config)?;
-            }
-        }
+        // Handing the vault to a scratch Obsidian would open it without the override.
+        self.loaded_obsidian()?;
         if let Some(plugin) = &plugin {
-            install_plugin(plugin, &config, &state, &notes)?;
+            install_plugin(plugin, &notes.join(agent_config(&self.root)), &state, &notes)?;
         }
-        if !running {
-            self.obsidian_override(&profile, &scratch, &ids[&notes])?;
-        }
-        Ok(Self::obsidian_args(&profile, &notes))
+        Ok(obsidian_args(&state.join("obsidian"), &notes))
     }
 
     pub(super) fn reload_plugin(&mut self, args: &[String]) -> Result<Value> {
         // The edit-build-test loop without a restart: copy the build again and
         // turn the plugin off and on in the running private Obsidian.
-        let owners = self.owned_obsidian();
-        if owners.is_empty() {
-            bail!("no private Obsidian is running; start it with `agent-desk obsidian`");
-        }
+        let owners = self.loaded_obsidian()?;
         let plugin =
             plugin_dir(args, "obsidian-reload", &session_state(&self.root))?.ok_or_else(|| anyhow!("no plugin to reload; pass --plugin-dir PATH"))?;
         let build = install_plugin(&plugin, &notes().join(agent_config(&self.root)), &session_state(&self.root), &notes())?;
@@ -220,79 +170,146 @@ impl Desktop {
             "(async () => {{ const p = app.plugins; await p.disablePlugin({id:?}); await p.loadManifests(); await p.enablePlugin({id:?}); \
              return p.plugins[{id:?}] ? 'loaded ' + p.plugins[{id:?}].manifest.version : 'not loaded'; }})()"
         );
-        let output = self.obsidian_cli(&["eval".into(), format!("code={code}")], &notes(), &owners)?;
+        let output = self.obsidian_cli(&["eval".into(), format!("code={code}")], &owners)?;
         if !output.contains("loaded ") || output.contains("not loaded") {
             bail!("{id} did not load after the reload: {}", output.trim());
         }
         Ok(json!({"ok": true, "id": id, "output": format!("reloaded {id}: {}\n", output.trim().trim_start_matches("=> "))}))
     }
+}
 
-    pub(super) fn obsidian_args(profile: &Path, vault: &Path) -> Vec<String> {
-        strings(&[
-            "obsidian",
-            &format!("--user-data-dir={}", profile.display()),
-            "--ozone-platform=wayland",
-            "--enable-features=UseOzonePlatform",
-            "--force-renderer-accessibility",
-            &vault.display().to_string(),
-        ])
+/// What `obsidian` starts as: bring the profile, the vault's own config folder and the plugin up to
+/// date, then become Obsidian. In a process of its own, since the scratch launches take seconds and
+/// nothing else, a pause included, would be answered meanwhile.
+pub const PREPARE: &str = "_obsidian";
+
+/// Is this process still at it? Its command line is empty for a moment after it starts.
+pub fn preparing(pid: i64) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.is_empty() || c.split(|b| *b == 0).nth(1) == Some(PREPARE.as_bytes()))
+}
+
+pub fn prepare(argv: &[String]) -> Result<()> {
+    let [_, root, state, notes, plugin] = argv else { bail!("this command is agent-desk's own") };
+    let (root, state, notes) = (Path::new(root), Path::new(state), Path::new(notes));
+    let scratch = state.join("vault"); // only to bootstrap the profile
+    fs::create_dir_all(scratch.join(".obsidian"))?;
+    let profile = state.join("obsidian");
+    fs::create_dir_all(&profile)?;
+    let profile_config = profile.join("obsidian.json");
+    let mut settings = if profile_config.exists() { read_json(&profile_config)? } else { json!({}) };
+    if !settings.is_object() {
+        settings = json!({});
     }
+    let id = |vault: &Path| hex(&Sha256::digest(vault.display().to_string().as_bytes()))[..16].to_owned();
+    if let Some(vaults) = settings.as_object_mut().unwrap().entry("vaults").or_insert_with(|| json!({})).as_object_mut() {
+        for vault in [scratch.as_path(), notes] {
+            vaults.entry(id(vault)).or_insert_with(|| json!({"path": vault.display().to_string(), "ts": (epoch() * 1000.0) as i64}));
+        }
+    }
+    settings["cli"] = true.into();
+    settings["updateDisabled"] = true.into();
+    write_json(&profile_config, &settings)?;
+    // The real settings, theme, snippets, hotkeys and plugins as they are now; workspace stays the
+    // agent's own. Symlinked dev plugins are copied so their data.json writes stay here.
+    let (real, config) = (notes.join(".obsidian"), notes.join(agent_config(root)));
+    fs::create_dir_all(&config)?;
+    if real.is_dir() {
+        copy_tree(&real, &config)?;
+    }
+    if !plugin.is_empty() {
+        install_plugin(Path::new(plugin), &config, state, notes)?;
+    }
+    override_config(&profile, &scratch, &id(notes), &agent_config(root))?;
+    let args = obsidian_args(&profile, notes);
+    Err(Command::new(&args[0]).args(&args[1..]).exec().into())
+}
 
-    /// Make sure the vault's per-device config folder and plugin trust are in the
-    /// profile's localStorage before the vault opens: without them Obsidian uses (and
-    /// writes) the real .obsidian. Checked from the scratch vault on every launch
-    /// (~4 s); written only when missing, then read back by a fresh process, since a
-    /// killed renderer loses unflushed localStorage.
-    pub(super) fn obsidian_override(&mut self, profile: &Path, scratch: &Path, notes_id: &str) -> Result<()> {
-        let keys = [(format!("{notes_id}-config"), agent_config(&self.root)), (format!("enable-plugin-{notes_id}"), "true".to_owned())];
-        let read = format!(
-            "JSON.stringify([{}])",
-            keys.iter().map(|(k, _)| format!("localStorage.getItem({})", Value::from(k.clone()))).collect::<Vec<_>>().join(",")
-        );
-        let write: String = keys
-            .iter()
-            .map(|(k, v)| format!("localStorage.setItem({},{});", Value::from(k.clone()), Value::from(v.clone())))
-            .collect();
-        let expected: Vec<Value> = keys.iter().map(|(_, v)| Value::from(v.clone())).collect();
-        for attempt in ["check", "write", "verify"] {
-            let env = self.app_env();
-            let idx = self.spawn(&Self::obsidian_args(profile, scratch), &env, "app")?;
-            let pid = self.procs.get(idx)?.pid();
-            let mut result = Ok(false);
-            let mut output = String::new();
-            let deadline = monotonic() + 25.0;
-            while monotonic() < deadline {
-                let code = format!("code={}{read}", if attempt == "write" { write.as_str() } else { "" });
-                match self.obsidian_cli(&strings(&["eval", &code]), scratch, &[pid]) {
-                    Ok(out) => {
-                        output = out;
-                        break;
-                    }
-                    Err(_) => sleep(0.5),
+fn obsidian_args(profile: &Path, vault: &Path) -> Vec<String> {
+    strings(&[
+        "obsidian",
+        &format!("--user-data-dir={}", profile.display()),
+        "--ozone-platform=wayland",
+        "--enable-features=UseOzonePlatform",
+        "--force-renderer-accessibility",
+        &vault.display().to_string(),
+    ])
+}
+
+/// Make sure the vault's per-device config folder and plugin trust are in the profile's
+/// localStorage before the vault opens: without them Obsidian uses (and writes) the real
+/// .obsidian. Checked from the scratch vault on every launch (about 1 s); written only when
+/// missing, then read back by a fresh process, since a killed renderer loses unflushed localStorage.
+fn override_config(profile: &Path, scratch: &Path, notes_id: &str, config: &str) -> Result<()> {
+    let keys = [(format!("{notes_id}-config"), config), (format!("enable-plugin-{notes_id}"), "true")].map(|(k, v)| (Value::from(k), Value::from(v)));
+    let read = format!("JSON.stringify([{}])", keys.iter().map(|(k, _)| format!("localStorage.getItem({k})")).collect::<Vec<_>>().join(","));
+    let write: String = keys.iter().map(|(k, v)| format!("localStorage.setItem({k},{v});")).collect();
+    let expected = Value::from_iter(keys.iter().map(|(_, v)| v.clone()));
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default());
+    let group = [std::process::id() as i32]; // the scratch Obsidian stays in this one
+    for attempt in ["check", "write", "verify"] {
+        let args = obsidian_args(profile, scratch);
+        let mut app = Command::new(&args[0]).args(&args[1..]).spawn().map_err(|e| anyhow!("obsidian: {e}"))?;
+        let eval = |code: &str| ask_obsidian(&runtime, &["eval".into(), format!("code={code}")], scratch, &group);
+        let code = if attempt == "write" { format!("{write}{read}") } else { read.clone() };
+        let deadline = monotonic() + 25.0;
+        let output = loop {
+            match eval(&code) {
+                Ok(output) => break output,
+                Err(_) if monotonic() < deadline && matches!(app.try_wait(), Ok(None)) => sleep(0.1),
+                Err(e) => {
+                    let _ = app.kill();
+                    bail!("the scratch Obsidian that sets the vault's config folder did not start: {e}");
                 }
             }
-            let parsed: Option<Value> = serde_json::from_str(output.strip_prefix("=> ").unwrap_or(&output)).ok();
-            let ok = parsed.as_ref().and_then(Value::as_array).is_some_and(|a| *a == expected);
-            // river 0.5.2 crashes when a window closes before it was drawn (patches/river), and
-            // Reach lists one earlier than that. Two animation frames mean the first was drawn.
-            let drawn = "code=new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => r('drawn'), 150))))";
-            let _ = self.obsidian_cli(&strings(&["eval", drawn]), scratch, &[pid]);
-            // a clean quit flushes localStorage to disk
-            let _ = self.obsidian_cli(&strings(&["eval", "code=window.close()"]), scratch, &[pid]);
-            if !self.procs.get(idx)?.wait(10.0) {
-                result = Err(anyhow!("scratch Obsidian did not quit; see app.log"));
+        };
+        let ok = serde_json::from_str::<Value>(output.strip_prefix("=> ").unwrap_or(&output)).is_ok_and(|v| v == expected);
+        // river 0.5.2 crashes when a window closes before it was drawn (patches/river), and Reach
+        // lists one earlier than that. Two animation frames mean the first was drawn.
+        let _ = eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => r('drawn'), 150))))");
+        let _ = eval("window.close()"); // a clean quit flushes localStorage to disk
+        let quit = monotonic() + 10.0;
+        while matches!(app.try_wait(), Ok(None)) {
+            if monotonic() > quit {
+                let _ = app.kill();
+                bail!("the scratch Obsidian did not quit");
             }
-            self.procs.terminate(Some(idx));
-            result?;
-            if ok && attempt != "write" {
-                return Ok(());
-            }
-            if !ok && attempt != "check" {
-                bail!("private Obsidian config override failed to {attempt}: {output:?}");
-            }
+            sleep(0.02);
         }
-        Ok(())
+        if ok && attempt != "write" {
+            return Ok(());
+        }
+        if !ok && attempt != "check" {
+            bail!("private Obsidian config override failed to {attempt}: {output:?}");
+        }
     }
+    Ok(())
+}
+
+/// One command to the CLI of an Obsidian whose process group is one of OWNERS.
+fn ask_obsidian(runtime: &Path, args: &[String], cwd: &Path, owners: &[i32]) -> Result<String> {
+    let mut cli =
+        UnixStream::connect(runtime.join(".obsidian-cli.sock")).map_err(|e| anyhow!("the private Obsidian doesn't answer its CLI yet: {e}"))?;
+    cli.set_read_timeout(Some(Duration::from_secs(15)))?;
+    cli.set_write_timeout(Some(Duration::from_secs(15)))?;
+    let (peer, uid) = peer_cred(cli.as_raw_fd())?;
+    // Electron rewrites its process title/environment memory, so /proc/PID/environ
+    // is not a reliable instance identity.
+    if uid != unsafe { libc::getuid() } || !owners.contains(&unsafe { libc::getpgid(peer) }) {
+        bail!("Obsidian CLI peer is not an owned private-session process");
+    }
+    let msg = json!({"argv": args, "tty": false, "cwd": cwd.display().to_string()});
+    cli.write_all(format!("{msg}\n").as_bytes())?;
+    const MOST: u64 = 1024 * 1024;
+    let mut output = Vec::new();
+    cli.take(MOST + 1).read_to_end(&mut output)?;
+    if output.len() as u64 > MOST {
+        bail!("Obsidian CLI output exceeds 1 MiB");
+    }
+    let output = String::from_utf8(output)?;
+    if ["Error:", "Command line interface is not enabled.", "Vault not found."].iter().any(|p| output.starts_with(p)) {
+        bail!("{}", output.trim());
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

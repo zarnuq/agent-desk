@@ -226,7 +226,7 @@ pub fn not_running(error: &anyhow::Error) -> bool {
 
 /// One request to the supervisor. Errors from the supervisor become this error's text.
 pub fn request_at(root: &Path, command: &str, args: &[String]) -> Result<Value> {
-    request_within(root, command, args, 90.0) // first `obsidian` bootstraps a profile
+    request_within(root, command, args, 90.0) // a big copy or a slow app may take its time
 }
 
 /// `request_at` that gives up on a busy supervisor after `timeout` seconds.

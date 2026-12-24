@@ -36,10 +36,10 @@ mod serve;
 mod windows;
 
 pub use boot::{host_env, init};
+pub use obsidian::{prepare, preparing, PREPARE};
 pub use serve::serve;
 
 use claim::Claim;
-use obsidian::*;
 use opening::{opener_env, shim_dir};
 use procs::{Proc, Procs};
 use windows::current_desktop;
@@ -297,11 +297,8 @@ impl Desktop {
                 if args.is_empty() {
                     bail!("obsidian-cli requires a command");
                 }
-                let owners = self.owned_obsidian();
-                if owners.is_empty() {
-                    bail!("no private Obsidian is running; start it with `agent-desk obsidian`");
-                }
-                Ok(json!({"ok": true, "output": self.obsidian_cli(args, &notes(), &owners)?}))
+                let owners = self.loaded_obsidian()?;
+                Ok(json!({"ok": true, "output": self.obsidian_cli(args, &owners)?}))
             }
             "controls" | "press" | "fill" => self.controls(command, args),
             "text" => self.terminal_text(args),

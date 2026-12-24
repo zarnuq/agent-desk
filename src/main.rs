@@ -39,6 +39,7 @@ fn main() {
     }
     let code = match argv.first().map(String::as_str) {
         Some("_serve" | "_init") => internal(&argv).map(|()| 0),
+        Some(desktop::PREPARE) => desktop::prepare(&argv).map(|()| 0),
         _ => run(argv),
     };
     match code {
@@ -260,13 +261,10 @@ fn launch(name: &str, p: &Parsed) -> Result<()> {
     let timeout = p.seconds("--timeout", 20.0)?;
     // `run` waits for a NEW window: one already open (another kitty) isn't the
     // one it launched. obsidian matches any, since a running one takes the launch.
-    let before: Vec<i64> = match (wait, name) {
-        (Some(_), "run") => connected(request("windows", &[]))?["windows"]
-            .as_array()
-            .map(|ws| ws.iter().filter_map(|w| w["id"].as_i64()).collect())
-            .unwrap_or_default(),
-        _ => Vec::new(),
+    let windows = || -> Result<Vec<i64>> {
+        Ok(connected(request("windows", &[]))?["windows"].as_array().into_iter().flatten().filter_map(|w| w["id"].as_i64()).collect())
     };
+    let mut before = if wait.is_some() && name == "run" { windows()? } else { Vec::new() };
     let args = if name == "run" {
         let options = ["--throwaway", "--offline"].into_iter().filter(|f| p.flag(f)).chain(["--"]);
         options.map(str::to_owned).chain(p.rest.iter().cloned()).collect()
@@ -275,6 +273,18 @@ fn launch(name: &str, p: &Parsed) -> Result<()> {
     };
     let result = connected(request(name, &args))?;
     let pid = result["pid"].as_i64().ok_or_else(|| anyhow!("no pid in the reply"))?;
+    if name == "obsidian" {
+        // Those listed while it still prepares are the scratch vault's.
+        loop {
+            let scratch = windows()?;
+            if !desktop::preparing(pid) {
+                break;
+            }
+            before = scratch;
+            sleep(0.05);
+        }
+        waits::check_started(pid)?;
+    }
     match wait {
         Some(text) => println!("{pid} {}", wait_window(text, false, timeout, Some(pid), &before)?["id"]),
         None => println!("{pid}"),

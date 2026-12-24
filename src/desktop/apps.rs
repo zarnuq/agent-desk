@@ -31,7 +31,8 @@ impl Desktop {
         if argv.is_empty() {
             bail!("run requires a command");
         }
-        let program = argv[0].clone(); // not the bwrap a throwaway runs in
+        // Not the bwrap a throwaway runs in, or what prepares Obsidian.
+        let program = if command == "obsidian" { command.to_owned() } else { argv[0].clone() };
         let env = self.app_env();
         // The caller's directory, as a shell would; one that is gone would stop
         // sandboxed apps from starting at all.
