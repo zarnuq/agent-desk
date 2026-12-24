@@ -211,16 +211,25 @@ impl Rfb {
         if !(0..self.width as i64).contains(&x) || !(0..self.height as i64).contains(&y) {
             bail!("pointer must be inside {}x{}", self.width, self.height);
         }
+        let moves = buttons.is_none() && (x, y) == (self.x as i64, self.y as i64);
         self.x = x as u16;
         self.y = y as u16;
         if let Some(b) = buttons {
             self.buttons = b;
         }
-        let [xh, xl] = self.x.to_be_bytes();
-        let [yh, yl] = self.y.to_be_bytes();
-        self.sock.write_all(&[5, self.buttons, xh, xl, yh, yl])?;
+        if moves {
+            // WayVNC takes the pointer to be at 0 0 at first, which it isn't, and drops a move there.
+            // So come from the pixel beside it.
+            self.send_pointer(if x > 0 { self.x - 1 } else { self.x + 1 }, self.y)?;
+        }
+        self.send_pointer(self.x, self.y)?;
         self.last_input = monotonic();
         Ok(())
+    }
+
+    fn send_pointer(&mut self, x: u16, y: u16) -> Result<()> {
+        let ([xh, xl], [yh, yl]) = (x.to_be_bytes(), y.to_be_bytes());
+        Ok(self.sock.write_all(&[5, self.buttons, xh, xl, yh, yl])?)
     }
 
     pub fn release(&mut self) -> Result<()> {

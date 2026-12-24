@@ -17,9 +17,9 @@ pub struct Frame {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<Color32>,
-    /// Union of regions changed since the UI last uploaded: x0, y0, x1, y1.
+    /// Box around what changed since the UI last uploaded: x0, y0, x1, y1.
     pub dirty: Option<[usize; 4]>,
-    /// How many pixels those regions cover, without the space between them.
+    /// The size of the boxes around what changed in each update, added up.
     pub area: usize,
     /// The size changed (or a new connection began): upload the whole image.
     pub resized: bool,
@@ -320,15 +320,22 @@ fn reset(shared: &Shared, width: usize, height: usize) {
 fn blit(shared: &Shared, data: &[u8], x: usize, y: usize, w: usize, h: usize) {
     let mut f = shared.frame.lock().unwrap();
     let stride = f.width;
+    let mut changed: Option<[usize; 4]> = None;
     for row in 0..h {
         let src = &data[row * w * 4..(row + 1) * w * 4];
         let dst = &mut f.pixels[(y + row) * stride + x..(y + row) * stride + x + w];
-        for (px, c) in dst.iter_mut().zip(src.chunks_exact(4)) {
-            *px = Color32::from_rgb(c[0], c[1], c[2]);
+        for (i, (px, c)) in dst.iter_mut().zip(src.chunks_exact(4)).enumerate() {
+            let new = Color32::from_rgb(c[0], c[1], c[2]);
+            if *px != new {
+                *px = new;
+                let [a, b, c, _] = changed.unwrap_or([x + i, y + row, 0, 0]);
+                changed = Some([a.min(x + i), b, c.max(x + i + 1), y + row + 1]);
+            }
         }
     }
-    f.area += w * h;
-    let (x1, y1) = (x + w, y + h);
+    // Much is sent again unchanged: all of it to a new viewer, twice.
+    let Some([x, y, x1, y1]) = changed else { return };
+    f.area += (x1 - x) * (y1 - y);
     f.dirty = Some(match f.dirty {
         Some([a, b, c, d]) => [a.min(x), b.min(y), c.max(x1), d.max(y1)],
         None => [x, y, x1, y1],
@@ -378,6 +385,7 @@ mod tests {
         });
         let shared = Shared::new();
         let result = session(&dir, &shared, &|| {});
+        *shared.writer.lock().unwrap() = None; // hangs up, or the server waits out its timeout
         let request = server.join().unwrap();
         let _ = std::fs::remove_file(&dir);
         (result, request)
@@ -389,6 +397,25 @@ mod tests {
         let r = request.expect("a request after the resize");
         assert_eq!(r[0..2], [3, 0], "non-incremental");
         assert_eq!(r[6..10], [3, 32, 2, 88], "800x600");
+    }
+
+    #[test]
+    fn only_what_differs_counts_as_changed() {
+        let shared = Shared::new();
+        reset(&shared, 100, 50);
+        let mut data = vec![0; 60 * 40 * 4];
+        blit(&shared, &data, 10, 5, 60, 40);
+        let seen = || {
+            let f = shared.frame.lock().unwrap();
+            (f.area, f.dirty)
+        };
+        assert_eq!(seen(), (0, None), "the same again");
+        for (x, y) in [(3, 2), (8, 7), (1, 4)] {
+            data[(y * 60 + x) * 4 + 1] = 200;
+        }
+        blit(&shared, &data, 10, 5, 60, 40);
+        assert_eq!(seen(), (8 * 6, Some([11, 7, 19, 13])));
+        assert_eq!(shared.frame.lock().unwrap().pixels[7 * 100 + 13], Color32::from_rgb(0, 200, 0));
     }
 
     #[test]

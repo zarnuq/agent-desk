@@ -54,8 +54,25 @@ impl Drop for Stream {
     }
 }
 
+/// The screen from before a step until it has settled after it.
+pub struct Settling(Stream);
+
+impl Settling {
+    pub fn begin(root: &Path) -> Result<Self> {
+        Ok(Self(Stream::open(root, monotonic() + 1.0)?))
+    }
+
+    /// Call it right after the step. Without a change, as long as an app may take to react.
+    pub fn end(self) -> Result<bool> {
+        let now = monotonic();
+        self.0.settle(now + REACTION, 0.0, now + 2.0)
+    }
+}
+
 impl Stream {
-    /// Connected, with a first whole frame.
+    /// Connected, with the screen as it is now. The first frame WayVNC sends is blank or what its
+    /// last viewer got, and the current one follows at once; taken for a change, it would look as
+    /// though the app had reacted.
     fn open(root: &Path, until: f64) -> Result<Self> {
         let (tx, updates) = mpsc::channel();
         let shared = rfb::Shared::new();
@@ -77,6 +94,8 @@ impl Stream {
                 bail!("no frame from the agent desktop");
             }
         }
+        stream.wait(monotonic() + 0.05)?;
+        stream.moved();
         Ok(stream)
     }
 
@@ -99,6 +118,26 @@ impl Stream {
         frame.area = 0;
         let bytes: Vec<u8> = frame.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
         RgbImage::from_raw(frame.width as u32, frame.height as u32, bytes).ok_or_else(|| anyhow!("bad frame"))
+    }
+
+    /// Wait until nothing moves any more, but not past `until`. An app gets until `react_by` to begin,
+    /// and one with a window until `draws_by` to show more than black. Did it settle?
+    fn settle(&self, react_by: f64, draws_by: f64, until: f64) -> Result<bool> {
+        let mut reacted = self.moved();
+        let mut last_change = monotonic();
+        loop {
+            let mut still = if reacted { last_change + QUIET } else { react_by.max(last_change + QUIET) };
+            if still < draws_by && self.blank() {
+                still = draws_by;
+            }
+            if !self.wait(still.min(until))? {
+                return Ok(still <= until);
+            }
+            if self.moved() {
+                reacted = true;
+                last_change = monotonic();
+            }
+        }
     }
 
     /// Did more than a caret change since this was last asked?
@@ -124,29 +163,13 @@ pub fn look(root: &Path, whole: bool, timeout: f64, since_input: f64, windows: b
     let until = start + timeout;
     let before = image::open(root.join(MEMORY)).ok().map(|i| i.to_rgb8());
     let stream = Stream::open(root, start + timeout.max(3.0))?;
-    stream.moved(); // the first frame is where this starts, not a change
     let changed = |now: &RgbImage| match &before {
         Some(b) if b.dimensions() == now.dimensions() => changed_box(b, now, LEVEL),
         _ => Some([0, 0, now.width(), now.height()]),
     };
-    let react_by = start + REACTION - since_input;
-    let mut reacted = false;
-    let mut last_change = monotonic();
     let known_black = before.as_ref().is_some_and(|b| b.pixels().filter(|p| p.0 != [0, 0, 0]).nth(24 * 24).is_none());
     let draws_by = if windows && !known_black { start + FIRST_DRAWING } else { 0.0 };
-    let settled = loop {
-        let mut still = if reacted { last_change + QUIET } else { react_by.max(last_change + QUIET) };
-        if still < draws_by && stream.blank() {
-            still = draws_by;
-        }
-        if !stream.wait(still.min(until))? {
-            break still <= until;
-        }
-        if stream.moved() {
-            reacted = true;
-            last_change = monotonic();
-        }
-    };
+    let settled = stream.settle(start + REACTION - since_input, draws_by, until)?;
     let now = stream.image()?;
     let change = changed(&now);
     let (w, h) = now.dimensions();
@@ -166,9 +189,6 @@ pub fn moved_since(root: &Path, x: i64, y: i64) -> Result<bool> {
     const HALF: i64 = 24;
     let Ok(before) = image::open(root.join(MEMORY)).map(|i| i.to_rgb8()) else { return Ok(false) };
     let stream = Stream::open(root, monotonic() + 3.0)?;
-    // The first frame can be the one its last viewer got; the current one follows at once.
-    let until = monotonic() + 0.3;
-    while stream.wait((monotonic() + 0.08).min(until))? {}
     let now = stream.image()?;
     if before.dimensions() != now.dimensions() {
         return Ok(true);
@@ -195,7 +215,7 @@ pub fn remember(root: &Path, frame: &RgbImage) -> Result<()> {
     saved
 }
 
-/// PNG for reading back at once: fast over small.
+/// As the kind its name asks for; PNG for reading back at once: fast over small.
 pub fn save(image: &RgbImage, scale: f64, path: &PathBuf) -> Result<(u32, u32)> {
     let size = |v: u32| ((v as f64 * scale).round() as u32).max(1);
     let scaled;
@@ -205,6 +225,10 @@ pub fn save(image: &RgbImage, scale: f64, path: &PathBuf) -> Result<(u32, u32)> 
         scaled = imageops::resize(image, size(image.width()), size(image.height()), imageops::FilterType::Triangle);
         &scaled
     };
+    if path.extension().is_some_and(|e| !e.eq_ignore_ascii_case("png")) {
+        image.save(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+        return Ok(image.dimensions());
+    }
     let file = BufWriter::new(fs::File::create(path).map_err(|e| anyhow!("{}: {e}", path.display()))?);
     image.write_with_encoder(PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub))?;
     Ok(image.dimensions())

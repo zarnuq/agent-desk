@@ -139,6 +139,8 @@ shows as "you".
 
 ## Input
 
+- WayVNC drops the first move of a fresh desktop when it goes to 0 0, where it thinks the pointer is.
+  So `Rfb::pointer` comes to its last position from the pixel beside it.
 - Text that a US keyboard has goes as real keys over RFB, a millisecond apart (3 ms for X11
   windows). Any other text goes through `wtype`, since WayVNC drops keysyms outside its US keymap,
   and on its standard input, since `/proc` shows arguments to every user. X11 windows get no such
@@ -161,10 +163,10 @@ shows as "you".
   same 0700 directory, so this adds no exposure.
 - `view` starts the pane with `setsid -f`, so stopping a desktop doesn't close it.
 - Hidden tabs ask WayVNC for no frames.
-- On an empty desktop Reach leaves the focus where it was, so a hidden pane still gets keys and draws
-  no frame to see them in. It lets go of what is held and drops them.
-- WayVNC outlives a supervisor that was killed. The pane hangs up whenever `supervisor.json` changes,
-  or it would go on showing and driving the old desktop.
+- On an empty desktop Reach leaves the focus where it was, so a hidden pane still gets keys and
+  draws no frame to see them in. It lets go of what is held and drops them.
+- WayVNC outlives a supervisor that was killed. The pane hangs up whenever `supervisor.json`
+  changes, or it would go on showing and driving the old desktop.
 - A plain `pane` launch with one already open asks for no tab when the session is `main`, so
   the app launcher doesn't pull you off the tab you are on.
 
