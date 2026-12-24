@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -28,8 +29,15 @@ const CHECKS: &[&str] = &["check box", "toggle button", "check menu item", "swit
 const ALWAYS: &[&str] = &["clipboard.", "selection.", "link.", "menu.", "text.", "window.", "default.", "listitem.scroll-to"];
 /// On top of the browser's list: a file manager or an editor loses data in these words.
 const LOSES: &[&str] = &[
-    "trash", "don't save", "don’t save", "dont save", "without saving", "overwrite", "replace", "format", "reset", "revert", "uninstall",
+    "trash", "don't save", "don’t save", "dont save", "without saving", "overwrite", "replace", "reset", "revert", "uninstall", "format disk",
+    "format partition", "format volume", "format drive", "format device", "format card", "format usb",
 ];
+/// And in a dialog's question.
+const WARNS: &[&str] = &["lost", "lose", "undone"];
+/// The answers to such a question that lose nothing, by their first word.
+const SAFE: &[&str] = &["no", "cancel", "keep", "save", "help", "skip", "rename", "back", "details"];
+/// These open a dialog or a menu.
+const HARMLESS: &[&str] = &["find & replace", "find and replace", "search and replace"];
 
 /// The names of AT-SPI's roles by number, as libatspi gives them.
 const ROLES: &[&str] = &[
@@ -116,12 +124,50 @@ impl Node {
 /// changed name gives away; telling rows apart needs their text in refs.
 type Id = (i64, Node);
 
+#[derive(Default)]
+struct Window {
+    id: Option<Id>,
+    title: String,
+    /// The one in front.
+    front: bool,
+    /// The text of a dialog.
+    says: String,
+    /// That is a question about losing something.
+    warns: bool,
+}
+
+impl Window {
+    /// Window I of an app, with WINDOW the window of each of SEEN.
+    fn read(pid: i64, seen: &[Seen], window: &[usize], i: usize) -> Window {
+        let w = &seen[i];
+        let title = squeeze(&w.name);
+        let here = || (0..seen.len()).filter(|&n| window[n] == i).map(|n| &seen[n]);
+        let mut says: Vec<String> = Vec::new();
+        if matches!(w.role.as_str(), "alert" | "dialog") {
+            let bare = |s: &str| s.trim_end_matches(':').to_owned();
+            let named: HashSet<String> = here().filter_map(|s| s.control.as_ref()).map(|c| bare(&c.name)).collect();
+            for text in here().filter(|s| s.role == "label").map(|s| squeeze(&s.name)) {
+                if !text.is_empty() && text != title && !named.contains(&bare(&text)) && !says.contains(&text) {
+                    says.push(text);
+                }
+            }
+        }
+        let says = cut(&says.join(" "), 300).to_owned();
+        let answers = here().filter_map(|s| s.control.as_ref()).filter(|c| c.role == "button" && !matches!(c.name.as_str(), "" | "Close")).count();
+        let warns = answers > 1 && (risky(&says) || has_word(&says, LOSES) || has_word(&says, WARNS));
+        Window { id: Some((pid, w.node.clone())), title, front: w.is(State::Active), says, warns }
+    }
+
+    fn said(&self) -> String {
+        if self.says.is_empty() { String::new() } else { format!(" {}", quote(&self.says)) }
+    }
+}
+
 #[derive(Clone)]
 struct Control {
     id: Id,
     app: String,
-    /// The title of the window it is in, and whether that is the one in front.
-    window: (String, bool),
+    window: Rc<Window>,
     role: String,
     name: String,
     value: Option<String>,
@@ -138,6 +184,15 @@ impl Control {
 
     fn takes_a_value(&self) -> bool {
         self.is("editable") || self.chooses || CHECKS.contains(&self.role.as_str()) || matches!(self.role.as_str(), "spin button" | "slider")
+    }
+
+    /// Pressing it may lose data. "Format" alone is a disk tool's button or an editor's menu.
+    fn may_lose(&self) -> bool {
+        let name = self.name.to_lowercase();
+        let yes = self.window.warns && self.role == "button" && !name.split([' ', ',']).next().is_some_and(|w| SAFE.contains(&w));
+        self.role != "menu"
+            && !HARMLESS.iter().any(|h| name.contains(h))
+            && (yes || risky(&name) || has_word(&name, LOSES) || name.trim_end_matches(['.', '…']) == "format")
     }
 
     fn label(&self) -> String {
@@ -189,6 +244,22 @@ struct App {
     root: Node,
 }
 
+/// LibreOffice's combo box is a box around a field and a button, and only the button has the name.
+fn name_inner_fields(seen: &mut [Seen]) {
+    let named: HashMap<usize, String> = seen
+        .iter()
+        .filter(|s| s.role == "combo box" && !s.has(SELECTION) && seen.get(s.parent).is_some_and(|p| p.role == "combo box"))
+        .filter_map(|s| Some((s.parent, s.control.as_ref()?.name.clone())))
+        .collect();
+    for s in seen.iter_mut().filter(|s| s.is(State::Editable)) {
+        if let (Some(c), Some(name)) = (&mut s.control, named.get(&s.parent))
+            && c.name.is_empty()
+        {
+            c.name = name.clone();
+        }
+    }
+}
+
 /// One look at the apps on the bus.
 struct Desk {
     bus: Bus,
@@ -199,8 +270,8 @@ struct Desk {
     silent: Vec<(i64, String)>,
     /// Something was left out: too many controls, or too slow an app.
     cut: bool,
-    /// The windows the last `controls` saw: title, in front.
-    windows: Vec<(String, bool)>,
+    /// The windows the last `controls` saw.
+    windows: Vec<Rc<Window>>,
     until: f64,
 }
 
@@ -409,7 +480,7 @@ impl Desk {
                 calls.push(s.node.call(TEXT, "GetText", vec![Arg::I(0), Arg::I(got[2].as_i64().unwrap_or(0).min(200) as i32)]));
             }
             let description = got[3].as_str().unwrap_or_default().to_owned();
-            if (s.name.is_empty() && description.is_empty()) || s.role == "combo box" {
+            if s.name.is_empty() || s.role == "combo box" {
                 unnamed.push(i);
             }
             plan.push((i, actions as usize, number.then(|| got[1].as_f64()).flatten(), reads, description));
@@ -435,7 +506,7 @@ impl Desk {
             let value = number.map(number_text).or(text).or(chosen.remove(&i));
             // GTK 3 calls a drop-down by what is chosen in it.
             let own = if value.as_ref() == Some(&s.name) && !label.is_empty() { &label } else { &s.name };
-            let name = squeeze([own, &description, &label].into_iter().find(|n| !n.is_empty()).unwrap_or(&label));
+            let name = squeeze([own, &label, &description].into_iter().find(|n| !n.is_empty()).unwrap_or(&label));
             let chooses = combos.contains(&i);
             let id = (app.pid, s.node.clone());
             seen[i].control = Some(Control { id, app: app.name.clone(), window: Default::default(), role: seen[i].role.clone(), name, value, states, actions, chooses });
@@ -485,8 +556,9 @@ impl Desk {
         let mut left = MAX_NODES;
         for a in std::mem::take(&mut self.apps) {
             if app.is_none_or(|want| a.name.to_lowercase().contains(&want.to_lowercase())) && left > 0 {
-                let seen = self.walk(&a, true, MAX_DEPTH, false, left)?;
+                let mut seen = self.walk(&a, true, MAX_DEPTH, false, left)?;
                 left -= seen.len();
+                name_inner_fields(&mut seen);
                 let mut window: Vec<usize> = Vec::with_capacity(seen.len()); // of each: the child of the app it is under
                 for (i, s) in seen.iter().enumerate() {
                     window.push(match s.parent {
@@ -494,14 +566,15 @@ impl Desk {
                         parent => window[parent],
                     });
                 }
-                self.windows.extend(seen.iter().filter(|s| s.parent == 0).map(|s| (squeeze(&s.name), s.is(State::Active))));
-                let windows: Vec<(String, bool)> = window.iter().map(|&w| (squeeze(&seen[w].name), seen[w].is(State::Active))).collect();
+                let windows: HashMap<usize, Rc<Window>> =
+                    (0..seen.len()).filter(|&i| window[i] == i).map(|i| (i, Rc::new(Window::read(a.pid, &seen, &window, i)))).collect();
+                self.windows.extend((0..seen.len()).filter(|&i| seen[i].parent == 0).map(|i| windows[&i].clone()));
                 let mut here = Vec::new();
-                for (mut s, window) in seen.into_iter().zip(windows) {
-                    here.extend(s.control.take().map(|c| Control { window, ..c }));
+                for (mut s, w) in seen.into_iter().zip(window) {
+                    here.extend(s.control.take().map(|c| Control { window: windows[&w].clone(), ..c }));
                 }
-                here.sort_by_key(|c: &Control| !c.window.1);
-                let front = here.first().is_some_and(|c| c.window.1);
+                here.sort_by_key(|c: &Control| !c.window.front);
+                let front = here.first().is_some_and(|c| c.window.front);
                 found.splice(if front { 0..0 } else { found.len()..found.len() }, here);
             }
             self.apps.push(a);
@@ -588,12 +661,13 @@ pub fn command(address: &str, root: &Path, front: Option<(String, String)>, name
     let (app, confirmed) = (p.value("--app"), p.flag("--confirmed"));
     let mut s = Session { desk: Desk::open(address)?, numbers: Numbers::load(&file), app, confirmed, out: String::new() };
     let found = s.desk.controls(app)?;
+    let windows = s.desk.windows.clone();
     let done = match name {
-        "press" => s.pick(&p.rest[0], &found, |c| !c.actions.is_empty()).and_then(|c| s.press(&c, p.value("--action"))).and_then(|()| s.report(&found)),
+        "press" => s.pick(&p.rest[0], &found, |c| !c.actions.is_empty()).and_then(|c| s.press(&c, p.value("--action"))).and_then(|()| s.report(&found, &windows)),
         "fill" => s.fill_all(&p.rest, &found),
         _ => {
             // An app that shows no controls would go unnoticed behind the ones that do.
-            let mute = front.filter(|(_, title)| app.is_none() && !s.desk.windows.iter().any(|w| w.1 || w.0 == squeeze(title)));
+            let mute = front.filter(|(_, title)| app.is_none() && !s.desk.windows.iter().any(|w| w.front || w.title == squeeze(title)));
             if let Some((id, title)) = mute.filter(|_| !found.is_empty()) {
                 s.say(format!("{id} {}, the window in front, shows none: use look. Behind it:", quote(&title)));
             }
@@ -624,10 +698,11 @@ impl Session<'_> {
         let numbers = self.numbers.give(shown, &self.desk.alive)?;
         let mut last = None;
         for (n, c) in numbers.iter().zip(shown) {
-            if last != Some((c.id.0, &c.window)) {
-                last = Some((c.id.0, &c.window));
-                let several = wanted.iter().any(|w| w.id.0 == c.id.0 && w.window != c.window);
-                self.say(if several { format!("{} {}:", c.app, quote(&c.window.0)) } else { format!("{}:", c.app) });
+            if last != Some(&c.window.id) {
+                last = Some(&c.window.id);
+                let several = wanted.iter().any(|w| w.id.0 == c.id.0 && w.window.id != c.window.id);
+                let title = if several { format!(" {}", quote(&c.window.title)) } else { String::new() };
+                self.say(format!("{}{title}:{}", c.app, c.window.said()));
             }
             self.say(c.line(n));
         }
@@ -658,10 +733,13 @@ impl Session<'_> {
                 Some(c) => Ok(c.clone()),
             };
         }
-        let fold = |s: &str| s.trim_end_matches(':').to_lowercase();
+        // As typed on a keyboard.
+        let plain = |s: &str| s.to_lowercase().replace('’', "'").replace('…', "...");
+        let fold = |s: &str| plain(s).trim_end_matches([':', '.']).to_owned();
         let mut some: Vec<&Control> = found.iter().filter(|c| fold(&c.name) == fold(what)).collect();
-        if some.is_empty() {
-            some = found.iter().filter(|c| c.name.to_lowercase().contains(&what.to_lowercase())).collect();
+        let partly = some.is_empty();
+        if partly {
+            some = found.iter().filter(|c| plain(&c.name).contains(&plain(what))).collect();
         }
         let enabled: Vec<&Control> = some.iter().copied().filter(|c| !c.is("disabled")).collect();
         let mut usable = if enabled.is_empty() { some } else { enabled };
@@ -669,36 +747,42 @@ impl Session<'_> {
             usable.retain(|c| fits(c));
         }
         // Save in the dialog, not the Save in the tool bar behind it.
-        if usable.iter().filter(|c| c.window.1).count() == 1 {
-            usable.retain(|c| c.window.1);
+        if usable.iter().filter(|c| c.window.front).count() == 1 {
+            usable.retain(|c| c.window.front);
         }
+        // "Replace" for a dialog without one is not the "Find and Replace" behind it.
+        let behind = partly && found.iter().any(|c| c.window.front) && !usable.iter().any(|c| c.window.front);
         match usable.as_slice() {
             [] => stop(3, format!("no control named {}; run controls", quote(what))),
-            [one] => Ok((*one).clone()),
+            [one] if !behind => Ok((*one).clone()),
             many => {
                 let shown = &many[..many.len().min(12)];
                 let numbers = self.numbers.give(shown, &self.desk.alive)?;
                 let rows: Vec<String> = numbers.iter().zip(shown).map(|(n, c)| format!("  {} in {}", c.line(n), c.app)).collect();
                 let more = if many.len() > 12 { format!("\n… {} more: controls --find TEXT", many.len() - 12) } else { String::new() };
-                stop(3, format!("{} controls match {}; use a number:\n{}{more}", many.len(), quote(what), rows.join("\n")))
+                let where_ = if behind { "the window in front has none. Behind it " } else { "" };
+                let (controls, match_) = if many.len() == 1 { ("control", "matches") } else { ("controls", "match") };
+                stop(3, format!("{where_}{} {controls} {match_} {}; use a number:\n{}{more}", many.len(), quote(what), rows.join("\n")))
             }
         }
     }
 
     fn guard(&self, c: &Control) -> Result<()> {
-        if !self.confirmed && (risky(&c.name) || has_word(&c.name, LOSES)) {
+        if !self.confirmed && c.may_lose() {
             return stop(
                 4,
                 format!(
-                    "{} may lose data, and files here are the real ones. Tell the person what would be lost; repeat with --confirmed only after they agree.",
-                    c.label()
+                    "{} may lose data, and files here are the real ones.{} Tell the person what would be lost; repeat with --confirmed only after they agree.",
+                    c.label(),
+                    if c.window.warns { format!(" It answers{}.", c.window.said()) } else { String::new() }
                 ),
             );
         }
-        if c.is("disabled") {
-            return stop(3, format!("{} is disabled", c.label()));
-        }
-        Ok(())
+        self.enabled(c)
+    }
+
+    fn enabled(&self, c: &Control) -> Result<()> {
+        if c.is("disabled") { stop(3, format!("{} is disabled", c.label())) } else { Ok(()) }
     }
 
     fn press(&mut self, c: &Control, action: Option<&str>) -> Result<()> {
@@ -733,10 +817,11 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// What a press changed: the controls that are new, different or gone.
-    fn report(&mut self, before: &[Control]) -> Result<()> {
+    /// What a press changed: the windows and controls that are new, different or gone.
+    fn report(&mut self, before: &[Control], windows: &[Rc<Window>]) -> Result<()> {
         let was: HashMap<&Id, &Control> = before.iter().map(|c| (&c.id, c)).collect();
         let until = monotonic() + 0.6;
+        let mut last = Vec::new();
         loop {
             sleep(0.05);
             self.desk.find_apps()?;
@@ -749,12 +834,25 @@ impl Session<'_> {
             let there: HashSet<&Id> = now.iter().map(|c| &c.id).collect();
             let fresh: Vec<&Control> = now.iter().filter(|c| was.get(&c.id).is_none_or(|w| w.looks() != c.looks())).collect();
             let gone: Vec<&Control> = before.iter().filter(|c| !there.contains(&c.id)).collect();
-            if fresh.is_empty() && gone.is_empty() && monotonic() < until {
+            let not_in = |w: &Window, list: &[Rc<Window>]| !list.iter().any(|x| x.id == w.id);
+            let opened: Vec<_> = self.desk.windows.iter().filter(|w| not_in(w, windows) && !(w.title.is_empty() && w.says.is_empty())).cloned().collect();
+            let closed: Vec<_> = windows.iter().filter(|w| not_in(w, &self.desk.windows)).collect();
+            // Until something changed, and then until it stays: a dialog goes in several steps.
+            let looks: Vec<_> = now.iter().map(|c| (c.id.clone(), format!("{:?}", c.looks()))).collect();
+            let same = fresh.is_empty() && gone.is_empty() && opened.is_empty() && closed.is_empty();
+            if monotonic() < until && (same || std::mem::replace(&mut last, looks.clone()) != looks) {
                 continue;
             }
             let named: Vec<&Control> = fresh.into_iter().filter(|c| !c.name.is_empty() || c.value.as_ref().is_some_and(|v| !v.is_empty())).collect();
-            let gone: Vec<&Control> = gone.into_iter().filter(|c| !c.name.is_empty()).collect();
+            // A window that closed is one change, not all that was in it.
+            let gone: Vec<&Control> = gone.into_iter().filter(|c| !c.name.is_empty() && !closed.iter().any(|w| w.id == c.window.id)).collect();
             let total = named.len() + gone.len();
+            for w in &closed {
+                self.say(format!("window {} closed", quote(&w.title)));
+            }
+            for w in &opened {
+                self.say(format!("window {} opened{}", quote(&w.title), w.said()));
+            }
             let shown = &named[..named.len().min(25)];
             for (n, c) in self.numbers.give(shown, &self.desk.alive)?.iter().zip(shown) {
                 self.say(format!("{} {}", if was.contains_key(&c.id) { "~" } else { "+" }, c.line(n)));
@@ -762,7 +860,7 @@ impl Session<'_> {
             for c in gone.iter().take(25 - shown.len()) {
                 self.say(format!("- {}", c.label()));
             }
-            if total == 0 {
+            if total == 0 && closed.is_empty() && opened.is_empty() {
                 self.say("no control changed (look shows the rest of the window)");
             } else if total > 25 {
                 self.say(format!("… {} more changes", total - 25));
@@ -784,7 +882,7 @@ impl Session<'_> {
         if c.is("secret") {
             return stop(4, format!("{} takes a secret; never fill one", c.label()));
         }
-        self.guard(c)?;
+        self.enabled(c)?;
         let mut want = value.to_owned();
         let check = CHECKS.contains(&c.role.as_str());
         if check {
@@ -846,14 +944,15 @@ impl Session<'_> {
 }
 
 /// `a11y`: the raw tree as JSON, down to DEPTH (0: only the apps).
-pub fn tree(address: &str, depth: usize) -> Result<Value> {
-    const MOST: usize = 300;
+pub fn tree(address: &str, depth: usize, limit: usize) -> Result<Value> {
     let mut desk = Desk::open(address)?;
-    let mut nodes: Vec<Value> = Vec::new();
+    let (mut nodes, mut left_out): (Vec<Value>, usize) = (Vec::new(), 0);
     let deaf = std::mem::take(&mut desk.silent);
     for (a, app) in std::mem::take(&mut desk.apps).iter().enumerate() {
-        let mut seen = desk.walk(app, false, depth, true, MAX_NODES)?;
-        seen.truncate(MOST - nodes.len());
+        let mut seen = desk.walk(app, false, depth.min(MAX_DEPTH), true, MAX_NODES)?;
+        let all = seen.len();
+        seen.truncate(limit.saturating_sub(nodes.len()));
+        left_out += all - seen.len();
         let mut below: HashMap<usize, usize> = HashMap::new(); // how many of its children were told
         let mut paths: Vec<String> = Vec::new();
         for s in &seen {
@@ -891,7 +990,11 @@ pub fn tree(address: &str, depth: usize) -> Result<Value> {
         }
     }
     nodes.extend(deaf.iter().map(|(_, app)| json!({"path": null, "name": app, "unavailable": "it does not answer"})));
-    Ok(json!({"bus": address, "nodes": nodes}))
+    let mut tree = json!({"bus": address, "nodes": nodes});
+    if left_out > 0 {
+        tree["left_out"] = json!(left_out); // raise --limit
+    }
+    Ok(tree)
 }
 
 #[cfg(test)]
@@ -900,7 +1003,7 @@ mod tests {
 
     fn control(name: &str, n: u8) -> Control {
         let id = (7, Node { bus: ":1.5".into(), path: format!("/{n}") });
-        Control { id, app: "app".into(), window: ("w".into(), true), role: "button".into(), name: name.into(), value: None, states: vec![], actions: vec!["click".into()], chooses: false }
+        Control { id, app: "app".into(), window: Rc::new(Window { title: "w".into(), front: true, ..Default::default() }), role: "button".into(), name: name.into(), value: None, states: vec![], actions: vec!["click".into()], chooses: false }
     }
 
     #[test]
@@ -938,6 +1041,14 @@ mod tests {
         assert!(c.looks() == Control { states: vec!["on"], ..c.clone() }.looks(), "the focus is no change");
         assert_eq!((ROLES[7], ROLES[43], ROLES[79], ROLES.len()), ("check box", "button", "entry", 131));
         assert_eq!((number_text(7.0), number_text(0.1 + 0.2)), ("7".into(), "0.3".into()));
-        assert!(has_word("Don't Save", LOSES) && has_word("Close without saving", LOSES) && !has_word("Information", LOSES));
+        for yes in ["Don't Save", "Close without saving", "Replace", "Format…", "Format Disk…", "Delete"] {
+            assert!(control(yes, 1).may_lose(), "{yes}");
+        }
+        for no in ["Information", "Use Text CSV Format", "Format Cells…", "Find and Replace…"] {
+            assert!(!control(no, 1).may_lose(), "{no}");
+        }
+        assert!(!Control { role: "menu".into(), ..control("Format", 1) }.may_lose());
+        let asked = |name| Control { window: Rc::new(Window { warns: true, ..Default::default() }), ..control(name, 1) };
+        assert!(asked("Yes").may_lose() && asked("OK").may_lose() && !asked("No").may_lose() && !asked("Save As…").may_lose());
     }
 }

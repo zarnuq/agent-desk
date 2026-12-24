@@ -159,6 +159,10 @@ shows as "you".
 - GTK answers `DoAction` before it handles it, so "click" means sent. The report after a press
   polls for up to 0.6 s.
 - `controls.json` holds what each number stands for. Numbers only grow.
+- Which names may lose data is `Control::may_lose`: the words in `words.rs` and `LOSES`, and in a
+  dialog that warns (`Window::warns`) every button that isn't in `SAFE`. An error with only an OK
+  asks nothing. Opening a menu and filling a field are never risky.
+- A press reports once two looks agree, or after 0.6 s: a dialog closes in several steps.
 - GTK 4 shows its controls only with `GTK_A11Y=atspi`. Nemo's icons claim no state at all, so one
   without any counts as shown and enabled. LibreOffice has a second, empty menu bar of height 0.
 - A GTK 3 drop-down takes `Selection.SelectChild` and then calls itself by its choice, so its label is

@@ -378,7 +378,9 @@ fn request_args(name: &str, p: &Parsed) -> Result<Vec<String>> {
         "press" | "fill" => forward(p, &["--confirmed"], &["--action", "--app"]),
         "a11y" => {
             let mut v = vec![p.rest.first().cloned().unwrap_or_else(|| s("apps"))];
-            v.extend(p.i64("--depth")?.into_iter().flat_map(|n| [s("--depth"), n.to_string()]));
+            for name in ["--depth", "--limit"] {
+                v.extend(p.i64(name)?.into_iter().flat_map(|n| [s(name), n.to_string()]));
+            }
             v
         }
         _ => p.rest.clone(),

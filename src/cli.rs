@@ -158,7 +158,10 @@ pub const GROUPS: &[(&str, &[Command])] = &[
         c("fill", "NAME=VALUE...", (1, ANY), "set fields", &[
             o("--app", "NAME", "another app"), o("--confirmed", "", "for one that deletes, sends or buys"),
         ]),
-        c("a11y", "[apps|tree]", (0, 1), "the raw accessibility tree as JSON", &[o("--depth", "N", "how deep")]),
+        c("a11y", "[apps|tree]", (0, 1), "the raw accessibility tree as JSON", &[
+            o("--depth", "N", "how deep (4 for tree)"),
+            o("--limit", "N", "how many nodes (300); left_out counts the rest"),
+        ]),
     ]),
     ("Input", &[
         c("click", "[left|middle|right] [X Y]", (0, 3), "click there, on --text, or where the pointer is", &[

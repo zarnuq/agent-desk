@@ -41,14 +41,19 @@ impl Desktop {
     }
 
     pub(super) fn a11y(&mut self, args: &[String]) -> Result<Value> {
-        let depth = match args {
-            [] => Some(0),
-            [what] => (what == "apps" || what == "tree").then_some(if what == "tree" { 4 } else { 0 }),
-            [what, depth, n] if depth == "--depth" && what == "tree" => n.parse::<usize>().ok().map(|n| n.min(8)),
-            [what, depth, n] if depth == "--depth" && what == "apps" => n.parse::<usize>().ok().map(|_| 0),
-            _ => None,
-        };
-        let Some(depth) = depth else { bail!("a11y takes apps or tree, then --depth N") };
-        Ok(json!({"ok": true, "accessibility": crate::a11y::tree(self.a11y_bus()?, depth)?}))
+        let (what, options) = args.split_first().map_or(("apps", args), |(what, options)| (what.as_str(), options));
+        let (mut depth, mut limit) = (4, 300);
+        let mut known = matches!(what, "apps" | "tree") && options.len() % 2 == 0;
+        for o in options.chunks_exact(2) {
+            match (o[0].as_str(), o[1].parse::<usize>()) {
+                ("--depth", Ok(n)) => depth = n,
+                ("--limit", Ok(n)) => limit = n,
+                _ => known = false,
+            }
+        }
+        if !known {
+            bail!("a11y takes apps or tree, then --depth N and --limit N");
+        }
+        Ok(json!({"ok": true, "accessibility": crate::a11y::tree(self.a11y_bus()?, if what == "tree" { depth } else { 0 }, limit)?}))
     }
 }
