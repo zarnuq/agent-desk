@@ -79,8 +79,19 @@ fn read_steps(file: &str) -> Result<Vec<Vec<String>>> {
         fs::read_to_string(file).map_err(|e| anyhow!("{file}: {e}"))?
     };
     let mut steps = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let mut words = split_words(line).map_err(|e| cli::Usage(format!("{file} line {}: {e}", i + 1)))?;
+    let mut lines = text.lines().enumerate();
+    while let Some((i, line)) = lines.next() {
+        // Quoted text may go on over several lines, as in a shell.
+        let mut line = line.to_owned();
+        let mut words = loop {
+            match (split_words(&line), &mut lines) {
+                (Ok(words), _) => break words,
+                (Err(e), rest) => match rest.next().filter(|_| e.to_string().starts_with("no closing")) {
+                    Some((_, more)) => line = format!("{line}\n{more}"),
+                    None => return Err(cli::Usage(format!("{file} line {}: {e}", i + 1)).into()),
+                },
+            }
+        };
         words.pop_if(|w| w == ","); // a line copied from a `do` call
         if words.first().is_some_and(|w| w == "agent-desk") {
             words.remove(0);
@@ -105,7 +116,8 @@ pub fn look(p: &Parsed) -> Result<i32> {
     let timeout = p.seconds("--timeout", 3.0)?;
     let command = if watch::pushes(&runtime()) { "look" } else { "status" }; // an older supervisor
     let now = connected(request(command, &[]))?;
-    let seen = look::look(&runtime(), p.flag("--full"), timeout, now["since_input"].as_f64().unwrap_or(0.0))?;
+    let open = read_json(&runtime().join("status.json")).unwrap_or_default()["windows"].as_array().is_some_and(|w| w.iter().any(|w| w["visible"] == true));
+    let seen = look::look(&runtime(), p.flag("--full"), timeout, now["since_input"].as_f64().unwrap_or(0.0), open)?;
     let state = connected(request("status", &[]))?;
     let how = if seen.settled { format!("settled after {:.2} s", seen.took) } else { format!("still changing after {timeout} s") };
     match &seen.image {
@@ -392,6 +404,11 @@ mod tests {
         let steps = read_steps(path.to_str().unwrap());
         fs::remove_file(&path).unwrap();
         assert_eq!(steps.unwrap(), [vec!["click", "1", "2"], vec!["type", "--", "a , b"]]);
+        fs::write(&path, "type -- 'one\n\n  two' # done\nkey Return\n").unwrap();
+        assert_eq!(read_steps(path.to_str().unwrap()).unwrap(), [vec!["type", "--", "one\n\n  two"], vec!["key", "Return"]]);
+        fs::write(&path, "move 1 1\ntype 'open\nkey Return\n").unwrap();
+        assert!(read_steps(path.to_str().unwrap()).unwrap_err().to_string().ends_with("line 2: no closing '"));
+        fs::remove_file(&path).unwrap();
         assert!(read_steps("/no/such/file").unwrap_err().to_string().contains("/no/such/file"));
     }
 }

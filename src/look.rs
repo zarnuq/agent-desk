@@ -22,6 +22,8 @@ const QUIET: f64 = 0.12;
 /// How long an app gets to react to the last input. A change already there may be an
 /// earlier action's; only one seen arriving ends this wait sooner.
 const REACTION: f64 = 0.4;
+/// How long a window may stay black after it opened: an app maps it before it draws.
+const FIRST_DRAWING: f64 = 2.0;
 /// Changes no bigger than this (a caret, a spinner) don't keep the screen from settling.
 const SMALL: usize = 64 * 64;
 const LEVEL: u8 = 0; // frames are lossless, and a dark theme's highlight is a few levels
@@ -87,6 +89,11 @@ impl Stream {
         }
     }
 
+    /// Nothing but black, the pointer aside.
+    fn blank(&self) -> bool {
+        self.shared.frame.lock().unwrap().pixels.iter().filter(|p| (p.r(), p.g(), p.b()) != (0, 0, 0)).nth(24 * 24).is_none()
+    }
+
     fn image(&self) -> Result<RgbImage> {
         let mut frame = self.shared.frame.lock().unwrap();
         frame.area = 0;
@@ -110,8 +117,9 @@ fn crop([x, y, w, h]: [u32; 4], width: u32, height: u32) -> Option<[u32; 4]> {
 }
 
 /// Wait for the screen to settle and compare it with the last look (`whole`: show all
-/// of it regardless). `since_input`: seconds since anything was done to the desktop.
-pub fn look(root: &Path, whole: bool, timeout: f64, since_input: f64) -> Result<Look> {
+/// of it regardless). `since_input`: seconds since anything was done to the desktop;
+/// `windows`: is one open, so that a black screen can't be all there is?
+pub fn look(root: &Path, whole: bool, timeout: f64, since_input: f64, windows: bool) -> Result<Look> {
     let start = monotonic();
     let until = start + timeout;
     let before = image::open(root.join(MEMORY)).ok().map(|i| i.to_rgb8());
@@ -124,8 +132,13 @@ pub fn look(root: &Path, whole: bool, timeout: f64, since_input: f64) -> Result<
     let react_by = start + REACTION - since_input;
     let mut reacted = false;
     let mut last_change = monotonic();
+    let known_black = before.as_ref().is_some_and(|b| b.pixels().filter(|p| p.0 != [0, 0, 0]).nth(24 * 24).is_none());
+    let draws_by = if windows && !known_black { start + FIRST_DRAWING } else { 0.0 };
     let settled = loop {
-        let still = if reacted { last_change + QUIET } else { react_by.max(last_change + QUIET) };
+        let mut still = if reacted { last_change + QUIET } else { react_by.max(last_change + QUIET) };
+        if still < draws_by && stream.blank() {
+            still = draws_by;
+        }
         if !stream.wait(still.min(until))? {
             break still <= until;
         }
