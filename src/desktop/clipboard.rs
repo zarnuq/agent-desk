@@ -17,17 +17,22 @@ impl Desktop {
             return Ok(());
         }
         // wl-paste --watch runs this per change with the new text on stdin; copy it to the other
-        // side only if it differs, so the reverse watcher's echo stops there.
+        // side only if it differs, so the reverse watcher's echo stops there. An image or an empty
+        // clipboard arrives as no text, which would wipe the other side.
         let sync = "new=$(cat; printf x); \
+            [ \"$new\" = x ] && exit 0; \
             cur=$(WAYLAND_DISPLAY=\"$DST_WD\" XDG_RUNTIME_DIR=\"$DST_RT\" wl-paste -n --type text 2>/dev/null; printf x); \
             [ \"$new\" = \"$cur\" ] && exit 0; \
-            printf %s \"${new%x}\" | WAYLAND_DISPLAY=\"$DST_WD\" XDG_RUNTIME_DIR=\"$DST_RT\" wl-copy --type text/plain";
+            printf %s \"${new%x}\" | WAYLAND_DISPLAY=\"$DST_WD\" XDG_RUNTIME_DIR=\"$DST_RT\" $OWN wl-copy --type text/plain";
         let host = host_env();
         let private = self.env.clone();
         for (name, src, dst, delay) in [("clip-in", &host, &private, "0"), ("clip-out", &private, &host, "1")] {
             let mut env = src.clone();
             env.insert("DST_WD".into(), dst.get("WAYLAND_DISPLAY").cloned().unwrap_or_default());
             env.insert("DST_RT".into(), dst.get("XDG_RUNTIME_DIR").cloned().unwrap_or_default());
+            // What was copied here for the host outlives the bridge, whose process group ends when the
+            // person hands back. What came from the host, a password perhaps, doesn't.
+            env.insert("OWN".into(), if name == "clip-out" { "setsid" } else { "" }.into());
             // The outbound watcher starts a second later, so its first event sees the synced value.
             let script = format!("sleep {delay}; exec wl-paste --type text --watch sh -c '{sync}'");
             let i = self.spawn(&strings(&["sh", "-c", &script]), &env, name)?;
