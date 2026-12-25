@@ -284,6 +284,7 @@ impl Browser {
         self.state.frame.clear();
         self.state.viewport = None;
         self.state.mark = Value::Null;
+        self.state.url = url.unwrap_or_default().into(); // `status`, the history and a --scheme straight after go by it
         self.save_state()?;
         if port_open(self.port) {
             bail!("port {} is already taken (another worker's browser?); pass --port N, before or after `start`", self.port); // never drive that one

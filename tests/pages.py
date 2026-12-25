@@ -424,6 +424,12 @@ def check_start(b, site, tmp):
     seen = [(desk(*b, 'start', '--scheme', want), dark())[1] for want in ('light', 'dark', 'light')]
     check(f'--scheme gives pages light or dark, on the same page {seen}', seen == ['"false/second"', '"true/second"', '"false/second"'])
     check('and says which', '(light)' in desk(*b, 'status'))
+    desk(*b, 'stop')
+    desk(*b, 'start', '--binary', binary, '--port', port, site + '/')
+    said = desk(*b, 'status')
+    check(f"a new browser is on its own page, not on the last one's {said!r}", said.strip().endswith(site + '/'))
+    desk(*b, 'start', '--scheme', 'dark')
+    check('and keeps it when its colours change at once', dark() == '"true/"')
     if 'fox' in binary:
         desk(*b, 'stop')
         mine = tmp / 'mine'
