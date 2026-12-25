@@ -523,10 +523,17 @@ pub fn sleep(seconds: f64) {
     }
 }
 
-/// This program's file, as it was when first asked: after an update the kernel calls it deleted.
+/// The program to run for a command of our own. Ask each time: an update may replace this one's file, or
+/// delete it with its folder (grabbit has one per version), while a pane or a supervisor runs on.
 pub fn exe() -> PathBuf {
-    static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    EXE.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-desk"))).clone()
+    let this = std::env::current_exe().unwrap_or_default();
+    let named = this.to_string_lossy();
+    let file = PathBuf::from(named.strip_suffix(" (deleted)").unwrap_or(&named)); // as the kernel calls it then
+    if is_executable(&file) {
+        return file;
+    }
+    // Last, this build: the kernel still has it. By pid, as `self` would be whoever starts it (setsid).
+    which("agent-desk", None).unwrap_or_else(|| format!("/proc/{}/exe", std::process::id()).into())
 }
 
 /// Which build a process runs: its binary's hash, readable even after an update deleted

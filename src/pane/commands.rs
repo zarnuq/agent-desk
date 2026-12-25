@@ -6,7 +6,7 @@ use super::theme::theme;
 use super::{row, App, Mode, NARROW};
 use crate::util::exe;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,14 +31,12 @@ struct State {
 }
 
 pub struct Commands {
-    /// As it was at the start: after an update /proc/self/exe names a deleted file.
-    exe: PathBuf,
     state: Arc<Mutex<State>>,
 }
 
 impl Commands {
     pub fn new() -> Self {
-        Self { exe: exe(), state: Default::default() }
+        Self { state: Default::default() }
     }
 
     pub fn busy(&self) -> bool {
@@ -81,7 +79,8 @@ impl Commands {
             }
             *state = State { busy: true, ..Default::default() };
         }
-        let mut command = Command::new(&self.exe);
+        let exe = exe();
+        let mut command = Command::new(&exe);
         command.args(["-s", sessions]).args(args.iter().map(AsRef::as_ref)).env("AGENT_DESK_RUNTIME", base);
         // An agent may have opened this pane: what the person does isn't in its name.
         command.env_remove("AGENT_DESK_CLAIM").env_remove("AGENT_DESK_AS");
@@ -90,7 +89,7 @@ impl Commands {
         } else {
             command.env_remove("AGENT_DESK_AS_USER");
         }
-        let (state, ctx, session, exe) = (self.state.clone(), ctx.clone(), sessions.to_owned(), self.exe.clone());
+        let (state, ctx, session) = (self.state.clone(), ctx.clone(), sessions.to_owned());
         let line = args.last().map(|a| a.as_ref().to_owned()).filter(|_| args[0].as_ref() == "run");
         thread::spawn(move || {
             let (mut error, mut launch) = (None, None);

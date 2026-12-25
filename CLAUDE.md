@@ -91,6 +91,8 @@ Reach's agent socket (windows), WayVNC's `input.vnc` or `wtype` (input), or grim
 - **Identify processes by pid and starttime**, never by name; pids get reused.
 - **Requests stay compatible** with supervisors from before an update: they keep running.
   See the fallbacks for `watch` (`watch::pushes`) and multi-token claims (`request_within`).
+- **Run our own commands through `util::exe()`**, asked each time, never a path kept from the start. grabbit
+  installs each version in a folder of its own and deletes the last one, under an open pane too.
 
 ## Runtime directory
 

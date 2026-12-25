@@ -488,6 +488,30 @@ def updated(tmp, _):
     shutil.copy(DESK, tmp / 'new')
     os.rename(tmp / 'new', binary)
     pane.control(A)
+    pane.control(A, on=False)
+
+
+@part()
+def updated_elsewhere(tmp, _):
+    """The new version gets a folder of its own and the old one is deleted, as grabbit does it."""
+    old, new = tmp / 'v1', tmp / 'v2'
+    for folder in (old, new):
+        folder.mkdir()
+        shutil.copy(DESK, folder / 'agent-desk')
+    path = f'{tmp}/bin:/usr/bin:/bin'
+    (tmp / 'bin').mkdir()
+    pane = Pane(tmp, A, old / 'agent-desk', PATH=path)
+    subprocess.run([old / 'agent-desk', '-s', B, 'start'], env=ENV | {'PATH': path}, check=True, capture_output=True, timeout=60)
+    shutil.rmtree(old)
+    pane.control(A)  # nothing is installed: the pane still has its own build
+    (tmp / 'bin/agent-desk').symlink_to(new / 'agent-desk')
+    pane.control(A, on=False)
+    host('close', pane.window)
+    host('wait', 'exit', pane.pid)
+    desk('-s', B, 'view')
+    until('a desktop from before the update still opens the pane', lambda: status(B)['viewer'])
+    until('which is the new build', lambda: any(os.readlink(f'/proc/{p}/exe') == str(new / 'agent-desk') for p in map(int, filter(str.isdigit, os.listdir('/proc')))
+                                                if os.access(f'/proc/{p}/exe', os.R_OK) and 'pane' in command_line(p)))
 
 
 @part(sessions=(A, B))

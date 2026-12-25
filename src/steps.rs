@@ -404,7 +404,7 @@ pub fn ask(message: &str, wait: bool, timeout: f64, control_only: bool) -> Resul
     if !wait {
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
-            .arg("me=$0; k=$(\"$@\"); case $k in control) exec \"$me\" view --control;; view) exec \"$me\" view;; esac")
+            .arg("me=$0; k=$(\"$@\"); [ -x \"$me\" ] || me=agent-desk; case $k in control) exec \"$me\" view --control;; view) exec \"$me\" view;; esac")
             .arg(&me)
             .args(&note)
             .stdin(Stdio::null())
